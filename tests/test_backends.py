@@ -29,6 +29,10 @@ import sys, pathlib
 argv = sys.argv
 assert '--json' in argv and '--ephemeral' in argv
 assert argv[argv.index('--sandbox') + 1] == 'read-only'
+assert '--ignore-user-config' in argv and '--strict-config' in argv
+assert [argv[i + 1] for i, arg in enumerate(argv) if arg == '-c'] == [
+    'web_search="disabled"', 'model_reasoning_effort="max"'
+]
 sys.stdin.read()
 pathlib.Path(argv[argv.index('--output-last-message') + 1]).write_text({json.dumps(response)!r})
 print({event!r})

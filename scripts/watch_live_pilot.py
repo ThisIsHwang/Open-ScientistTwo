@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Watch a direct Codex pilot and resume only at verified operation boundaries."""
+
+import argparse
+from contextlib import closing
+from dataclasses import asdict, dataclass
+import fcntl
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+
+from scientisttwo.research.live_pilot import _validated_dispatches
+from scientisttwo.studies import media_relay as relay
+
+
+@dataclass(frozen=True)
+class Decision:
+    action: str
+    reason: str
+    calls: int = 0
+    operations: int = 0
+
+
+def receipts(root):
+    """Validate each existing response without making a model request."""
+    for path in (root / "model-ledger/claims").iterdir():
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError("Unexpected ledger entry")
+        claim = relay.read_json(path / "claim.json", relay.REQUEST_LIMIT + 4096)
+        if path.name != claim["request"]["request_id"]:
+            raise ValueError("Claim identity differs")
+        yield (claim, relay.read_json(path / "dispatch.json", 16384),
+               relay.read_json(path / "response.json", relay.RESPONSE_LIMIT))
+
+
+def diagnose(root, db):
+    def saved(key):
+        row = db.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    state = saved("live_state") or {}
+    if state.get("status") == "complete":
+        return Decision("done", "campaign_complete")
+    if saved("live_final") or saved("live_frozen"):
+        return Decision("hold", "final_evaluation_boundary")
+    if saved("inherited_model_accounting_ref") or not saved("live_pilot_launch_ref"):
+        return Decision("hold", "requires_original_direct_pilot")
+    backend = saved("live_backend") or {}
+    if backend.get("backend") != "codex" or backend.get("synthetic") is not False:
+        return Decision("hold", "requires_direct_codex")
+    deadline = saved("live_deadline")
+    if not deadline or time.time() >= deadline:
+        return Decision("hold", "deadline_reached")
+    if db.execute("SELECT 1 FROM jobs WHERE status='running'").fetchone():
+        return Decision("hold", "uncommitted_job")
+    active = db.execute("SELECT kind FROM live_operations WHERE status='running' LIMIT 1").fetchone()
+    if active:
+        reason = "model_outcome_uncommitted" if active[0] == "model" else "uncommitted_operation"
+        return Decision("hold", reason)
+    if db.execute("SELECT 1 FROM live_operations WHERE kind='model' AND status!='success'").fetchone():
+        return Decision("hold", "failed_model_call")
+    status = state.get("status")
+    if status == "blocked":
+        outcome = state.get("outcome")
+        if outcome in ("invalid_agent_output", "manuscript_revision_limit", "baseline_alignment_failed",
+                       "context_protocol_failed", "budget_exhausted"):
+            return Decision("hold", outcome)
+        reason = str(state.get("reason", "")).lower()
+        if not any(text in reason for text in ("cannot connect to the docker daemon", "connection refused",
+                                               "temporarily unavailable", "connection reset")):
+            return Decision("hold", "controller_blocked")
+        cause = "transient_service_failure"
+    elif status in ("running", "interrupted"):
+        cause = "controller_interrupted" if status == "interrupted" else "runner_exited_between_operations"
+    else:
+        return Decision("hold", "unrecognized_state")
+
+    policy = relay.RelayPolicy.from_mapping(relay.read_json(root / "model-ledger/policy.json", 4096))
+    if policy.expires_at != deadline or policy.model != backend.get("model"):
+        return Decision("hold", "policy_mismatch")
+    totals = _validated_dispatches(receipts(root), policy)
+    calls, tokens = db.execute(
+        "SELECT count(*), coalesce(sum(tokens),0) FROM live_operations WHERE kind='model'"
+    ).fetchone()
+    if calls != totals["calls"] or tokens != totals["tokens"]:
+        return Decision("hold", "usage_mismatch", calls)
+    if calls >= policy.max_calls:
+        return Decision("hold", "call_budget_reached", calls)
+    if policy.token_stop_threshold is not None and tokens >= policy.token_stop_threshold:
+        return Decision("hold", "token_threshold_reached", calls)
+    operations = db.execute("SELECT count(*) FROM live_operations").fetchone()[0]
+    return Decision("resume", cause, calls, operations)
+
+
+def inspect(root):
+    if (root / ".no-auto-resume").exists():
+        return Decision("hold", "operator_stop")
+    try:
+        with (root / ".campaign.lock").open("rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return Decision("active", "controller_holds_lock")
+            uri = (root / "campaign.sqlite").as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                db.execute("BEGIN")
+                return diagnose(root, db)
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, RuntimeError) as error:
+        # Stored payloads and exception messages can contain private research inputs.
+        return Decision("hold", "checkpoint_unverified_" + type(error).__name__)
+
+
+def report(decision, **extra):
+    print(json.dumps({"time": time.time(), **asdict(decision), **extra}), flush=True)
+
+
+def supervise(root, command, *, delay=5):
+    previous, attempts, last_action = None, 0, None
+    while True:
+        decision = inspect(root)
+        if decision.action != last_action:
+            report(decision)
+        last_action = decision.action
+        if decision.action == "active":
+            time.sleep(delay)
+            continue
+        if decision.action != "resume":
+            return 0 if decision.action == "done" else 2
+        checkpoint = decision.calls, decision.operations
+        attempts = attempts + 1 if checkpoint == previous else 1
+        previous = checkpoint
+        if attempts > 3:
+            report(Decision("hold", "no_progress_after_three_attempts", *checkpoint))
+            return 2
+        # Let a manual restart acquire the lock first. The runner checks it again.
+        time.sleep(delay * 2 ** (attempts - 1))
+        if inspect(root) != decision:
+            continue
+        report(decision, attempt=attempts)
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, check=False)
+        except OSError as error:
+            report(Decision("hold", "launcher_" + type(error).__name__))
+            return 2
+        report(Decision("exited", "runner_signal" if result.returncode < 0 else "runner_exit"),
+               returncode=result.returncode)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("campaign", type=Path)
+    parser.add_argument("--allow-live", action="store_true", help="Stay attached and resume safe checkpoints")
+    parser.add_argument("--resume-launcher", type=Path, help="Trusted campaign-specific executable accepting --allow-live")
+    args = parser.parse_args()
+    root = args.campaign.resolve(strict=True)
+    if not args.allow_live:
+        report(inspect(root))
+        return 0
+    if args.resume_launcher:
+        command = [str(args.resume_launcher.resolve(strict=True)), "--allow-live"]
+    else:
+        command = [str(Path(sys.executable).with_name("scientisttwo")), "live-pilot", "resume",
+                   str(root), "--allow-live"]
+    with (root / ".auto-resume.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            report(Decision("active", "watcher_already_attached"))
+            return 0
+        return supervise(root, command)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

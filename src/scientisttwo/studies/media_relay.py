@@ -25,6 +25,7 @@ import uuid
 from typing import TypedDict
 
 from ..backends import jsonl_lines, strict_json_loads
+from ..providers.config import CODEX_REASONING_CONFIG, REASONING_EFFORT
 
 
 def allowed_roles():
@@ -256,7 +257,7 @@ def cli_argv(executable, directory, model, *, images=()):
             "--output-last-message", str(directory / "response.json")]
     for name in FEATURES:
         argv += ["--disable", name]
-    argv += ["-c", 'web_search="disabled"']
+    argv += ["-c", 'web_search="disabled"', "-c", CODEX_REASONING_CONFIG]
     for image in images:
         argv += ["--image", str(image)]
     return argv + ["-"]
@@ -585,6 +586,7 @@ class LocalService:
             "token_stop_threshold_kind": "observed_after_call_not_hard_cap",
             "returncode": result["code"], "timed_out": result["timed_out"],
             "status": "completed", "synthetic": self.synthetic, "model": self.policy.model,
+            "reasoning_effort": REASONING_EFFORT,
         })
         publish_new(entry / "response.json", response)
         return response

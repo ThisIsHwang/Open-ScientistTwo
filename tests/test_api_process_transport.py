@@ -77,6 +77,7 @@ def test_real_worker_roundtrip_with_fake_provider_and_environment_only_auth(tmp_
         assert len(requests) == 1 and requests[0]["path"] == "/v1/chat/completions"
         assert requests[0]["auth"] == "Bearer " + secret
         assert requests[0]["body"]["model"] == "test/custom-model"
+        assert requests[0]["body"]["reasoning_effort"] == "max"
         assert backend.accounting()["usage_complete"]
         assert backend.accounting()["known_observed_tokens"] == 11
         assert all(secret.encode() not in path.read_bytes() for path in tmp_path.rglob("*") if path.is_file())

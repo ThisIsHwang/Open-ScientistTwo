@@ -162,6 +162,16 @@ def test_endpoint_validation(url):
     assert FAKE_KEY not in str(error.value)
 
 
+def test_effort_is_frozen_in_the_provider_configuration():
+    provider = ModelProvider()
+    assert provider.model_dump()["reasoning_effort"] == "max"
+    assert readiness(provider)["reasoning_effort"] == "max"
+    with pytest.raises(ValidationError):
+        ModelProvider(reasoning_effort="low")
+    with pytest.raises(ValidationError):
+        provider.reasoning_effort = "low"
+
+
 def test_explicit_lan_http_and_ipv6_loopback():
     p = ModelProvider(kind="openai_compatible", base_url="http://worker.internal:8000/v1/",
                       max_output_tokens=100, allow_insecure_http=True)
@@ -193,17 +203,26 @@ def test_requests_are_stateless_response_only_and_keep_configured_model(kind, en
     assert not {"Authorization", "x-api-key"} & headers.keys()
     if kind == "openai":
         assert body["store"] is False and body["text"]["format"]["strict"] is True
+        assert body["reasoning"] == {"effort": "max"}
     elif kind == "anthropic":
         assert headers["anthropic-version"] == "2026-10-21"
+        assert body["output_config"]["effort"] == "max"
         assert body["output_config"]["format"]["schema"] == SCHEMA
     else:
         assert body["response_format"]["json_schema"]["strict"] is True
+        assert body["reasoning_effort"] == "max"
 
 
 @pytest.mark.parametrize("kind", ["openai", "anthropic", "openai_compatible"])
 def test_explicit_prompt_mode_never_silently_requests_provider_schema(kind):
     _, body, _ = build_request(request(kind, structured_output="prompt"))
-    assert not {"response_format", "output_config", "text"} & body.keys()
+    assert not {"response_format", "text"} & body.keys()
+    if kind == "anthropic":
+        assert body["output_config"] == {"effort": "max"}
+    elif kind == "openai":
+        assert body["reasoning"] == {"effort": "max"}
+    else:
+        assert body["reasoning_effort"] == "max"
     assert "Required JSON schema" in json.dumps(body)
 
 
@@ -211,6 +230,7 @@ def test_explicit_prompt_mode_never_silently_requests_provider_schema(kind):
 def test_json_object_mode_is_explicit(kind):
     _, body, _ = build_request(request(kind, structured_output="json_object"))
     assert (body["text"]["format"] if kind == "openai" else body["response_format"]) == {"type": "json_object"}
+    assert (body["reasoning"]["effort"] if kind == "openai" else body["reasoning_effort"]) == "max"
 
 
 def test_anthropic_projects_only_schema_keywords_and_preserves_original():

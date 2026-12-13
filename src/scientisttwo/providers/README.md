@@ -9,6 +9,10 @@ Choose **one provider and model per campaign**. Suite assignments can use
 different configurations; routing individual roles to different models is not
 implemented. Codex CLI remains the default when `provider` is omitted.
 
+Every live role requests `max` reasoning effort. See the
+[transport settings](../../../docs/model-providers.md#reasoning-effort)
+before selecting a model or custom endpoint.
+
 ## Supported transports
 
 | `provider.kind` | Interface | Default endpoint | Credential configuration |

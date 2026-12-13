@@ -1,0 +1,15 @@
+#!/bin/sh
+# An explicit executable for campaigns with a frozen pre-max implementation.
+# Keep the runner's sandbox, tools, stdin, structured output and login unchanged.
+set -eu
+if [ "${1-}" != exec ]; then
+    echo 'codex-max expects an Open-ScientistTwo codex exec invocation' >&2
+    exit 2
+fi
+shift
+for arg do
+    case "$arg" in
+        *model_reasoning_effort*) echo 'Conflicting reasoning effort setting' >&2; exit 2 ;;
+    esac
+done
+exec codex exec -c 'model_reasoning_effort="max"' "$@"

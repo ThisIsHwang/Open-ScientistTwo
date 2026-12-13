@@ -1,5 +1,9 @@
 {
   "model": "MODEL_ID",
+  "provider": {
+    "kind": "codex",
+    "reasoning_effort": "max"
+  },
   "max_calls": 40,
   "token_stop_threshold": 400000,
   "campaign_seconds": 1800,

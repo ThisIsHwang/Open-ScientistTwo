@@ -10,6 +10,7 @@ from typing import Protocol
 
 from .models import AgentResult
 from .process import run_process
+from .providers.config import CODEX_REASONING_CONFIG
 from .store import canonical
 
 
@@ -543,7 +544,8 @@ class CodexBackend:
             "skill_search",
         ):
             argv += ["--disable", feature]
-        argv += ["-c", 'web_search="disabled"', "-"]
+        # Codex ignores the user's config here. Set the effort for every role explicitly.
+        argv += ["-c", 'web_search="disabled"', "-c", CODEX_REASONING_CONFIG, "-"]
         response = self.executor(argv, self.timeout, stdin=prompt)
         if response.stdout_truncated or response.stderr_truncated or response.limit_exceeded:
             raise BackendError("Codex response exceeded capture or resource limits; response discarded")

@@ -18,6 +18,7 @@
   },
   "provider": {
     "kind": "openai",
+    "reasoning_effort": "max",
     "api_key_env": "OPENAI_API_KEY",
     "max_output_tokens": 16384,
     "structured_output": "json_schema",

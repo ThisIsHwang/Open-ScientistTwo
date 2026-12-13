@@ -18,6 +18,7 @@
   },
   "provider": {
     "kind": "openai_compatible",
+    "reasoning_effort": "max",
     "base_url": "http://127.0.0.1:8000/v1",
     "max_output_tokens": 16384,
     "structured_output": "json_schema",

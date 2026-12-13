@@ -1,5 +1,13 @@
 # Open-ScientistTwo
 
+This [fork](https://github.com/ThisIsHwang/Open-ScientistTwo) requests
+**`max` reasoning effort for every live model call**, including writing,
+review, corrections and the Codex media relay. Choose a model that supports
+[`max` on your provider](docs/model-providers.md#reasoning-effort).
+The [optional recovery watcher](docs/live.md#automatic-recovery) can resume
+an interrupted Codex pilot after checking its saved work and remaining budget.
+The original project is [duyvuleo/Open-ScientistTwo](https://github.com/duyvuleo/Open-ScientistTwo).
+
 An independent, experimental implementation of the research workflow described in
 [ScientistTwo: Pioneering the Human Knowledge Frontier with Autonomous AI](https://arxiv.org/abs/2609.19644).
 This project is unofficial and is not affiliated with the paper's authors.
@@ -19,7 +27,7 @@ This release does not reproduce the paper's reported benchmark results, model
 mix, costs, or scientific novelty. See [validation status](docs/validation.md)
 before interpreting a successful run.
 
-Local release checks passed on 26 October 2026, including an installed-wheel
+Upstream release checks passed on 26 October 2026, including an installed-wheel
 CPU/PaperOrchestra campaign, real PDF operations, audit, and unchanged completed
 resume. See the [verification record](docs/validation.md#api-provider-extension)
 for source identity, test counts, and limits. Hosted results are tracked in the

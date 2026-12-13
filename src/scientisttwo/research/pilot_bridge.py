@@ -701,6 +701,9 @@ def create_pilot_campaign(
     # Import lazily so ordinary offline construction keeps its existing contract.
     saved_options = store.get("live_pilot_options_ref")
     if live_options is not None or saved_options is not None:
+        # The first prompt includes str(adapter.context()). Restore the same
+        # nested key order as the canonical task artifact even on the first run.
+        task = TaskSpec.model_validate_json(canonical(task))
         from .live_pilot import LivePilotOptions
         options = LivePilotOptions.model_validate(
             live_options if live_options is not None else store.json(saved_options))

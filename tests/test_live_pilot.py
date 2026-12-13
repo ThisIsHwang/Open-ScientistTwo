@@ -65,6 +65,24 @@ def test_offline_factory_remains_fixture_only_and_cannot_be_upgraded(tmp_path):
         create_pilot_campaign(store, TaskSpec(), Profile(), image=IMAGE, live_options=options())
 
 
+def test_first_prompt_preserves_checkpoint_identity_after_key_sorting(tmp_path):
+    store = Store(tmp_path)
+    try:
+        task = TaskSpec(metric_directions={"macro_f1": "maximize", "accuracy": "maximize"})
+        worker = SyntheticContainer(store)
+        _, original, _ = create_pilot_campaign(
+            store, task, Profile(), image=IMAGE, live_options=options(), container_runner=worker
+        )
+        restored = TaskSpec.model_validate(store.json(store.get("task_ref")))
+        assert list(task.metric_directions) != list(restored.metric_directions)
+        _, resumed, _ = create_pilot_campaign(
+            store, restored, Profile(), image=IMAGE, container_runner=worker
+        )
+        assert str(original.context()) == str(resumed.context())
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize("changed", ["options", "image", "task", "profile", "source"])
 def test_live_resume_rejects_every_configuration_drift(tmp_path, monkeypatch, changed):
     store, _, _, _, worker = setup(tmp_path)

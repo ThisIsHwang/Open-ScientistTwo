@@ -52,6 +52,38 @@ limits, source binding, and completed operations; it does not grant a new budget
 The ordinary `resume` command refuses live-pilot campaigns. A source change
 requires a new manifest and campaign rather than editing a frozen launch.
 
+## Automatic recovery
+
+Run the watcher from a second terminal after starting a direct Codex pilot.
+The first command inspects once. The second stays attached and can spend
+the remaining live budget.
+
+```sh
+uv run --frozen python scripts/watch_live_pilot.py runs/live-quadratic
+uv run --frozen python scripts/watch_live_pilot.py runs/live-quadratic --allow-live
+```
+
+The watcher checks the campaign lock every five seconds. An active controller
+keeps that lock even while it reuses saved results. After an exit, the watcher
+checks the deadline, jobs, operations and model receipts against the original
+budget. It reports the diagnosis as JSON and resumes from the same directory
+after a clean interruption, an exit between operations or a recognized
+temporary service failure. Three restart attempts without progress end the
+watch. The delay doubles between attempts.
+
+Completion ends the watch. A missing receipt, uncertain model charge, pending
+operation, exhausted limit, final evaluation or terminal validation failure
+requires review. The watcher preserves the original evidence and limits.
+Create `runs/live-quadratic/.no-auto-resume` to prevent further restarts.
+Keep the watcher process running for the duration of the pilot.
+
+Older campaigns need the exact implementation that created their manifest.
+For an older Codex pilot that omits effort, use its original CLI with
+`live-pilot resume` and pass the absolute path to this fork's
+[`scripts/codex-max`](../scripts/codex-max) via `--executable`. The wrapper
+applies only to future calls and rejects conflicting effort flags. New
+campaigns in this fork already include the setting.
+
 ## Optional writing and benchmark research
 
 To use PaperOrchestra in a live pilot, set the options' `workflow.writer_backend`

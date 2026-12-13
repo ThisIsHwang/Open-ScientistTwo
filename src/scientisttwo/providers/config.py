@@ -5,7 +5,7 @@ import ipaddress
 import json
 import os
 import re
-from typing import Literal
+from typing import Final, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import ConfigDict, Field, model_validator
@@ -13,6 +13,8 @@ from pydantic import ConfigDict, Field, model_validator
 from ..models import Record
 
 
+REASONING_EFFORT: Final = "max"
+CODEX_REASONING_CONFIG: Final = f'model_reasoning_effort="{REASONING_EFFORT}"'
 ANTHROPIC_VERSION = "2026-10-21"
 OFFICIAL_BASE_URLS = {
     "openai": "https://api.openai.com/v1",
@@ -87,6 +89,7 @@ class ModelProvider(Record):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
 
     kind: Literal["codex", "openai", "anthropic", "openai_compatible"] = "codex"
+    reasoning_effort: Literal["max"] = Field(default=REASONING_EFFORT, frozen=True)
     base_url: str | None = Field(default=None, min_length=1, max_length=2048)
     api_key_env: str | None = Field(default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
     max_output_tokens: int | None = Field(default=None, gt=0, le=1_000_000, strict=True)
@@ -173,5 +176,6 @@ def readiness(provider, environ=None):
             errors.append("credential_environment_missing_or_invalid")
             credential_configured = False
     return {"ready": not errors, "provider": provider.kind, "api_key_env": provider.api_key_env,
+            "reasoning_effort": provider.reasoning_effort,
             "credential_configured": credential_configured, "errors": errors,
             "model_access": "unverified_without_inference", "live_model_calls": 0}

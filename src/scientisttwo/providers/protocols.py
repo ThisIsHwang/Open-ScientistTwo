@@ -167,7 +167,8 @@ def build_request(value):
         content += [{"type": "input_image", "image_url": f"data:{image.mime_type};base64,{image.data_base64}"}
                     for image in request.images]
         body = {**common, "instructions": instructions, "input": [{"role": "user", "content": content}],
-                "max_output_tokens": provider.max_output_tokens, "store": False}
+                "max_output_tokens": provider.max_output_tokens, "store": False,
+                "reasoning": {"effort": provider.reasoning_effort}}
         if provider.structured_output == "json_schema":
             body["text"] = {"format": {"type": "json_schema", "name": "research_artifact", "strict": True,
                                        "schema": provider_schema(provider, request.wire_schema)}}
@@ -180,10 +181,12 @@ def build_request(value):
         content += [{"type": "image", "source": {"type": "base64", "media_type": image.mime_type,
                                                     "data": image.data_base64}} for image in request.images]
         body = {**common, "system": instructions, "messages": [{"role": "user", "content": content}],
-                "max_tokens": provider.max_output_tokens}
+                "max_tokens": provider.max_output_tokens,
+                "output_config": {"effort": provider.reasoning_effort}}
         if provider.structured_output == "json_schema":
-            body["output_config"] = {"format": {"type": "json_schema",
-                                                  "schema": provider_schema(provider, request.wire_schema)}}
+            body["output_config"]["format"] = {
+                "type": "json_schema", "schema": provider_schema(provider, request.wire_schema)
+            }
         return provider.base_url + "/messages", body, headers
     content = request.prompt
     if request.images:
@@ -192,7 +195,7 @@ def build_request(value):
             for image in request.images]
     body = {**common, "messages": [{"role": "system", "content": instructions},
                                    {"role": "user", "content": content}],
-            "max_tokens": provider.max_output_tokens}
+            "max_tokens": provider.max_output_tokens, "reasoning_effort": provider.reasoning_effort}
     if provider.structured_output == "json_schema":
         body["response_format"] = {"type": "json_schema", "json_schema": {
             "name": "research_artifact", "strict": True, "schema": provider_schema(provider, request.wire_schema)}}

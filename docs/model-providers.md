@@ -20,6 +20,26 @@ implement the selected request/response format and report input/output token
 usage. Hosting the model, obtaining its weights, and declaring the served model
 revision remain separate responsibilities.
 
+## Reasoning effort
+
+This fork fixes `provider.reasoning_effort` at `"max"`. Omitting the field
+selects the same value. Other values fail validation. The preflight check
+prints the requested effort without sending a model request.
+
+| Transport | Setting sent with every call |
+| --- | --- |
+| Codex CLI, local and relayed | `-c 'model_reasoning_effort="max"'` |
+| OpenAI Responses | `reasoning.effort` set to `max` |
+| OpenAI-compatible Chat Completions | `reasoning_effort` set to `max` |
+| Anthropic Messages | `output_config.effort` set to `max` |
+
+Check [OpenAI's reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)
+or [Anthropic's effort guide](https://platform.claude.com/docs/en/build-with-claude/effort)
+for model support. A custom server must honor the requested field. The client
+cannot detect a server that silently ignores it. If the provider rejects the
+setting, the request fails without retrying at a lower effort. Allow enough
+time and output tokens for the selected model.
+
 ## Configure a campaign
 
 Use one of these templates with the [live execution guide](live.md):

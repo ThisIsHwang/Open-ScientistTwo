@@ -99,6 +99,9 @@ def test_real_backend_roundtrip_rebuilds_local_paths_and_parses_actual_events(tm
     argv = json.loads(counter.read_text().splitlines()[0])
     assert "scientisttwo-local-codex-" in argv[argv.index("--cd") + 1]
     assert "--strict-config" in argv and "--ignore-user-config" in argv
+    assert [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"] == [
+        'web_search="disabled"', 'model_reasoning_effort="max"'
+    ]
     assert len(list(service.claims.glob("*/claim.json"))) == 1
 
 
@@ -112,6 +115,7 @@ def test_completed_replay_is_exact_and_does_not_call_fake_cli_twice(tmp_path, fa
     assert len(counter.read_text().splitlines()) == 1
     receipt = relay.read_json(service.claims / item["request_id"] / "dispatch.json", 16384)
     assert receipt["observed_tokens"] == 12
+    assert receipt["reasoning_effort"] == "max"
     with pytest.raises(relay.RelayError, match="different bytes"):
         service.serve(dict(item, created_at=item["created_at"] - 1))
 
@@ -173,6 +177,18 @@ def test_remote_executor_rejects_command_injection_and_any_capability_flag_chang
     with pytest.raises(relay.RelayError, match="argv differs"):
         executor(argv, 10, stdin="{}")
     assert not list((tmp_path / "queue").iterdir())
+
+
+def test_queue_rejects_lower_effort_before_dispatch(tmp_path):
+    p = policy()
+    queue = relay.QueueExecutor(tmp_path / "queue", p)
+    directory = tmp_path / "agent"
+    directory.mkdir(mode=0o700)
+    argv = relay.cli_argv("codex", directory, p.model)
+    argv[argv.index('model_reasoning_effort="max"')] = 'model_reasoning_effort="low"'
+    with pytest.raises(relay.RelayError, match="argv differs"):
+        queue(argv, 10, stdin="{}")
+    assert not list(queue.queue.iterdir())
 
 
 def test_queue_deadline_marks_cancellation_and_no_success(tmp_path):
@@ -321,6 +337,7 @@ def test_image_bytes_roundtrip_through_real_backend_and_fresh_local_cli_paths(tm
     assert not thread.is_alive() and not errors and results[0].payload["answer"] == "actual fake CLI"
     argv = json.loads(counter.read_text().splitlines()[0])
     assert Path(argv[argv.index("--image") + 1]).name == "media-00.png"
+    assert argv.count('model_reasoning_effort="max"') == 1
     assert "--disable" in argv and "view_image" in argv and "web_search=\"disabled\"" in argv
     receipt = relay.read_json(service.claims / item["request_id"] / "dispatch.json", 16384)
     assert receipt["media"] == [{k: media()[k] for k in ("filename", "mime_type", "sha256", "bytes")}]

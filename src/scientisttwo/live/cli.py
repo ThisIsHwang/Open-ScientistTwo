@@ -199,7 +199,8 @@ def check(manifest: Path):
 
 def check_provider(provider):
     """Check local configuration/auth presence without making an inference call."""
-    checks = {"provider": provider.kind, "model_access": "unverified_without_inference"}
+    checks = {"provider": provider.kind, "reasoning_effort": provider.reasoning_effort,
+              "model_access": "unverified_without_inference"}
     if provider.kind == "codex":
         checks["codex_installed"] = shutil.which("codex") is not None
         checks["codex_authenticated"] = False
