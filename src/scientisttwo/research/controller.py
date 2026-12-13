@@ -39,6 +39,8 @@ from ..live.context import (
     validate_presentation,
 )
 from .stages import ResearchAdmissionDeferred, ResearchStages, ROLE_INSTRUCTIONS
+from .paper import (PAPER_PROMPTS, EvidenceUnavailable, MetaVerdict, UnsupportedContribution,
+                    published_comparison)
 
 
 PROMPTS = {
@@ -58,13 +60,14 @@ PROMPTS = {
     "meta": "Choose exactly Accept, ReviseManuscript, or ReviseMethod. Use ReviseManuscript for changes to interpretation, wording, evidence presentation or limitations using existing results; it invokes drafting and review only, never implementation or experiments. Use ReviseMethod only for a justified executable method change requiring new experiments. Never request a source comment as a method change. Accept means an internal evidence-scoped review, not publication acceptance. Respect the supplied revision limits; if a required revision remains unresolved, state it rather than falsely accepting. Consider full search history, rejected and failed attempts, supplementary coverage and unresolved concerns. Content hashes are not execution evidence; use the evidence package.",
 }
 PROMPTS.update(ROLE_INSTRUCTIONS)
+PROMPTS.update(PAPER_PROMPTS)
 
 ALLOWED = {
     "created": {"limitations"},
     "limitations": {"baseline", "complete"},
     "baseline": {"search", "complete"},
     "search": {"ablation", "draft", "freeze", "complete"},
-    "ablation": {"draft", "ablation", "complete"},
+    "ablation": {"draft", "ablation", "freeze", "complete"},
     "draft": {"review", "complete"},
     "review": {"draft", "meta", "complete"},
     "meta": {"draft", "ablation", "freeze", "complete"},
@@ -76,13 +79,14 @@ ALLOWED = {
 
 class ResearchController(ResearchStages):
     def __init__(self, store, config, adapter, backend, runner, *, budget=None,
-                 allow_network_literature=False):
+                 allow_network_literature=False, literature_transport=None):
         self.store, self.config, self.adapter = store, config, adapter
         self.backend, self.runner = backend, runner
         self.budget = budget or Budget(store, config)
         self.research_enabled = config.engine_version == "research-v2"
         self.allow_network_literature = allow_network_literature
-        if backend.synthetic and config.workflow.network_literature:
+        self.literature_transport = literature_transport
+        if backend.synthetic and config.workflow.network_literature and not (self.paper_mode and literature_transport):
             raise ValueError("Scripted/offline campaigns cannot enable live literature access")
         self.trials, self.baselines, self.best = [], {}, None
         self.supplementary_records = {}
@@ -96,6 +100,11 @@ class ResearchController(ResearchStages):
             {"id": "task", "title": config.native.task_id, "text": self._task_source_text()},
             *[s.model_dump() for s in config.sources],
         ]
+
+        if self.paper_mode:
+            problem = config.workflow.paper
+            self.sources.append({"id": "original-paper", "title": problem.title,
+                                 "url": problem.url, "text": problem.problem})
 
     def _task_source_text(self):
         context = self.adapter.context()
@@ -519,6 +528,12 @@ class ResearchController(ResearchStages):
                     self.admit_block(step + "/execution", model_calls=1, experiments=1)
                 result = self.runner.execute(step, candidate, phase)
                 comparison = self.comparison(result, self.baselines[phase])
+                if self.paper_mode:
+                    comparison = published_comparison(self.config, result, comparison)
+                    if result.status == "success" and not self.paper_screen(step, candidate, result, "search"):
+                        rejected = CriticDecision(decision="Bad", reason="Specification violation")
+                        self.record(step, idea, candidate, result, rejected, parents)
+                        return None
                 decision = self.ask(
                     step + "/critic",
                     "critic",
@@ -528,6 +543,7 @@ class ResearchController(ResearchStages):
                         "evidence": self.feedback(result),
                         **self.critic_evidence(result, self.baselines[phase], implementation_parent),
                         "stage_contract": self.critic_stage_contract(result, self.baselines[phase]),
+                        **({"reference_policy": "Full-set promotion compares against the published value in comparison. Reproduced full results are a separate diagnostic."} if self.paper_mode and phase == "full" else {}),
                         "comparison": comparison,
                         "can_engineer": attempt < self.config.engineering_retries,
                     },
@@ -571,7 +587,7 @@ class ResearchController(ResearchStages):
         self.store.set("live_best", trial)
 
     def refine(self, key, best, feedback):
-        if self.research_enabled:
+        if self.research_enabled and not self.paper_mode:
             try:
                 if not self.research_method_disposition(key, best, feedback):
                     return best, False
@@ -605,6 +621,12 @@ class ResearchController(ResearchStages):
         from ..live.models import Observation
 
         comparison = self.comparison(result, Observation.model_validate(best["result"]))
+        if self.paper_mode:
+            if not self.paper_screen(key, candidate, result, "method refinement"):
+                self.record(key, revision.idea, candidate, result,
+                            CriticDecision(decision="Bad", reason="Invalid or noncompliant refinement"), (best["id"],))
+                return best, False
+            comparison["improved"] = comparison["valid"] and comparison.get("delta", 0) > 0
         decision = self.ask(
             key + "/critic",
             "critic",
@@ -902,6 +924,17 @@ class ResearchController(ResearchStages):
 
     def meta_review(self, key, draft, review, evidence):
         self.transition(key, "meta", "Meta-review the method and manuscript")
+        if self.paper_mode:
+            verdict = self.ask(key, "paper_meta", {
+                "manuscript": self.store.json(draft.manuscript_ref),
+                "review": self.store.json(review.review_ref),
+                **self.authoritative_writer_context(self.store.json(self.store.get("research_manuscript_bundle"))),
+                "evidence": [e.model_dump() for e in evidence],
+            }, MetaVerdict)
+            meta = LiveMetaReview(decision="Accept" if verdict.decision == "Accept" else "ReviseMethod",
+                                  reason=verdict.reason)
+            self.store.set("live_meta", self.store.put_json(meta, "live-meta-review"))
+            return meta
         meta = self.ask(key, "meta", {
             "draft": draft.model_dump(), "review": review.model_dump(),
             **({"manuscript": self.store.json(draft.manuscript_ref),
@@ -992,6 +1025,21 @@ class ResearchController(ResearchStages):
                 Observation.model_validate(best["result"]),
                 *controls,
             ]
+            if self.paper_mode:
+                critique = self.paper_ablation(f"{prefix}/ablation/{cycle}", best, controls)
+                if critique.decision == "Good":
+                    break
+                if cycle == self.config.ablation_refinements:
+                    if critique.supporting_control_ids:
+                        break
+                    raise UnsupportedContribution("Ablation review did not establish attribution")
+                best, improved = self.refine(f"{prefix}/ablation/{cycle}/revision", best,
+                    {"critique": critique.model_dump(), "evidence": [e.model_dump() for e in controls]})
+                if not improved:
+                    if not critique.supporting_control_ids:
+                        raise UnsupportedContribution("Unattributed incumbent after failed refinement")
+                    break
+                continue
             critique = self.ask(
                 f"{prefix}/ablation/{cycle}/critique",
                 "ablation_critic",
@@ -1022,7 +1070,10 @@ class ResearchController(ResearchStages):
                     "feedback": {"review": previous_review.model_dump()},
                     "kind": "peer_rebuttal",
                     "instruction": "Enhance the reviewed manuscript using the actual supplementary results and unresolved concern coverage; preserve unaffected content."}
-            draft = self.draft(f"{prefix}/draft/{cycle}", best, evidence, manuscript_revision=revision)
+            if self.paper_mode:
+                draft = self.paper_draft(f"{prefix}/draft/{cycle}", best, evidence, revision)
+            else:
+                draft = self.draft(f"{prefix}/draft/{cycle}", best, evidence, manuscript_revision=revision)
             self.transition(
                 f"{prefix}/review/{cycle}",
                 "review",
@@ -1032,7 +1083,7 @@ class ResearchController(ResearchStages):
             if self.research_enabled and review.review_ref:
                 typed_review = self.store.json(review.review_ref)
                 unresolved = [c for c in typed_review["concerns"] if c["resolution"] != "resolved"]
-                if (typed_review["decision"] == "ReviseManuscript" and unresolved
+                if (not self.paper_mode and typed_review["decision"] == "ReviseManuscript" and unresolved
                         and all(c["requested_action"] in {"revise_manuscript", "clarify", "none"}
                                 for c in unresolved)):
                     # This is controller routing of the explicit scientific
@@ -1054,6 +1105,8 @@ class ResearchController(ResearchStages):
             if self.research_enabled and review.review_ref:
                 typed_review = self.store.json(review.review_ref)
                 if not any(c["resolution"] != "resolved" for c in typed_review["concerns"]):
+                    if self.paper_mode:
+                        raise AgentOutputError("Low peer score requires concrete rebuttal concerns")
                     self.store.set("review-routing/" + prefix + "/" + str(cycle), self.store.put_json({
                         "review_ref": review.review_ref, "score": review.score,
                         "route": "meta_review", "reason": "No unresolved typed concerns authorize supplementary experiments; score-only feedback remains a review judgment.",
@@ -1061,9 +1114,12 @@ class ResearchController(ResearchStages):
                     }, "score-only-review-routing"))
                     break
             previous_draft, previous_review = draft, review
-            evidence += self.controls(
+            supplemental = self.controls(
                 f"{prefix}/rebuttal/{cycle}", best, "rebuttal", review.model_dump()
             )
+            if self.paper_mode and (not supplemental or any(o.status != "success" for o in supplemental)):
+                raise EvidenceUnavailable("Required rebuttal experiments were not completed")
+            evidence += supplemental
         if meta is None:
             meta = self.meta_review(prefix + "/meta", draft, review, evidence)
         revision_index = 0
@@ -1186,6 +1242,21 @@ class ResearchController(ResearchStages):
         self.research_diagnostics = []
         self.research_deferrals = []
         try:
+            if self.paper_mode:
+                from .literature import google_available
+                if not self.allow_network_literature:
+                    raise EvidenceUnavailable("ScientistTwo requires --allow-literature-network")
+                if not self.literature_transport and not google_available():
+                    raise EvidenceUnavailable("Google Search requires SERPER_API_KEY")
+                self.store.set("paper/protocol", self.store.put_json({
+                    "paper": "arXiv:2609.19644v1", "mode": self.config.workflow.profile,
+                    "model": self.config.model, "effort": self.config.provider.reasoning_effort,
+                    "problem": self.config.workflow.paper.model_dump(), "synthetic": self.backend.synthetic,
+                    "initial_candidates": self.config.workflow.paper.initial_count,
+                    "evolution_rounds": self.config.search_rounds,
+                    "assumptions": ["Initial count is configurable", "k=0 precedes four evolution rounds",
+                                    "Independent Codex implementation of ScholarPeer and integrity audits"],
+                }, "paper-protocol"))
             self.runner.preflight()
             if self.research_enabled and self.config.workflow.require_pdf:
                 from .compiler import IsolatedCompiler
@@ -1257,6 +1328,13 @@ class ResearchController(ResearchStages):
                     status="blocked",
                 )
             self.baseline_candidate = base
+            if self.paper_mode:
+                if not self.paper_screen("baseline", base, self.baselines["full"], "reproduction"):
+                    raise EvidenceUnavailable("Baseline failed the specification check")
+                self.store.set("paper/baseline", self.store.put_json({
+                    "published": self.config.workflow.paper.model_dump(),
+                    "reproduced": {k: v.model_dump() for k, v in self.baselines.items()},
+                }, "paper-baseline"))
             self.transition(
                 "search", "search", "Screen, scale and evolve hypotheses using measured evidence"
             )
@@ -1267,9 +1345,12 @@ class ResearchController(ResearchStages):
                 if self.config.mode == "smoke"
                 else self.config.search_rounds
             )
+            initial = self.config.workflow.paper.initial_count if self.paper_mode else 2
+            if self.paper_mode:
+                rounds += 1
             for i in range(rounds):
                 if i == 0:
-                    candidates = [(idea, [], None, None) for idea in ideas[:2]]
+                    candidates = [(idea, [], None, None) for idea in ideas[:initial]]
                 else:
                     if self.research_enabled:
                         try:
@@ -1298,9 +1379,16 @@ class ResearchController(ResearchStages):
                     if self.research_enabled:
                         novelty_idea, _ = self.research_novelty(f"evolve/{i}/novelty", evolved.idea)
                         evolved = evolved.model_copy(update={"idea": novelty_idea})
-                    candidates = [(idea, [], None, None) for idea in ideas[i + 1 : i + 2]] + [
+                    index = initial + i - 1
+                    candidates = [(idea, [], None, None) for idea in ideas[index : index + 1]] + [
                         (evolved.idea, list(dict.fromkeys([*[t["id"] for t in self.trials], implementation_parent["id"]])), implementation_parent, evolved.change_plan)
                     ]
+                if self.paper_mode:
+                    self.store.set(f"paper/round/{i}", self.store.put_json({
+                        "k": i, "proposals": [{"title": item[0].title, "kind": "evolved" if item[2] else "seed"}
+                                               for item in candidates],
+                        "previous_trials": [t["id"] for t in self.trials],
+                    }, "paper-round-plan"))
                 for j, (idea, parents, implementation_parent, change_plan) in enumerate(candidates):
                     try:
                         trial = self.evaluate(f"search/{i}/{j}", idea, parents,
@@ -1324,6 +1412,11 @@ class ResearchController(ResearchStages):
                         break
                 if search_deferred or len(successful) >= self.config.success_target:
                     break
+            if self.paper_mode:
+                self.store.set("paper/successes", [t["id"] for t in successful])
+                if not successful:
+                    return self.finish("no_successful_idea",
+                        "No successful full-set idea after the initial batch and four refinements")
             if self.best is None:
                 best = {
                     "id": "baseline",
@@ -1344,8 +1437,20 @@ class ResearchController(ResearchStages):
                 if meta.decision == "ReviseManuscript":
                     return self.finish("manuscript_revision_limit", "Negative-outcome manuscript remains unresolved within editorial allowance", status="blocked")
             if self.config.mode == "research" and self.best:
+                previous = None
                 for cycle in range(self.config.meta_refinements + 1):
-                    best, meta = self.downstream(f"method/{cycle}", best)
+                    try:
+                        best, meta = self.downstream(f"method/{cycle}", best)
+                    except UnsupportedContribution as error:
+                        if not self.paper_mode or previous is None:
+                            raise
+                        # A new numerical winner failed attribution. Keep the last
+                        # already reviewed code/manuscript pair, never mix versions.
+                        best, attribution = previous
+                        self.set_best(best)
+                        self.store.set("paper/current_attribution", attribution)
+                        self.store.set("paper/meta_rollback", {"cycle": cycle, "reason": str(error)})
+                        break
                     if meta.decision == "ReviseManuscript":
                         return self.finish(
                             "manuscript_revision_limit",
@@ -1356,12 +1461,22 @@ class ResearchController(ResearchStages):
                         break
                     if meta.decision != "ReviseMethod":
                         raise IntegrityError("Unknown meta-review action")
+                    if self.paper_mode:
+                        previous = (best, self.store.get("paper/current_attribution"))
                     best, improved = self.refine(f"meta/{cycle}", best, {
                         "meta": meta.model_dump(),
                         "evidence": [e.model_dump() for e in self.downstream_evidence],
                     })
                     if not improved:
                         break
+                    if self.paper_mode:
+                        # Reviews and supplemental requests refer to the old method.
+                        # Their artifacts and search traces remain in the store.
+                        self.scientific_reviews = []
+                        self.supplementary_records = {}
+                        self.research_diagnostics = []
+            if self.paper_mode:
+                self.paper_extract(best)
             self.transition(
                 "freeze", "freeze", "Freeze selected method before protected final grading"
             )
@@ -1372,6 +1487,10 @@ class ResearchController(ResearchStages):
             }
             self.store.set("live_frozen", frozen)
             return self.finalize(frozen)
+        except UnsupportedContribution as error:
+            return self.finish("unsupported_contribution", str(error))
+        except EvidenceUnavailable as error:
+            return self.finish("paper_evidence_incomplete", str(error), status="blocked")
         except AgentOutputError as error:
             self.store.event("live/invalid-agent-output",
                              self.store.get("live_state", {"stage": "created"})["stage"], str(error))

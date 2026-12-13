@@ -1,0 +1,11 @@
+{
+  "title": "Illustrative regression problem for the controller",
+  "url": "https://example.org/synthetic-regression",
+  "problem": "Synthetic example only. Replace this field with the source paper's objective, experiments, reference implementation details, task rules, data splits, metrics and constraints.",
+  "table": "Illustrative main table, full evaluation, same units as the adapter",
+  "metric": "mse",
+  "direction": "minimize",
+  "reported_value": 1.0,
+  "initial_count": 2,
+  "benchmark_id": null
+}

@@ -36,7 +36,7 @@ def receipts(root):
                relay.read_json(path / "response.json", relay.RESPONSE_LIMIT))
 
 
-def diagnose(root, db):
+def diagnose(root, db, *, paper=False):
     def saved(key):
         row = db.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
         return json.loads(row[0]) if row else None
@@ -46,7 +46,16 @@ def diagnose(root, db):
         return Decision("done", "campaign_complete")
     if saved("live_final") or saved("live_frozen"):
         return Decision("hold", "final_evaluation_boundary")
-    if saved("inherited_model_accounting_ref") or not saved("live_pilot_launch_ref"):
+    if paper:
+        if not saved("paper/protocol") or saved("live_pilot_launch_ref"):
+            return Decision("hold", "requires_native_paper_protocol")
+        pending = db.execute(
+            "SELECT 1 FROM metadata m WHERE m.key LIKE 'research/literature/request/%' "
+            "AND NOT EXISTS (SELECT 1 FROM calls c WHERE c.key=m.key) LIMIT 1"
+        ).fetchone()
+        if pending:
+            return Decision("hold", "literature_request_uncommitted")
+    if saved("inherited_model_accounting_ref") or (not paper and not saved("live_pilot_launch_ref")):
         return Decision("hold", "requires_original_direct_pilot")
     backend = saved("live_backend") or {}
     if backend.get("backend") != "codex" or backend.get("synthetic") is not False:
@@ -95,7 +104,7 @@ def diagnose(root, db):
     return Decision("resume", cause, calls, operations)
 
 
-def inspect(root):
+def inspect(root, *, paper=False):
     if (root / ".no-auto-resume").exists():
         return Decision("hold", "operator_stop")
     try:
@@ -107,7 +116,7 @@ def inspect(root):
             uri = (root / "campaign.sqlite").as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True)) as db:
                 db.execute("BEGIN")
-                return diagnose(root, db)
+                return diagnose(root, db, paper=paper)
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, RuntimeError) as error:
         # Stored payloads and exception messages can contain private research inputs.
         return Decision("hold", "checkpoint_unverified_" + type(error).__name__)
@@ -117,10 +126,13 @@ def report(decision, **extra):
     print(json.dumps({"time": time.time(), **asdict(decision), **extra}), flush=True)
 
 
-def supervise(root, command, *, delay=5):
+def supervise(root, command, *, delay=5, paper=False):
+    def current():
+        return inspect(root, paper=True) if paper else inspect(root)
+
     previous, attempts, last_action = None, 0, None
     while True:
-        decision = inspect(root)
+        decision = current()
         if decision.action != last_action:
             report(decision)
         last_action = decision.action
@@ -137,7 +149,7 @@ def supervise(root, command, *, delay=5):
             return 2
         # Let a manual restart acquire the lock first. The runner checks it again.
         time.sleep(delay * 2 ** (attempts - 1))
-        if inspect(root) != decision:
+        if current() != decision:
             continue
         report(decision, attempt=attempts)
         try:
@@ -154,12 +166,19 @@ def main():
     parser.add_argument("campaign", type=Path)
     parser.add_argument("--allow-live", action="store_true", help="Stay attached and resume safe checkpoints")
     parser.add_argument("--resume-launcher", type=Path, help="Trusted campaign-specific executable accepting --allow-live")
+    parser.add_argument("--paper", action="store_true", help="Native ScientistTwo Codex max campaign")
+    parser.add_argument("--allow-literature-network", action="store_true")
     args = parser.parse_args()
+    if args.paper and args.allow_live and (not args.allow_literature_network or args.resume_launcher):
+        parser.error("--paper requires --allow-literature-network and the original native resume command")
     root = args.campaign.resolve(strict=True)
     if not args.allow_live:
-        report(inspect(root))
+        report(inspect(root, paper=args.paper))
         return 0
-    if args.resume_launcher:
+    if args.paper:
+        command = [str(Path(sys.executable).with_name("scientisttwo")), "live", "resume",
+                   str(root), "--allow-live", "--allow-literature-network"]
+    elif args.resume_launcher:
         command = [str(args.resume_launcher.resolve(strict=True)), "--allow-live"]
     else:
         command = [str(Path(sys.executable).with_name("scientisttwo")), "live-pilot", "resume",
@@ -170,7 +189,7 @@ def main():
         except BlockingIOError:
             report(Decision("active", "watcher_already_attached"))
             return 0
-        return supervise(root, command)
+        return supervise(root, command, paper=args.paper)
 
 
 if __name__ == "__main__":

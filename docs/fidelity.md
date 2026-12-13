@@ -5,6 +5,11 @@ This is an independent methodological implementation informed by
 lifecycle for inspection and experimentation. It is not the authors' release or
 an empirical reproduction of their reported results.
 
+The [scientisttwo-codex-max profile](scientisttwo.md) adds paper-specific
+decision rules, Google-ranked literature, independent review agents, evidence
+re-execution and optional benchmark aggregation. The following table describes
+the older general-purpose profiles and the default pilot.
+
 | Mechanism | Implementation | Boundary or adaptation |
 | --- | --- | --- |
 | Limitation analysis and hypotheses | Separate structured roles, bounded retries, source records, novelty checks | Supplied or explicitly enabled retrieved evidence; no guarantee of global novelty |

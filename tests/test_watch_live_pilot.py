@@ -114,3 +114,14 @@ def test_legacy_wrapper_forwards_stdin_and_enforces_effort(tmp_path, monkeypatch
     result = subprocess.run([wrapper, "exec", *args], input="test", capture_output=True, text=True, check=True)
     assert json.loads(result.stdout) == [["exec", "-c", 'model_reasoning_effort="max"', *args], "test"]
     assert subprocess.run([wrapper, "exec", "-c", 'model_reasoning_effort="low"']).returncode == 2
+
+def test_native_paper_watcher_requires_opt_in_and_resolved_search(watcher, pilot):
+    assert watcher.inspect(pilot.root, paper=True).action == "hold"
+    pilot.set("live_pilot_launch_ref", None)
+    pilot.set("paper/protocol", pilot.put_json({"fixture": True}))
+    assert watcher.inspect(pilot.root).action == "hold"
+    assert watcher.inspect(pilot.root, paper=True).action == "resume"
+    pilot.set("research/literature/request/example", {"started": "fixture"})
+    assert watcher.inspect(pilot.root, paper=True).reason == "literature_request_uncommitted"
+    pilot.set("live_state", {"status": "complete", "outcome": "no_successful_idea"})
+    assert watcher.inspect(pilot.root, paper=True).action == "done"

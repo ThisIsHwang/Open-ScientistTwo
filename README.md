@@ -8,6 +8,11 @@ The [optional recovery watcher](docs/live.md#automatic-recovery) can resume
 an interrupted Codex pilot after checking its saved work and remaining budget.
 The original project is [duyvuleo/Open-ScientistTwo](https://github.com/duyvuleo/Open-ScientistTwo).
 
+For a new research problem, use the [ScientistTwo Codex max profile](docs/scientisttwo.md).
+It separates initial evaluation from four evolutionary rounds, stops when no idea
+succeeds, tests component attribution and runs a search-grounded review cycle.
+The 107-task comparison is optional. Existing pilot settings stay separate.
+
 An independent, experimental implementation of the research workflow described in
 [ScientistTwo: Pioneering the Human Knowledge Frontier with Autonomous AI](https://arxiv.org/abs/2609.19644).
 This project is unofficial and is not affiliated with the paper's authors.

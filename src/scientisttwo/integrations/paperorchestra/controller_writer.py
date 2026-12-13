@@ -383,6 +383,18 @@ class ControllerTransport:
                           instruction=EVIDENCE_AUTHORITY_INSTRUCTION + " " + PROMPTS["paperorchestra_model"],
                           response_instruction=EVIDENCE_AUTHORITY_INSTRUCTION + " " + inputs["response_instruction"])
             inputs["method_protocol_context"] = self.writer_context
+            if getattr(self.controller, "paper_mode", False):
+                inputs["paper_contract"] = {
+                    "problem": self.controller.config.workflow.paper.model_dump(),
+                    "attribution": store.json(store.get("paper/current_attribution")),
+                    "format": "ICLR 2025",
+                }
+                inputs["instruction"] += (
+                    " Include a main comparison table with the full reproduced baseline and selected "
+                    "method in evaluator units with sufficient precision. Cite verified scholarly papers "
+                    "using the supplied keys. Give self-contained reproduction instructions. "
+                    "Distinguish published results from measured values."
+                )
             if self.scope_instruction:
                 inputs.update(writing_scope=self.writing_scope,
                     instruction=self.scope_instruction + " " + inputs["instruction"],

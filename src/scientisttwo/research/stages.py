@@ -12,6 +12,7 @@ from .contracts import (BaselinePlan, FullSetHandoff, SelectionReview, AblationD
                         ControlReview, MethodDisposition)
 from .literature import LiteratureConfig, NoveltyAssessment, retrieve_literature, validate_novelty
 from .diagnostic_stages import DiagnosticStages
+from .paper import EvidenceUnavailable, PaperStages
 
 
 ROLE_INSTRUCTIONS = {
@@ -42,7 +43,7 @@ class ResearchAdmissionDeferred(RuntimeError):
     """An optional block was not admitted so existing evidence can be closed out."""
 
 
-class ResearchStages(DiagnosticStages):
+class ResearchStages(PaperStages, DiagnosticStages):
     def scientific_history(self):
         return [{"id": trial["id"], "idea": trial["idea"],
                  "decision": trial["decision"], "execution_status": trial["result"]["status"],
@@ -104,7 +105,7 @@ class ResearchStages(DiagnosticStages):
                 or token_limit and tokens + estimate + reserve_tokens > token_limit
                 or remaining <= self.config.campaign_seconds * fraction):
             reason = "Insufficient remaining resources for block and reserved closing work: " + key
-            if not optional:
+            if not optional or self.paper_mode:
                 raise LiveBudgetExhausted(reason)
             value.update(status="deferred", reason=reason, used_model_calls=calls,
                          used_experiments=exp, observed_tokens=tokens,
@@ -128,17 +129,28 @@ class ResearchStages(DiagnosticStages):
             original = self.store.put_json(local, "literature-input")
             self.store.set("research_local_sources", original)
         local = self.store.json(original)
-        bundle = retrieve_literature(self.store, LiteratureConfig.model_validate(self.config.workflow.literature),
-                                     idea.hypothesis, local,
-                                     allow_network=self.allow_network_literature and self.config.workflow.network_literature)
+        if self.paper_mode:
+            from .paper import SearchTerms
+            terms = self.ask(key + "/query", "paper_query", {
+                "title": idea.title, "hypothesis": idea.hypothesis,
+            }, SearchTerms)
+            bundle = self.paper_search(terms.query)
+        else:
+            bundle = retrieve_literature(self.store, LiteratureConfig.model_validate(self.config.workflow.literature),
+                                         idea.hypothesis, local,
+                                         allow_network=self.allow_network_literature and self.config.workflow.network_literature)
         def validate(value):
             try:
-                return validate_novelty(value, bundle)
+                verification = validate_novelty(value, bundle)
+                if self.paper_mode and verification.effective_status != "verified_scope":
+                    raise AgentOutputError("Novelty assessment must evaluate both scholarly papers")
+                return verification
             except ValueError as error:
                 raise AgentOutputError(str(error)) from error
         assessment = self.ask(key, "novelty_checker", {
             "idea": {k: v for k, v in idea.model_dump().items() if k not in {"novelty_score", "novelty_scope"}},
             "literature": bundle,
+            **({"requirements": "Compare BOTH references. Cite both source IDs. Use verified_scope only if the supplied papers support a scoped comparison."} if self.paper_mode else {}),
         }, NoveltyAssessment, validator=validate)
         verification = validate_novelty(assessment, bundle)
         result = verification.model_dump(mode="json")
@@ -174,7 +186,8 @@ class ResearchStages(DiagnosticStages):
     def research_baseline(self):
         baseline = self.adapter.baseline()
         mode = self.config.workflow.baseline_mode
-        allowed = self.adapter.context().get("baseline_modes", ["prepared_reference"])
+        allowed = self.adapter.context().get("baseline_modes",
+            ["reconstruct_from_sources"] if self.paper_mode else ["prepared_reference"])
         if mode not in allowed:
             raise ValueError("Task does not authorize the requested baseline preparation mode")
         plan = self.ask("baseline/plan", "baseline_plan", {
@@ -321,12 +334,13 @@ class ResearchStages(DiagnosticStages):
         for trial in successful:
             comparison = self.comparison(Observation.model_validate(trial["result"]),
                                          Observation.model_validate(best["result"]))
-            if comparison["valid"] and abs(comparison.get("delta", 0)) <= self.config.development.epsilon:
+            if comparison["valid"] and (self.paper_mode or abs(comparison.get("delta", 0)) <= self.config.development.epsilon):
                 eligible.append(trial["id"])
         if best["id"] not in eligible:
             eligible.append(best["id"])
         selection = self.ask("selection/review", "selection_review", {
             "candidates": successful, "eligible_ids": eligible,
+            **({"selection_rule": "Select the best full-set Good candidate from all eligible IDs using metrics, execution logs and robustness. Explain tradeoffs."} if self.paper_mode else {}),
             "comparison_policy": self.config.development.model_dump(),
             "evidence_package": self.evidence_package([v["result"] for v in successful], trials=self.trials),
         }, SelectionReview)
@@ -601,10 +615,19 @@ class ResearchStages(DiagnosticStages):
             errors = validate_live_review_scale(value) + validate_review_references(
                 value, evidence_ids=set(ledger["entries"]), claim_ids={c.id for c in manuscript.claims},
                 prior_concerns=list(latest.values()))
+            if self.paper_mode and value.score < 8 and not any(
+                    c.resolution != "resolved" for c in value.concerns):
+                errors.append("Provide concrete unresolved concerns for rebuttal below 8")
             if errors:
                 raise AgentOutputError("; ".join(errors))
 
+        peer = {}
+        if self.paper_mode:
+            peer = {"scholarpeer": self.paper_peer(key, manuscript, self.authoritative_writer_context(bundle)),
+                    "review_protocol": "Synthesize the literature, missing baselines, historian and Q&A evidence, strengths, weaknesses and questions. A score below 8 requires concrete open concerns for the rebuttal planner."}
         review = self.ask(key, "scientific_review", {
+            **peer,
+            **({"instruction": ROLE_INSTRUCTIONS["scientific_review"] + " Use the independent ScholarPeer assessment, including the historical context, baseline gaps and four question-answer pairs, to produce the final review. Include strengths, weaknesses and targeted questions."} if self.paper_mode else {}),
             "score_contract": {"minimum": 1, "maximum": 10, "score_scale": 10,
                 "early_stop_threshold": 8, "acceptance_scope": "internal_workflow_only",
                 "instruction": "Use the same 1–10 scale for all ratings. The criterion is faithful evidence and the declared task scope, not invented novelty. A low score is not an executable experiment request; report only real, stable concerns."},
@@ -624,7 +647,9 @@ class ResearchStages(DiagnosticStages):
         ref = self.store.put_json(review, "scientific-review")
         self.store.set("research_review/" + key, ref)
         self.store.set("research_review_gate", gate.model_dump())
-        result = LiveReview(score=review.score if gate.accepted else min(review.score, 7),
+        if self.paper_mode and checks.status != "pass":
+            raise EvidenceUnavailable("Integrity checks failed during peer review")
+        result = LiveReview(score=review.score if self.paper_mode or gate.accepted else min(review.score, 7),
             concerns=[c.text for c in review.concerns if c.resolution != "resolved"] or ([] if gate.accepted else gate.reasons),
             review_ref=ref)
         self.store.set("live_review", self.store.put_json(result, "live-review"))

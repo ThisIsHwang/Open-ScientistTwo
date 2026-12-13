@@ -86,7 +86,7 @@ def invoke(app, *args):
 def test_profiles_are_model_free_and_have_paper_defaults(app):
     result, value = invoke(app, "profiles")
     assert result.exit_code == 0, result.output
-    assert set(value["profiles"]) == {"offline-pilot", "research-pilot", "paper-methodology"}
+    assert set(value["profiles"]) == {"offline-pilot", "research-pilot", "paper-methodology", "scientisttwo-codex-max"}
     assert value["profiles"]["paper-methodology"]["workflow"]["seed_ideas"] == 5
     assert value["profiles"]["paper-methodology"]["limitation_rounds"] == 16
     assert not value["execution_authorized"] and value["live_model_calls"] == 0

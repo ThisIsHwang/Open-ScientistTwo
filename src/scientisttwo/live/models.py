@@ -270,6 +270,31 @@ class LiveSpec(Record):
     def valid(self):
         from ..providers.config import assert_credential_free
         assert_credential_free(self.provider, self.model_dump(mode="json"))
+        from ..research.policy import PAPER_PROFILE, profile_updates
+        if self.workflow.profile == PAPER_PROFILE:
+            problem = self.workflow.paper
+            if not problem:
+                raise ValueError("A frozen paper problem and reported SOTA are required")
+            expected = profile_updates(PAPER_PROFILE, problem=problem)
+            workflow = expected.pop("workflow")
+            if (self.provider.kind != "codex" or self.mode != "research" or self.model_retries
+                    or self.token_stop_threshold is None):
+                raise ValueError("ScientistTwo requires budgeted Codex max research with model_retries=0")
+            if (any(getattr(self, k) != v for k, v in expected.items())
+                    or any(getattr(self.workflow, k) != getattr(workflow, k)
+                           for k in ("seed_ideas", "baseline_mode", "max_ablation_plans",
+                                     "network_literature", "literature", "closing_fraction"))
+                    or self.workflow.writer_backend != "paperorchestra"
+                    or self.workflow.paperorchestra_writing_scope != "upstream"):
+                raise ValueError("ScientistTwo loop, Google Search, baseline or PaperOrchestra settings changed")
+            from .evaluation import metric_specs
+            if (problem.metric != self.development.metric
+                    or problem.direction != metric_specs(self.development)[problem.metric].direction):
+                raise ValueError("Published metric and direction must match the development contract")
+            if any(s.id == "original-paper" for s in self.sources):
+                raise ValueError("original-paper is reserved for the frozen paper")
+        elif self.workflow.paper is not None:
+            raise ValueError("Unexpected paper input outside the reproduction profile")
         if self.native.mode != "baseline":
             raise ValueError("Live campaigns start from a frozen baseline manifest")
         if len({s.id for s in self.sources}) != len(self.sources) or any(

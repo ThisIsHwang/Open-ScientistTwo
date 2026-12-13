@@ -394,7 +394,15 @@ def _selection(store, config, adapter):
         if canonical(observed) != canonical(trial["result"]) or observed.phase != "full":
             raise IntegrityError("Selection candidate is not committed full-development evidence")
         comparison = compare(observed, chosen_observation)
-        if comparison["valid"] and comparison.get("delta", 0) > config.development.epsilon:
+        if getattr(config.workflow, "paper", None):
+            from .paper import published_comparison
+            baseline = store.json(store.get("paper/baseline"))["reproduced"]["full"]
+            ref_obs = Observation.model_validate(baseline)
+            published = published_comparison(config, observed, compare(observed, ref_obs))
+            if (trial["decision"]["decision"] != "Good" or not published["improved"]
+                    or trial["id"] not in eligible):
+                raise IntegrityError("Paper selector received an ineligible full-development candidate")
+        elif comparison["valid"] and comparison.get("delta", 0) > config.development.epsilon:
             raise IntegrityError("Selection chose a numerically inferior candidate")
     return [
         {
@@ -712,11 +720,13 @@ def audit_research(output, *, reexecute=False, include_final=False):
                 adapter.bind_source(store.get("authorized_source_snapshot"))
         with tempfile.TemporaryDirectory(prefix="scientisttwo-research-audit-") as temporary:
             replay = _ReplayStore(Path(temporary), store)
+            from .paper_audit import verify_paper
             try:
                 for name, callback in (
                     ("literature_and_novelty", lambda: _literature(store, replay)),
                     ("full_stage_handoffs", lambda: _handoffs(store, replay, adapter)),
                     ("selection", lambda: _selection(store, config, adapter)),
+                    ("paper_protocol", lambda: verify_paper(store, config)),
                     ("parent_edits", lambda: audit_parent_edits(store, adapter)),
                     ("manuscripts", lambda: _manuscripts(store, replay, config)),
                     ("diagnostics", lambda: _diagnostics(store, replay, adapter)),

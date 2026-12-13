@@ -92,6 +92,24 @@ def write_report(store, config, synthetic):
         summary["research_manuscript"] = {"bundle_ref": bundle_ref, **bundle}
     summary["engine_version"] = getattr(config, "engine_version", "legacy-live-v1")
     summary["workflow_profile"] = config.workflow.profile if summary["engine_version"] == "research-v2" else "legacy"
+    if getattr(getattr(config, "workflow", None), "paper", None) is not None:
+        def paper_record(key):
+            reference = store.get("paper/" + key)
+            return store.json(reference) if reference else None
+
+        review = store.json(store.get("live_review")) if store.get("live_review") else {}
+        summary["scientisttwo"] = {
+            "input_id": config.workflow.paper.benchmark_id,
+            "reasoning_effort": config.provider.reasoning_effort,
+            "protocol_ref": store.get("paper/protocol"),
+            "full_set_good": store.get("paper/successes", []),
+            "rounds": [item for i in range(5) if (item := paper_record(f"round/{i}"))],
+            "integrity_ref": store.get("paper/current_integrity"),
+            "table_summary_ref": store.get("paper/table_summary"),
+            "internal_review_score": review.get("score"),
+            "review_system": "independent ScholarPeer reconstruction",
+            "scope": "Simulation with Codex max. Scientific judgments require independent validation.",
+        }
     ref = store.put_json(summary, "live-summary")
     store.set("live_summary_ref", ref)
     (store.root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

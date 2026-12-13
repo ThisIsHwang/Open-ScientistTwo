@@ -1,5 +1,9 @@
 # Explicit live execution
 
+For the paper-derived workflow, see [ScientistTwo with Codex max](scientisttwo.md).
+Use `live create --paper-problem` with a prepared native task. This profile
+uses an explicit network grant for literature retrieval.
+
 The default `run` command uses scripted agents. Live execution is a separate
 opt-in path that can consume model quota and compute. Authenticate the selected
 model transport outside this repository; do not put credentials in task JSON,

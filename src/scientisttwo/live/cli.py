@@ -16,7 +16,7 @@ from .runtime import Budget, DevelopmentRunner
 from .workspace_task import task_spec, freeze_workspace, preflight
 from .suite_cli import app as suite_app
 from .workspace import validate_baseline_contract, live_readiness
-from ..research.policy import profile_updates
+from ..research.policy import PAPER_PROFILE, PaperProblem, profile_updates
 from ..providers.config import ModelProvider, readiness as provider_readiness
 
 app = typer.Typer(
@@ -66,6 +66,7 @@ def create(
     agent_output_retries: int = typer.Option(0, min=0, max=1, help="Bounded correction of completed outputs with invalid citation/seed contracts; uses the same budgets."),
     supplementary_seed_count: int = typer.Option(2, min=1, max=32, help="Maximum exact fresh seed count offered to each supplementary batch; requests are never silently shortened."),
     workflow_profile: str = "research-pilot",
+    paper_problem: Path | None = typer.Option(None, help="Original paper JSON. Selects ScientistTwo with Codex max."),
     literature_network: bool = False,
     compiler_image: str | None = None,
     require_pdf: bool = False,
@@ -84,6 +85,14 @@ def create(
     allow_insecure_http: bool = typer.Option(False, help="Explicitly permit non-loopback HTTP for a trusted custom endpoint."),
 ):
     """Freeze live configuration without enabling execution or making model calls."""
+    problem = PaperProblem.model_validate_json(paper_problem.read_text()) if paper_problem else None
+    if problem is not None:
+        if workflow_profile not in (PAPER_PROFILE, "research-pilot"):
+            raise ValueError("--paper-problem conflicts with the requested workflow")
+        workflow_profile = PAPER_PROFILE
+        mode = "research"
+    if workflow_profile == PAPER_PROFILE and not problem:
+        raise ValueError("--paper-problem is required for the reproduction profile")
     native = task_spec(json.loads(native_manifest.read_text()))
     config = LiveSpec(
         native=native,
@@ -105,9 +114,12 @@ def create(
         supplementary_seed_count=supplementary_seed_count,
         implementation=implementation_identity(),
     )
-    config = config.model_copy(update=profile_updates(workflow_profile))
-    config.workflow.network_literature = literature_network
-    config.workflow.literature = {"providers": ["local", "arxiv", "crossref"], "max_requests": 64} if literature_network else {}
+    config = config.model_copy(update=profile_updates(workflow_profile, problem=problem))
+    if problem:
+        config.max_prompt_chars = 1_000_000
+    else:
+        config.workflow.network_literature = literature_network
+        config.workflow.literature = {"providers": ["local", "arxiv", "crossref"], "max_requests": 64} if literature_network else {}
     config.workflow.compiler_image = compiler_image
     config.workflow.require_pdf = require_pdf
     config.workflow.template_directory = str(template_directory.resolve()) if template_directory else None
@@ -131,6 +143,9 @@ def create(
         )
     adapter = load_development(native, config.development)
     validate_baseline_contract(adapter)
+    if problem and "reconstruct_from_sources" not in adapter.context().get(
+            "baseline_modes", ["reconstruct_from_sources"]):
+        raise ValueError("The selected adapter does not support baseline reconstruction")
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x") as stream:
         stream.write(config.model_dump_json(indent=2) + "\n")
@@ -175,6 +190,10 @@ def check(manifest: Path):
         except OSError:
             images[image] = None
     checks.update(images=images, model_access="unverified_without_inference", live_model_calls=0)
+    if config.workflow.profile == PAPER_PROFILE:
+        from ..research.literature import google_available
+        checks["google_search_configured"] = google_available()
+        checks["ready"] &= checks["google_search_configured"]
     checks["writer_ready"] = True
     if config.workflow.writer_backend == "paperorchestra":
         from ..integrations.paperorchestra.runtime import verify_upstream
@@ -259,7 +278,7 @@ def execute(config, output, allow_live, allow_literature_network=False, *, execu
             emit({"state": state, "report": str(output / "report.md")})
             if state["status"] != "complete" or state["outcome"] not in {
                 "development_improvement",
-                "no_improvement",
+                "no_improvement", "no_successful_idea", "unsupported_contribution",
             }:
                 raise typer.Exit(2)
         finally:

@@ -13,11 +13,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 import json
+import os
 import re
 import time
 from typing import Literal, Protocol
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import xml.etree.ElementTree as ET
 
@@ -36,17 +37,17 @@ _ARXIV = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$"
 
 class LiteratureConfig(Record):
     schema_version: Literal["research-literature-v1"] = SCHEMA_VERSION
-    providers: list[Literal["local", "arxiv", "crossref"]] = ["local"]
+    providers: list[Literal["local", "arxiv", "crossref", "google"]] = ["local"]
     max_results_per_provider: int = Field(default=4, ge=1, le=20)
     max_sources: int = Field(default=8, ge=1, le=40)
     max_requests: int = Field(default=16, ge=1, le=200)
     max_document_bytes: int = Field(default=2_000_000, ge=256, le=10_000_000)
     max_passages: int = Field(default=4, ge=1, le=10)
     max_passage_chars: int = Field(default=2000, ge=100, le=10_000)
-    request_timeout_seconds: float = Field(default=20, gt=0, le=60)
+    request_timeout_seconds: float = Field(default=20.0, gt=0, le=60)
     max_retries: int = Field(default=1, ge=0, le=2)
-    retry_backoff_seconds: float = Field(default=1, ge=0, le=10)
-    max_wait_seconds: float = Field(default=30, ge=3, le=60)
+    retry_backoff_seconds: float = Field(default=1.0, ge=0, le=10)
+    max_wait_seconds: float = Field(default=30.0, ge=3, le=60)
     retrieve_arxiv_html: bool = True
     minimum_references: int = Field(default=2, ge=2, le=10)
 
@@ -164,7 +165,8 @@ def _validate_url(url: str) -> None:
     ):
         raise ValueError("Only public HTTPS provider endpoints are permitted")
     permitted = (
-        parsed.hostname == "export.arxiv.org"
+        parsed.hostname == "google.serper.dev" and parsed.path == "/search"
+        or parsed.hostname == "export.arxiv.org"
         and parsed.path == "/api/query"
         or parsed.hostname == "arxiv.org"
         and parsed.path.startswith("/html/")
@@ -181,11 +183,24 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def google_available() -> bool:
+    return bool(os.environ.get("SERPER_API_KEY", "").strip())
+
+
 def public_transport(url: str, *, timeout: float, max_bytes: int) -> HTTPResponse:
     _validate_url(url)
     request = Request(
         url, headers={"User-Agent": "ScientistTwo-research/1.0", "Accept-Encoding": "identity"}
     )
+    if urlsplit(url).hostname == "google.serper.dev":
+        # Only the logical query is cached. The search credential never appears
+        # in a URL, model prompt, frozen configuration or HTTP error body.
+        if not google_available():
+            raise NetworkDisabledError("Google Search requires SERPER_API_KEY")
+        query = parse_qs(urlsplit(url).query)["q"][0]
+        request = Request("https://google.serper.dev/search", data=canonical({"q": query, "num": 10}),
+                          headers={"Content-Type": "application/json",
+                                   "X-API-KEY": os.environ["SERPER_API_KEY"].strip()})
     # Disable ambient proxies and authentication handlers; credentials are never forwarded.
     opener = build_opener(ProxyHandler({}), _NoRedirect())
     try:
@@ -440,6 +455,49 @@ class LocalLiteratureProvider:
                 )
             )
         return results
+
+
+class GoogleLiteratureProvider:
+    """Google ranks papers. arXiv resolves their IDs and supplies real abstracts."""
+
+    def __init__(self, requests: _Requests):
+        self.requests = requests
+
+    def search(self, query: str) -> list[SourceRecord]:
+        url = "https://google.serper.dev/search?" + urlencode({"q": "site:arxiv.org/abs " + query})
+        receipt = self.requests.get(url)
+        if receipt["status"] != "retrieved":
+            return []
+        try:
+            results = json.loads(self.requests.store.read(receipt["body_ref"]))
+            if not isinstance(results, dict) or not isinstance(results.get("organic"), list):
+                raise ValueError
+        except (UnicodeError, ValueError):
+            receipt["parse_status"] = "invalid_google_results"
+            return []
+        ids = []
+        for item in results["organic"][:self.requests.config.max_results_per_provider]:
+            link = item.get("link") if isinstance(item, dict) else None
+            if not isinstance(link, str) or not link.startswith(("https://arxiv.org/abs/", "https://arxiv.org/pdf/")):
+                continue
+            identifier = _normalize_arxiv(link.split("?")[0].split("#")[0])
+            if identifier:
+                identifier = re.sub(r"v\d+$", "", identifier)
+                if identifier not in ids:
+                    ids.append(identifier)
+        if not ids:
+            return []
+        records = ArxivLiteratureProvider(self.requests)._query(
+            "https://export.arxiv.org/api/query?" + urlencode({"id_list": ",".join(ids), "max_results": len(ids)})
+        )
+        mapped = {v.id: v for v in records if v.passages and v.title.strip()}
+        ranked = []
+        for identifier in ids:
+            record = mapped.get("arxiv:" + identifier)
+            if record:
+                record.provenance.insert(0, receipt.copy())
+                ranked.append(record)
+        return ranked
 
 
 class ArxivLiteratureProvider:
@@ -708,8 +766,10 @@ def retrieve_literature(
                 store.read(receipt["body_ref"])
         return cached
     requests = _Requests(store, config, transport or public_transport)
-    sources = LocalLiteratureProvider(store, config, local_sources).search(query)
-    providers = {"arxiv": ArxivLiteratureProvider, "crossref": CrossrefLiteratureProvider}
+    sources = ([] if config.providers == ["google"] else
+               LocalLiteratureProvider(store, config, local_sources).search(query))
+    providers = {"arxiv": ArxivLiteratureProvider, "crossref": CrossrefLiteratureProvider,
+                 "google": GoogleLiteratureProvider}
     for name in config.providers:
         if name in providers:
             sources.extend(providers[name](requests).search(query))

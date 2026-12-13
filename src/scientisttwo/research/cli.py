@@ -17,7 +17,7 @@ from .acceptance import (
     prepare_acceptance_plan,
     validate_fresh_manifest,
 )
-from .policy import profile_updates
+from .policy import PAPER_PROFILE, profile_updates
 
 
 app = typer.Typer(
@@ -101,17 +101,37 @@ def _coverage_blockers(plan):
 
 @app.command("profiles")
 def profiles_command(
-    name: str | None = typer.Argument(None, help="Optional offline-pilot, research-pilot or paper-methodology."),
+    name: str | None = typer.Argument(None, help="Optional offline-pilot, research-pilot, paper-methodology or scientisttwo-codex-max."),
 ):
-    """Show frozen workflow policy defaults; never select a backend or run a campaign."""
+    """Show workflow templates; never select a backend or run a campaign."""
     try:
-        names = [name] if name else ["offline-pilot", "research-pilot", "paper-methodology"]
+        names = [name] if name else ["offline-pilot", "research-pilot", "paper-methodology", PAPER_PROFILE]
         values = {item: profile_updates(item) for item in names}
+        if PAPER_PROFILE in values:
+            values[PAPER_PROFILE]["workflow"] = {
+                **values[PAPER_PROFILE]["workflow"].model_dump(),
+                "writer_backend": "paperorchestra", "require_pdf": True,
+            }
         _emit({"schema_version": 1, "profiles": values, "live_model_calls": 0,
                "execution_authorized": False,
                "note": "Workflow iteration limits are not resource estimates or permission to launch."})
     except (ValueError, OSError) as error:
         _error("profiles", error)
+
+
+@app.command("paper-summary")
+def paper_summary_command(
+    campaigns: list[Path] = typer.Argument(..., help="Native paper campaign directories."),
+    held_out: Path | None = typer.Option(None, help="Optional JSON array of frozen external reviews."),
+):
+    """Aggregate Appendix A.1 campaigns offline. Never submit, review or train."""
+    from ..store import IntegrityError
+    from .paper_audit import HeldOutReview, collect, summarize
+    try:
+        external = [HeldOutReview.model_validate(x) for x in _load(held_out, list)] if held_out else []
+        _emit(summarize([collect(path.resolve()) for path in campaigns], external))
+    except (ValueError, IntegrityError, KeyError, TypeError, OSError) as error:
+        _error("paper-summary", error)
 
 
 @app.command("plan")

@@ -1,14 +1,56 @@
 """Frozen workflow choices; model backend and experiment task are independent."""
+
+import hashlib
+import json
+from pathlib import Path
 from typing import Literal
+import unicodedata
 
 from pydantic import Field, model_validator
 
 from ..models import Record
 
 
+PAPER_PROFILE = "scientisttwo-codex-max"
+
+
+def benchmark_titles():
+    return json.loads(Path(__file__).with_name("benchmark_titles.json").read_text())
+
+
+class PaperProblem(Record):
+    """Original paper inputs, frozen separately from the reproduced observations."""
+
+    title: str = Field(min_length=1, max_length=1000)
+    url: str = Field(pattern=r"^https://[^\s]+$", max_length=2000)
+    problem: str = Field(min_length=1, max_length=100_000)
+    table: str = Field(min_length=1, max_length=2000)
+    metric: str = Field(min_length=1)
+    direction: Literal["maximize", "minimize"]
+    reported_value: float = Field(allow_inf_nan=False, strict=True)
+    # N0 is not specified. Figure 9 distinguishes the initial batch from k=1..4.
+    initial_count: int = Field(default=2, ge=1, le=4)
+    benchmark_id: str | None = Field(default=None, pattern=r"^(neurips25|iclr26|icml26)-\d\d$")
+
+    @model_validator(mode="after")
+    def validate_task(self):
+        if self.benchmark_id:
+            text = unicodedata.normalize("NFKD", self.title).casefold()
+            normalized = "".join(c for c in text if c.isalnum())
+            if (
+                benchmark_titles().get(self.benchmark_id)
+                != hashlib.sha256(normalized.encode()).hexdigest()
+            ):
+                raise ValueError("Problem title differs from the selected Appendix A.1 row")
+        return self
+
+
 class ResearchPolicy(Record):
     version: Literal[1] = 1
-    profile: Literal["offline-pilot", "research-pilot", "paper-methodology"] = "research-pilot"
+    profile: Literal[
+        "offline-pilot", "research-pilot", "paper-methodology", "scientisttwo-codex-max"
+    ] = "research-pilot"
+    paper: PaperProblem | None = None
     seed_ideas: int = Field(default=3, ge=2, le=8)
     novelty_attempts: int = Field(default=2, ge=1, le=3)
     max_ablation_plans: int = Field(default=3, ge=1, le=6)
@@ -30,7 +72,9 @@ class ResearchPolicy(Record):
     paperorchestra_max_calls: int = Field(default=24, ge=1, le=120)
     # Optional adapter mitigation, not a model token cap. None retains the
     # original complete-response request and its existing 250000-character schema.
-    paperorchestra_max_response_chars: int | None = Field(default=None, ge=1, le=250_000, strict=True)
+    paperorchestra_max_response_chars: int | None = Field(
+        default=None, ge=1, le=250_000, strict=True
+    )
     # A soft scope choice; complete source and evidence validation remain mandatory.
     paperorchestra_writing_scope: Literal["upstream", "concise_note"] = "upstream"
     # Some Slurm Podman profiles enforce physical RAM but inherit the host's
@@ -44,6 +88,7 @@ class ResearchPolicy(Record):
                 raise ValueError("PaperOrchestra requires a pinned PDF image")
             if not self.paperorchestra_root:
                 from ..integrations.paperorchestra.runtime import bundled_upstream_root
+
                 # Preserve explicit frozen paths. Actual byte verification is a
                 # writer/preflight operation, not a model-schema side effect.
                 self.paperorchestra_root = str(bundled_upstream_root())
@@ -55,14 +100,46 @@ class ResearchPolicy(Record):
         return self
 
 
-def profile_updates(name):
-    if name not in {"offline-pilot", "research-pilot", "paper-methodology"}:
+def profile_updates(name, *, problem: PaperProblem | None = None):
+    if name not in {"offline-pilot", "research-pilot", "paper-methodology", PAPER_PROFILE}:
         raise ValueError("Unknown research workflow profile")
+    if name == PAPER_PROFILE:
+        return {
+            "engine_version": "research-v2",
+            "workflow": ResearchPolicy(
+                profile=name,
+                paper=problem,
+                seed_ideas=(problem.initial_count if problem else 2) + 4,
+                baseline_mode="reconstruct_from_sources",
+                max_ablation_plans=6,
+                network_literature=True,
+                literature={
+                    "providers": ["google"],
+                    "max_sources": 2,
+                    "max_results_per_provider": 10,
+                    "retrieve_arxiv_html": False,
+                    "max_requests": 200,
+                },
+                closing_fraction=0,
+                writing_refinements=1,
+            ),
+            "limitation_rounds": 16,
+            "search_rounds": 4,
+            "engineering_retries": 2,
+            "ablation_refinements": 1,
+            "review_rounds": 2,
+            "meta_refinements": 1,
+            "manuscript_revisions": 0,
+            "success_target": 4,
+        }
+    if problem is not None:
+        raise ValueError("Paper inputs require the ScientistTwo reproduction profile")
     paper = name == "paper-methodology"
     return {
         "engine_version": "research-v2",
-        "workflow": ResearchPolicy(profile=name, seed_ideas=5 if paper else 3,
-                                   max_ablation_plans=6 if paper else 3),
+        "workflow": ResearchPolicy(
+            profile=name, seed_ideas=5 if paper else 3, max_ablation_plans=6 if paper else 3
+        ),
         "limitation_rounds": 16 if paper else 2,
         "search_rounds": 4 if paper else 2,
         "engineering_retries": 2 if paper else 1,
