@@ -12,9 +12,17 @@ For a new research problem, use the [ScientistTwo Codex max profile](docs/scient
 It separates initial evaluation from four evolutionary rounds, stops when no idea
 succeeds, tests component attribution and runs a search-grounded review cycle.
 The 107-task comparison is optional. Existing pilot settings stay separate.
-New paper campaigns and standalone reviews default to **Google Scholar** via
-Serper. Choose [`public` search](docs/scholarpeer.md#choose-a-search-provider)
-for key-free arXiv and Crossref retrieval, or `google` for general Google Search.
+New paper campaigns and standalone reviews use **Google Search on Vertex AI**
+for discovery. The Google tool locates primary sources. Codex max performs the
+research and review. See [search credentials and alternatives](docs/scholarpeer.md#choose-a-search-provider)
+for Serper, Google Scholar and key-free arXiv and Crossref access.
+
+[Held-out Stanford evaluation](docs/stanford.md) starts after the submission
+PDF is frozen and protected grading succeeds. Authorize the Stanford website
+with `--allow-stanford-upload` or the independent Codex max implementation
+with `--allow-ade-upload`. The latter uses LandingAI, Tavily and arXiv.
+The two scores are reported separately. Without either permission the paper
+stays ready for later review.
 
 The [ScholarPeer v2 integration](docs/scholarpeer.md) runs all published
 Appendix G agent prompts with Codex max. It can also review a single manuscript

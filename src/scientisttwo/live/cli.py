@@ -192,9 +192,11 @@ def check(manifest: Path):
     checks.update(images=images, model_access="unverified_without_inference", live_model_calls=0)
     if config.workflow.profile == PAPER_PROFILE:
         from ..research.literature import google_available
+        from ..research.stanford.jobs import readiness
+        checks["stanford"] = readiness()
         checks["search_provider"] = config.workflow.paper.search_provider
         if checks["search_provider"] != "public":
-            checks["google_search_configured"] = google_available()
+            checks["google_search_configured"] = google_available(checks["search_provider"])
             checks["ready"] &= checks["google_search_configured"]
     checks["writer_ready"] = True
     if config.workflow.writer_backend == "paperorchestra":
@@ -239,7 +241,13 @@ def check_provider(provider):
     return checks
 
 
-def execute(config, output, allow_live, allow_literature_network=False, *, executable="codex"):
+def execute(config, output, allow_live, allow_literature_network=False, *, executable="codex",
+            allow_ade_upload=False, allow_stanford_upload=False, stanford_calibration=None):
+    if allow_ade_upload or allow_stanford_upload or stanford_calibration:
+        if config.workflow.profile != PAPER_PROFILE or not allow_literature_network:
+            raise ValueError("Held-out review needs a paper profile and --allow-literature-network")
+        if allow_ade_upload == allow_stanford_upload or (stanford_calibration and not allow_ade_upload):
+            raise ValueError("Choose one upload destination. Only ADE uses an independent calibration.")
     if not allow_live:
         raise ValueError(
             "Live model calls are disabled. Pass --allow-live to authorize this manifest's model and budgets."
@@ -277,7 +285,26 @@ def execute(config, output, allow_live, allow_literature_network=False, *, execu
                 )
                 state = LiveController(store, config, adapter, backend, runner, budget=budget,
                                        allow_network_literature=allow_literature_network).run()
-            emit({"state": state, "report": str(output / "report.md")})
+            response = {"state": state, "report": str(output / "report.md")}
+            if config.workflow.profile == PAPER_PROFILE:
+                from ..research.stanford.jobs import after_freeze
+                from .reporting import write_report
+
+                try:
+                    held_out = after_freeze(
+                        store, config, allow_network=allow_literature_network,
+                        allow_ade_upload=allow_ade_upload, allow_stanford_upload=allow_stanford_upload,
+                        executable=executable, calibration_path=stanford_calibration,
+                    )
+                except (RuntimeError, OSError, ValueError) as error:
+                    typer.echo(f"Held-out review paused. Frozen campaign retained. {error}", err=True)
+                    raise typer.Exit(2) from error
+                finally:
+                    if store.get("paper/stanford"):
+                        write_report(store, config, synthetic=False)
+                if held_out:
+                    response["stanford"] = held_out
+            emit(response)
             if state["status"] != "complete" or state["outcome"] not in {
                 "development_improvement",
                 "no_improvement", "no_successful_idea", "unsupported_contribution",
@@ -289,10 +316,12 @@ def execute(config, output, allow_live, allow_literature_network=False, *, execu
 
 @app.command("run")
 def run(manifest: Path, output: Path, allow_live: bool = False, allow_literature_network: bool = False,
-        executable: str = "codex"):
+        executable: str = "codex", allow_ade_upload: bool = False,
+        allow_stanford_upload: bool = False, stanford_calibration: Path | None = None):
     """Start/resume only with explicit live authorization and frozen budgets."""
     execute(LiveSpec.model_validate_json(manifest.read_text()), output, allow_live,
-            allow_literature_network, executable=executable)
+            allow_literature_network, executable=executable, allow_ade_upload=allow_ade_upload,
+            allow_stanford_upload=allow_stanford_upload, stanford_calibration=stanford_calibration)
 
 
 @app.command("workspace-freeze")
@@ -307,7 +336,8 @@ def workspace_freeze(definition: Path, output: Path):
 
 @app.command("resume")
 def resume(output: Path, allow_live: bool = False, allow_literature_network: bool = False,
-           executable: str = "codex"):
+           executable: str = "codex", allow_ade_upload: bool = False,
+           allow_stanford_upload: bool = False, stanford_calibration: Path | None = None):
     if not allow_live:
         raise ValueError("Resume requires --allow-live; original budget remains in force")
     if not (output / "campaign.sqlite").is_file():
@@ -317,7 +347,8 @@ def resume(output: Path, allow_live: bool = False, allow_literature_network: boo
         config = LiveSpec.model_validate(store.json(store.get("live_spec_ref")))
     finally:
         store.close()
-    execute(config, output, allow_live, allow_literature_network, executable=executable)
+    execute(config, output, allow_live, allow_literature_network, executable=executable, allow_ade_upload=allow_ade_upload,
+            allow_stanford_upload=allow_stanford_upload, stanford_calibration=stanford_calibration)
 
 
 @app.command("inspect")

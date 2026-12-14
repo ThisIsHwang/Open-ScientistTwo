@@ -34,7 +34,7 @@ class PaperProblem(Record):
     # Freeze this at preparation so a resumed review cannot drift into future literature.
     review_cutoff: str = Field(default_factory=lambda: datetime.now(timezone.utc).date().isoformat(),
                               pattern=r"^\d{4}-\d{2}-\d{2}$")
-    search_provider: Literal["google_scholar", "google", "public"] = "google_scholar"
+    search_provider: Literal["vertex_google", "google_scholar", "google", "public"] = "vertex_google"
     review_guidelines: str | None = Field(default=None, min_length=1, max_length=30_000)
     review_examples: str = Field(default="", max_length=100_000)
     benchmark_id: str | None = Field(default=None, pattern=r"^(neurips25|iclr26|icml26)-\d\d$")
@@ -123,8 +123,9 @@ def profile_updates(name, *, problem: PaperProblem | None = None):
                 max_ablation_plans=6,
                 network_literature=True,
                 literature={
-                    "providers": [problem.search_provider if problem else "google_scholar"],
+                    "providers": [problem.search_provider if problem else "vertex_google"],
                     "max_sources": 2,
+                    **({"request_timeout_seconds": 60} if not problem or problem.search_provider == "vertex_google" else {}),
                     "max_results_per_provider": 10,
                     "retrieve_arxiv_html": False,
                     "max_requests": 600,

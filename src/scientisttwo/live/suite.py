@@ -280,6 +280,14 @@ def check_assignment(config):
         if config.workflow.writer_backend == "paperorchestra" and not config.provider.vision:
             checks["provider_ready"] = False
             checks.setdefault("errors", []).append("PaperOrchestra requires provider vision capability")
+    if config.workflow.paper is not None:
+        from ..research.literature import google_available
+        from ..research.stanford.jobs import readiness as review_readiness
+        checks["stanford"] = review_readiness()
+        checks["search_provider"] = config.workflow.paper.search_provider
+        if checks["search_provider"] != "public":
+            checks["google_search_configured"] = google_available(checks["search_provider"])
+            checks["ready"] &= checks["google_search_configured"]
     checks["writer_ready"] = True
     if config.workflow.writer_backend == "paperorchestra":
         from ..integrations.paperorchestra.runtime import verify_upstream
@@ -392,7 +400,41 @@ def _summary(config, states, operations, *, status, reason=""):
     }
 
 
-def run_suite(config, output, *, allow_live=False, executor=execute_assignment, allow_literature_network=False):
+def _review_frozen_assignments(config, output, states, *, network, ade, website, calibration):
+    from ..research.live_pilot_cli import locked_store
+    from ..research.stanford.jobs import after_freeze
+    from .reporting import write_report
+
+    for assignment in config.assignments:
+        child = assignment.campaign
+        state = states[assignment.id]
+        if (child.workflow.paper is None or state.get("status") != "complete"
+                or state.get("outcome") != "development_improvement"):
+            continue
+        path = output / "campaigns" / assignment.id
+        _verify_child(assignment, path, required=True)
+        with locked_store(path) as store:
+            if (store.json(store.get("live_spec_ref")) != child.model_dump(mode="json")
+                    or store.get("suite_owner", {}).get("spec_sha256") != digest(canonical(config))
+                    or store.get("suite_owner", {}).get("assignment") != assignment.id):
+                raise IntegrityError("Held-out review requires an intact suite assignment")
+            try:
+                state["stanford"] = after_freeze(
+                    store, child, allow_network=network, allow_ade_upload=ade,
+                    allow_stanford_upload=website, calibration_path=calibration)
+            finally:
+                if store.get("paper/stanford"):
+                    write_report(store, child, synthetic=False)
+
+
+def run_suite(config, output, *, allow_live=False, executor=execute_assignment,
+              allow_literature_network=False, allow_ade_upload=False,
+              allow_stanford_upload=False, stanford_calibration=None):
+    if allow_ade_upload or allow_stanford_upload or stanford_calibration:
+        if not allow_literature_network or not any(a.campaign.workflow.paper for a in config.assignments):
+            raise ValueError("Held-out review requires a paper assignment and literature networking")
+        if allow_ade_upload == allow_stanford_upload or (stanford_calibration and not allow_ade_upload):
+            raise ValueError("Choose one review destination. Only ADE uses independent calibration.")
     if not allow_live:
         raise ValueError("Suite live calls require --allow-live and explicit frozen budgets")
     output = validate_output(config, output)
@@ -495,6 +537,16 @@ def run_suite(config, output, *, allow_live=False, executor=execute_assignment, 
                 s.get("status") not in {"complete", "failed"} for s in states.values()
             ):
                 status, reason = "blocked", "Some assignments require attention; outcomes preserved"
+            if (status == "complete" and executor is execute_assignment
+                    and any(a.campaign.workflow.paper for a in config.assignments)):
+                # Keep the held-out pass outside the adaptive suite and its shared research budget.
+                try:
+                    _review_frozen_assignments(
+                        config, output, states, network=allow_literature_network,
+                        ade=allow_ade_upload, website=allow_stanford_upload, calibration=stanford_calibration)
+                except (RuntimeError, OSError, ValueError) as error:
+                    status, reason = "blocked", f"Held-out review paused. {type(error).__name__}"
+                store.set("suite_assignments", states)
             result = _summary(config, states, budget.summary(), status=status, reason=reason)
             store.set("suite_state", {"status": status, "reason": reason})
             store.set("suite_summary_ref", store.put_json(result, "live-suite-summary"))

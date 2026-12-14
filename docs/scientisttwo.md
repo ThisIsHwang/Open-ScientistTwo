@@ -3,7 +3,8 @@
 This profile reuses the research-v2 controller and [PaperOrchestra](paperorchestra.md).
 Use it for **one research problem** or evaluate a collection of prepared inputs.
 All internal agents use the same Codex model with `model_reasoning_effort="max"`.
-Neither an email nor a manuscript is sent to an external reviewer.
+Google handles literature discovery. The separate [Stanford evaluator](stanford.md)
+requires explicit permission before sending a PDF to a third party.
 
 [ScientistTwo v1](https://arxiv.org/abs/2609.19644v1) supplies the algorithm.
 The authors used different models. We have the published ScholarPeer prompts.
@@ -28,11 +29,11 @@ search snapshots remain unavailable. The scores here are independent results.
 3. Install and authenticate a Codex CLI/model supporting max effort. Prepare
    the [pinned PDF compiler image](paperorchestra.md#prepare-the-pdf-container).
    Choose a [search provider](scholarpeer.md#choose-a-search-provider).
-   For the default `google_scholar` setting, configure `SERPER_API_KEY` in
-   the controller environment. To match the papers' general Google Search
-   choice select `google`. Set `"search_provider": "public"` for direct
-   arXiv and Crossref searches without a search key. Search terms and paper
-   metadata go to the selected services. Use publishable inputs.
+   For the default `vertex_google` setting, configure a Vertex express
+   `VERTEX_API_KEY` or set `GOOGLE_CLOUD_PROJECT` with Google Cloud OAuth.
+   Vertex handles discovery only. The optional `google` and `google_scholar`
+   settings use Serper. Select `public` for direct arXiv and Crossref
+   retrieval. Only use inputs cleared for external search.
 4. Set `CODEX_MODEL` and `SCIENTISTTWO_PDF_IMAGE` locally. The following example
    uses illustrative spending limits. Checking a manifest does not make a
    model call. Live execution consumes model quota, search quota and compute.
@@ -51,6 +52,12 @@ uv run --frozen scientisttwo live run study.json runs/study \
   --allow-live --allow-literature-network
 ```
 
+Include `--allow-stanford-upload` with `PAPERREVIEW_EMAIL` configured to send
+the frozen PDF to the [Stanford review service](stanford.md) automatically.
+For the Codex reconstruction, use `--allow-ade-upload` with the LandingAI and
+Tavily keys instead. These flags also work on `live resume`. The reviewer has
+a separate budget and cannot revise the paper.
+
 The new profile is selected by `--paper-problem`. It requires research mode,
 Codex, a token threshold, the upstream writing scope, a pinned compiler and
 explicit literature access at runtime. The profile template is incomplete until
@@ -62,7 +69,7 @@ change its implementation.
 
 | Stage | Controller behavior |
 | --- | --- |
-| Limitations and novelty | Up to 16 rounds. Google Scholar ranks publications by default. The controller deduplicates titles and distinguishes snippets from resolved abstracts. The key-free condition queries arXiv and Crossref directly. Each novelty assessment must cite two distinct accessible papers. Missing evidence blocks the run. |
+| Limitations and novelty | Up to 16 rounds. Google Search on Vertex AI locates papers across venues by default. The controller deduplicates titles and distinguishes snippets from resolved abstracts. The key-free condition queries arXiv and Crossref directly. Each novelty assessment must cite two distinct accessible papers. Missing evidence blocks the run. |
 | Initial and evolutionary search | Figure 9 shows an initial batch and four later rounds. The initial count defaults to two and can be set from one to four. Reserve four additional unused seeds. Each subsequent round takes the next seed and a hypothesis informed by previous successes and failures. Stop after four full-set successes. Zero successes terminate before drafting. |
 | Evaluation | Reconstruct the baseline. Compare the subset to the measured reference. Compare the full set to the published value under the declared guardrails. Keep the reproduced full result separately. Allow up to two engineering refinements per stage. Reject candidates that violate the task. |
 | Selection and ablation | The selector sees every eligible full-set success. Test component removals with matched execution. Only successful, accepted controls that lose performance on removal can support attribution. The critic must cite their IDs and exclude gains explained by generic tuning. Re-plan after a strictly better refinement. Allow one improvement attempt. |
@@ -70,8 +77,9 @@ change its implementation.
 | Peer review | Run [ScholarPeer v2](scholarpeer.md) with its Appendix G templates. Use 30–50 initial sources, three expansion passes, a domain history, a three-year baseline search and ten Q&A pairs. Each primary claim gets a separate novelty search. Technical questions use the submitted paper. The raw 1–10 score controls stopping. Below 8, execute supplementary experiments and revise before a new review, up to two rounds. |
 | Meta-review | Accept or refine the underlying method. One attempt. A strict gain triggers new ablations, drafting and review. Preserve the prior method and manuscript on a failed improvement. |
 | Results | Parse the main comparison ten times, checking the quoted table against the measured values. Record the mean signed relative gain over the reproduced baseline. Freeze before protected grading. The internal 8-point threshold is not an acceptance decision. |
+| Held-out review | Only after a successful freeze, evaluate the exact submission PDF separately through the authorized Stanford route. |
 
-The initial count, search transport and venue filters, division of ten questions
+The initial count, discovery queries and venue filters, division of ten questions
 between aspects, control support test, correction allowance, score tolerances
 and code-review prompts are reconstruction choices. The ScholarPeer controller
 and review scores are independent of the original authors' infrastructure.
@@ -121,9 +129,9 @@ duplicate IDs, synthetic runs and altered evidence. It reports mean and median
 gains over successful tasks. It withholds the overall success rate until every
 input has a scientific outcome.
 
-For the optional [Stanford Agentic Reviewer](https://paperreview.ai/) comparison,
-evaluate only the already frozen submission PDFs outside the adaptive loop.
-Pass `--held-out reviews.json` to `workflow paper-summary`. Supply an array
+The summary reads completed [Stanford reviews](stanford.md) automatically and
+groups independent Codex estimates by calibration. Reported acceptance uses only
+explicit decisions. To add separately obtained website results for other papers, pass `--held-out reviews.json` to `workflow paper-summary`. Supply an array
 of objects with `benchmark_id`, `reviewer` equal to `Stanford Agentic Reviewer`,
 the submission's `pdf_sha256`, a numeric `score` and a boolean `accepted`.
 The importer checks identity and duplicates. External ratings are supplied
@@ -132,7 +140,7 @@ observations, not independently authenticated service responses.
 ## Offline tests
 
 ```sh
-uv run --frozen pytest -q tests/test_scientisttwo_v1.py tests/test_scholarpeer.py tests/test_watch_live_pilot.py
+uv run --frozen pytest -q tests/test_scientisttwo_v1.py tests/test_scholarpeer.py tests/test_vertex_search.py tests/test_stanford.py tests/test_watch_live_pilot.py
 ```
 
 These tests exercise controller logic and the bundled writing pipeline. The

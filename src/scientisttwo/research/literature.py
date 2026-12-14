@@ -10,7 +10,7 @@ resuming does not silently repeat them.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 import json
 import os
@@ -24,12 +24,14 @@ import xml.etree.ElementTree as ET
 
 from pydantic import Field, model_validator
 
+from . import vertex
 from ..models import Record
 from ..store import Store, canonical, digest
 
 
 SCHEMA_VERSION = "research-literature-v1"
 PROVIDER_VERSION = "public-api-v1"
+GOOGLE_VERSION = "google-discovery-v2"
 _ATOM = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
 _DOI = re.compile(r"10\.\d{4,9}/[^\s<>]+", re.IGNORECASE)
 _ARXIV = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$")
@@ -37,7 +39,7 @@ _ARXIV = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$"
 
 class LiteratureConfig(Record):
     schema_version: Literal["research-literature-v1"] = SCHEMA_VERSION
-    providers: list[Literal["local", "arxiv", "crossref", "google", "google_scholar", "public"]] = ["local"]
+    providers: list[Literal["local", "arxiv", "crossref", "google", "google_scholar", "vertex_google", "public"]] = ["local"]
     max_results_per_provider: int = Field(default=4, ge=1, le=20)
     max_sources: int = Field(default=8, ge=1, le=40)
     max_requests: int = Field(default=16, ge=1, le=600)
@@ -53,8 +55,10 @@ class LiteratureConfig(Record):
 
     @model_validator(mode="after")
     def unique_providers(self):
-        if self.max_requests > 200 and self.providers not in (["google"], ["google_scholar"], ["crossref"], ["public"]):
+        if self.max_requests > 200 and self.providers not in (["vertex_google"], ["google"], ["google_scholar"], ["crossref"], ["public"]):
             raise ValueError("Extended search budgets are reserved for the review workflow")
+        if "vertex_google" in self.providers and self.providers != ["vertex_google"]:
+            raise ValueError("Vertex search must be a separate retrieval condition")
         if len(self.providers) != len(set(self.providers)):
             raise ValueError("Literature providers must be unique")
         return self
@@ -82,7 +86,7 @@ class SourceRecord(Record):
     doi: str | None = None
     arxiv_id: str | None = None
     url: str | None = None
-    provider: Literal["local", "arxiv", "crossref", "google_scholar"]
+    provider: Literal["local", "arxiv", "crossref", "google_scholar", "google", "vertex_google"]
     scholarly: bool = False
     retrieved_at: str
     version: str | None = None
@@ -167,7 +171,8 @@ def _validate_url(url: str) -> None:
     ):
         raise ValueError("Only public HTTPS provider endpoints are permitted")
     permitted = (
-        parsed.hostname == "google.serper.dev" and parsed.path in ("/search", "/scholar")
+        url.startswith(vertex.SEARCH) or vertex.venue_url(url)
+        or parsed.hostname == "google.serper.dev" and parsed.path in ("/search", "/scholar")
         or parsed.hostname == "export.arxiv.org"
         and parsed.path == "/api/query"
         or parsed.hostname == "arxiv.org"
@@ -185,12 +190,16 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def google_available() -> bool:
+def google_available(provider="google") -> bool:
+    if provider == "vertex_google":
+        return vertex.available()
     return bool(os.environ.get("SERPER_API_KEY", "").strip())
 
 
 def public_transport(url: str, *, timeout: float, max_bytes: int) -> HTTPResponse:
     _validate_url(url)
+    if url.startswith(vertex.SEARCH):
+        return vertex.search(url, timeout, max_bytes)
     request = Request(
         url, headers={"User-Agent": "ScientistTwo-research/1.0", "Accept-Encoding": "identity"}
     )
@@ -292,7 +301,7 @@ class _Requests:
         _validate_url(url)
         inputs = {
             "url": url,
-            "version": PROVIDER_VERSION,
+            "version": GOOGLE_VERSION if url.startswith(vertex.SEARCH) else PROVIDER_VERSION,
             "max_bytes": self.config.max_document_bytes,
             "timeout": self.config.request_timeout_seconds,
             "retries": self.config.max_retries,
@@ -376,6 +385,8 @@ class _Requests:
             except (URLError, OSError, TimeoutError):
                 result.update(status="transport_error")
                 retryable, delay = True, self.config.retry_backoff_seconds * (2**attempt)
+            if url.startswith(vertex.SEARCH) and result["status"] != "rate_limited":
+                break  # Do not redispatch an ambiguous billable search.
             if not retryable or attempt >= self.config.max_retries:
                 break
             if self.waited + delay > self.config.max_wait_seconds:
@@ -468,56 +479,48 @@ class LocalLiteratureProvider:
 
 
 class GoogleLiteratureProvider:
-    """Google ranks papers. arXiv resolves their IDs and supplies real abstracts."""
+    """Preserve Google ranking across venues. Resolve IDs only after search."""
 
     def __init__(self, requests: _Requests):
         self.requests = requests
 
     def search(self, query: str) -> list[SourceRecord]:
-        url = "https://google.serper.dev/search?" + urlencode({"q": "site:arxiv.org/abs " + query})
-        receipt = self.requests.get(url)
-        if receipt["status"] != "retrieved":
-            return []
-        try:
-            results = json.loads(self.requests.store.read(receipt["body_ref"]))
-            if not isinstance(results, dict) or not isinstance(results.get("organic"), list):
-                raise ValueError
-        except (UnicodeError, ValueError):
-            receipt["parse_status"] = "invalid_google_results"
-            return []
-        ids = []
-        for item in results["organic"][:self.requests.config.max_results_per_provider]:
-            link = item.get("link") if isinstance(item, dict) else None
-            if not isinstance(link, str) or not link.startswith(("https://arxiv.org/abs/", "https://arxiv.org/pdf/")):
-                continue
-            identifier = _normalize_arxiv(link.split("?")[0].split("#")[0])
-            if identifier:
-                identifier = re.sub(r"v\d+$", "", identifier)
-                if identifier not in ids:
-                    ids.append(identifier)
-        if not ids:
-            return []
-        records = ArxivLiteratureProvider(self.requests)._query(
-            "https://export.arxiv.org/api/query?" + urlencode({"id_list": ",".join(ids), "max_results": len(ids)})
-        )
-        before = re.search(r" before:(\d{4}-\d{2}-\d{2})$", query)
-        if before and records:
-            from datetime import date, timedelta
-            from .scholarpeer.search import arxiv_entries
+        from .scholarpeer.scholar import ranked_results
+        from .scholarpeer.search import normalize
 
-            cutoff = date.fromisoformat(before[1]) - timedelta(days=1)
-            body = self.requests.store.read(records[0].provenance[0]["body_ref"])
-            admitted = arxiv_entries(body, ids, None, cutoff)
-            records = [v for v in records if v.url == admitted.get(
-                v.id.removeprefix("arxiv:"), {}).get("url")]
-        mapped = {v.id: v for v in records if v.passages and v.title.strip()}
-        ranked = []
-        for identifier in ids:
-            record = mapped.get("arxiv:" + identifier)
-            if record:
-                record.provenance.insert(0, receipt.copy())
-                ranked.append(record)
-        return ranked
+        before = re.search(r" before:(\d{4}-\d{2}-\d{2})$", query)
+        cutoff = date.fromisoformat(before[1]) - timedelta(days=1) if before else date.today()
+        results = {}
+        for page in range(1, 4):
+            provider = self.requests.config.providers[0]
+            url = vertex.discovery_url(provider, query, page)
+            receipt = self.requests.get(url)
+            if receipt["status"] != "retrieved":
+                break
+            try:
+                raw = json.loads(self.requests.store.read(receipt["body_ref"]))
+                items = google_organic(raw)
+            except (UnicodeError, ValueError):
+                receipt["parse_status"] = "invalid_google_results"
+                break
+            if provider == "vertex_google":
+                vertex.hydrate(items, self.requests)
+            for source, _ in ranked_results(
+                self.requests, receipt, items, cutoff, None, venues_only=True, web=True
+            ):
+                results.setdefault(normalize(source.title), source)
+            if len(results) >= self.requests.config.max_sources or not items:
+                break
+        return list(results.values())
+
+
+def google_organic(raw):
+    if not isinstance(raw, dict) or not isinstance(raw.get("organic"), list):
+        raise ValueError("Malformed Google results")
+    params = raw.get("searchParameters", {})
+    if not isinstance(params, dict) or params.get("type", "search") != "search":
+        raise ValueError("Expected Google web search results")
+    return raw["organic"]
 
 
 class ArxivLiteratureProvider:
@@ -768,9 +771,10 @@ def retrieve_literature(
         raise NetworkDisabledError(
             "Configured network literature providers require allow_network=True"
         )
+    version = GOOGLE_VERSION if {"google", "vertex_google"} & set(config.providers) else PROVIDER_VERSION
     inputs = {
         "schema_version": SCHEMA_VERSION,
-        "provider_version": PROVIDER_VERSION,
+        "provider_version": version,
         "config": config.model_dump(mode="json"),
         "query": query,
         "local_sources": local_sources,
@@ -787,10 +791,10 @@ def retrieve_literature(
                 store.read(receipt["body_ref"])
         return cached
     requests = _Requests(store, config, transport or public_transport)
-    sources = ([] if config.providers in (["google"], ["google_scholar"], ["public"]) else
+    sources = ([] if config.providers in (["vertex_google"], ["google"], ["google_scholar"], ["public"]) else
                LocalLiteratureProvider(store, config, local_sources).search(query))
     providers = {"arxiv": ArxivLiteratureProvider, "crossref": CrossrefLiteratureProvider,
-                 "google": GoogleLiteratureProvider}
+                 "google": GoogleLiteratureProvider, "vertex_google": GoogleLiteratureProvider}
     if "google_scholar" in config.providers:
         from .scholarpeer.scholar import ScholarLiteratureProvider
         providers["google_scholar"] = ScholarLiteratureProvider
@@ -809,7 +813,7 @@ def retrieve_literature(
         "status": "empty" if not sources else "partial" if failed else "available",
         "minimum_references": config.minimum_references,
         "provenance": {
-            "provider_version": PROVIDER_VERSION,
+            "provider_version": version,
             "config": config.model_dump(mode="json"),
             "network_used": bool(requests.receipts),
             "requests": requests.receipts,
@@ -862,7 +866,7 @@ def validate_novelty(assessment: NoveltyAssessment | dict, bundle: dict) -> Nove
             "Assessment includes abstract-only evidence; unobserved full-text details remain unverified."
         )
     if any(s.content_status == "search_snippet" for s in usable):
-        limitations.append("Google Scholar snippets are partial excerpts. Check original sources before citing.")
+        limitations.append("Search snippets are partial excerpts. Check original sources before citing.")
     if any(s.metadata_status != "verified" for s in usable):
         limitations.append(
             "At least one supplied bibliographic identity has not been independently resolved."

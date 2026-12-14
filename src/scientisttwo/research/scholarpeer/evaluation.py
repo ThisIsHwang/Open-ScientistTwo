@@ -28,7 +28,7 @@ Document = Annotated[str, Field(min_length=1, max_length=400_000)]
 
 
 class Paper(Record):
-    search_provider: Literal["google_scholar", "google", "public"] = "google_scholar"
+    search_provider: Literal["vertex_google", "google_scholar", "google", "public"] = "vertex_google"
     paper_text: Document
     cutoff_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
 

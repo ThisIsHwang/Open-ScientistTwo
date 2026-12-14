@@ -1,4 +1,4 @@
-"""Google Scholar rankings via Serper's dedicated scholar endpoint.
+"""Ranked literature from separate Google web and Scholar endpoints.
 
 Keep the result order. Resolve arXiv records when available, and never treat
 a search snippet as an independently verified publication or an abstract.
@@ -32,7 +32,7 @@ def _arxiv_id(item):
     return None
 
 
-def _snippet(item, receipt, config, lower, cutoff, *, venues_only):
+def _snippet(item, receipt, config, lower, cutoff, *, venues_only, web=False):
     title, link, snippet = (item.get(k) for k in ("title", "link", "snippet"))
     if not all(isinstance(v, str) and v.strip() for v in (title, link, snippet)):
         return None
@@ -57,7 +57,7 @@ def _snippet(item, receipt, config, lower, cutoff, *, venues_only):
     if not re.fullmatch(r"(?:19|20)\d{2}", str(year)):
         years = set(re.findall(r"\b(?:19|20)\d{2}\b", info))
         year = (
-            proceedings["published"]
+            proceedings["published"][:4]
             if proceedings
             else next(iter(years))
             if len(years) == 1
@@ -67,41 +67,50 @@ def _snippet(item, receipt, config, lower, cutoff, *, venues_only):
         return None
     year = int(year)
     if (
-        date(year, 12, 31) > cutoff
-        or (lower and date(year, 1, 1) < lower)
-        or (proceedings and int(proceedings["published"]) != year)
+        not proceedings
+        and (date(year, 12, 31) > cutoff or (lower and date(year, 1, 1) < lower))
+        or (proceedings and int(proceedings["published"][:4]) != year)
     ):
         return None
     if proceedings:
         label = proceedings["venue"]
     else:
         label = venue[0] if venue else "Google Scholar result"
-    identifier = "scholar:" + digest(link.encode())[:24]
+    scope = "Google Search snippet" if web else "Google Scholar snippet"
+    content_type = "search_snippet"
+    if web and item.get("is_abstract") and item.get("metadata_receipt"):
+        scope, content_type = "proceedings abstract", "abstract"
+    identifier = ("google:" if web else "scholar:") + digest(link.encode())[:24]
+    content = item.get("metadata_receipt", receipt)
     source = SourceRecord(
         id=identifier,
         title=title[:600],
         year=year,
         url=link,
-        provider="google_scholar",
+        provider="vertex_google"
+        if "vertex_google" in config.providers
+        else "google"
+        if web
+        else "google_scholar",
         scholarly=True,
         retrieved_at=receipt["retrieved_at"],
         metadata_status="unverified",
-        content_status="search_snippet",
-        passages=_passages(snippet, "search_snippet", config),
-        content_ref=receipt["body_ref"],
-        content_sha256=receipt["sha256"],
-        provenance=[dict(receipt)],
-        limitations=["Google Scholar snippet. Verify the publication before citing."],
+        content_status=content_type,
+        passages=_passages(snippet, content_type, config),
+        content_ref=content["body_ref"],
+        content_sha256=content["sha256"],
+        provenance=[dict(receipt)] + ([dict(content)] if content is not receipt else []),
+        limitations=[f"{scope}. Verify the publication before citing."],
     )
     return source, {
         "id": identifier,
         "title": source.title,
         "url": link,
         "venue": label,
-        "published": str(year),
-        "precision": "year",
+        "published": proceedings["published"] if proceedings else str(year),
+        "precision": proceedings["precision"] if proceedings else "year",
         "publication_info": info[:750],
-        "scope": "Google Scholar snippet",
+        "scope": scope,
         "text": snippet[:2000],
     }
 
@@ -121,7 +130,13 @@ def scholar_results(requests, query, cutoff, lower=None, page=1, *, venues_only=
     items = raw.get("organic", raw.get("scholar"))
     if not isinstance(items, list):
         raise ValueError("Malformed Google Scholar results")
-    items = [item for item in items[:10] if isinstance(item, dict)]
+    return ranked_results(requests, receipt, items, cutoff, lower, venues_only=venues_only)
+
+
+def ranked_results(requests, receipt, items, cutoff, lower, *, venues_only, web=False):
+    items = [
+        item for item in items[: requests.config.max_results_per_provider] if isinstance(item, dict)
+    ]
     ids = list(dict.fromkeys(i for item in items if (i := _arxiv_id(item))))
     by_id = {}
     if ids:
@@ -133,7 +148,7 @@ def scholar_results(requests, query, cutoff, lower=None, page=1, *, venues_only=
             requests.receipts[-1]["status"] != "retrieved"
             or requests.receipts[-1].get("parse_status")
         ):
-            raise ValueError("Google Scholar arXiv lookup failed")
+            raise ValueError("Google result arXiv lookup failed")
         if rows:
             dates = arxiv_entries(
                 requests.store.read(rows[0].provenance[0]["body_ref"]), ids, lower, cutoff
@@ -149,7 +164,9 @@ def scholar_results(requests, query, cutoff, lower=None, page=1, *, venues_only=
         pair = (
             by_id.get(ident)
             if ident
-            else _snippet(item, receipt, requests.config, lower, cutoff, venues_only=venues_only)
+            else _snippet(
+                item, receipt, requests.config, lower, cutoff, venues_only=venues_only, web=web
+            )
         )
         if not pair:
             continue

@@ -13,17 +13,27 @@ switches providers if a service fails or credits run out.
 
 | Value | Search sources | What you need |
 | --- | --- | --- |
-| `google_scholar` (default) | Google Scholar via the dedicated [Serper](https://serper.dev/) `/scholar` endpoint. Scholar result order, arXiv abstracts where resolvable and dated scholarly snippets. | `SERPER_API_KEY` in the controller environment. Searches can consume credits. |
-| `google` | General Google Search via Serper `/search`, arXiv metadata and selected conference proceedings. This option mirrors the papers' choice of general Google Search. | `SERPER_API_KEY` |
+| `vertex_google` (default) | [Vertex Google Search](https://docs.cloud.google.com/gemini/platform/models/tools/grounding/grounding-with-google-search) as in [ScholarPeer Appendix C](https://arxiv.org/pdf/2601.22638v2#page=15). The tool supplies candidate links. arXiv and official proceedings provide the text. | `VERTEX_API_KEY` for express mode, or `GOOGLE_CLOUD_PROJECT` with OAuth. |
+| `google_scholar` | Google Scholar via the dedicated [Serper](https://serper.dev/) `/scholar` endpoint. Scholar result order, arXiv abstracts where resolvable and dated scholarly snippets. | `SERPER_API_KEY` in the controller environment. Searches can consume credits. |
+| `google` | General Google Search via Serper `/search`, arXiv metadata and selected conference proceedings. Serper ranks the results. | `SERPER_API_KEY` |
 | `public` | [arXiv](https://info.arxiv.org/help/api/tou.html) and [Crossref](https://www.crossref.org/documentation/retrieve-metadata/rest-api/access-and-authentication/) directly | No search key. Public rate limits apply. No calls to Google or Serper. |
+
+The default uses the Vertex `googleSearch` REST tool with `gemini-3.1-pro-preview`
+and temperature 0.7 for discovery. The project OAuth option accepts a short-lived
+`GOOGLE_OAUTH_ACCESS_TOKEN` or refreshes via the signed-in `gcloud` CLI. Express
+mode takes precedence when both credentials exist. Availability depends on
+the Google account, project, supported model and quota. Search and generation
+can incur charges beyond the Codex budget. Search receipts record the Google
+query count and available usage metadata. The controller discards generated
+answer text and only accepts article identifiers from grounding metadata.
+The controller uses Codex max for the actual ScholarPeer roles.
 
 All modes require explicit permission for outbound literature queries. Rankings
 and coverage differ across providers. Reports keep them separate.
 A key-free search still uses the network. Codex usage and computing resources
 are separate. The model receives the manuscript and reviews. Only use material
 you have permission to process with these services. Model-generated search terms
-can reveal topics from a manuscript. The controller never submits a paper to
-a conference or an external reviewer.
+can reveal topics from a manuscript. Standalone ScholarPeer does not submit a PDF to an external reviewer.
 
 ## Review a single paper
 
@@ -91,14 +101,20 @@ ICLR-style rubric on a 1–10 scale and no examples. Both slots are configurable
 The split across aspects is also unspecified. We group related subclaims into
 one to nine primary contributions, reserve at least one soundness question and
 assign the rest of the ten questions to soundness. The controller schedules
-searches from the preceding role's keywords in place of the original Vertex
-search tool. It cannot replicate historical search snapshots, native tool
-behavior, sampling parameters or numerical review decisions.
+searches from the preceding role's keywords. The native Google Search tool
+executes those requests separately from the Codex reasoning calls. The original
+authors' search sessions, individual intermediate queries, ranking snapshots
+and exact scores are unavailable.
 
 The date is inclusive. The controller checks publication and arXiv revision
 dates and excludes unresolved dates. For partial dates, the whole interval
 must fit. Google Scholar can return third-party links. The controller uses snippets
-from recognized venues in the peer review and never follows result URLs.
+from recognized venues in the peer review. Only the Vertex route resolves
+Google grounding redirects and fetches metadata from allowlisted proceedings
+paths. For supported venue PDF links it looks up the corresponding paper page.
+When a page has an abstract, that text takes precedence over a social-preview
+citation line. A day-level publication date can qualify in the cutoff year.
+The controller never sends search credentials to those destinations.
 It treats snippets as partial, unverified evidence. The manuscript citation
 check requires a resolved scholarly identity. General Google conference
 results use an allowlist and dated proceedings snippets.

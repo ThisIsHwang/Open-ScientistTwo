@@ -60,10 +60,13 @@ def check(manifest: Path):
 
 
 @app.command("run")
-def run(manifest: Path, output: Path, allow_live: bool = False, allow_literature_network: bool = False):
+def run(manifest: Path, output: Path, allow_live: bool = False, allow_literature_network: bool = False,
+        allow_ade_upload: bool = False, allow_stanford_upload: bool = False,
+        stanford_calibration: Path | None = None):
     result = run_suite(
         SuiteSpec.model_validate_json(manifest.read_text()), output, allow_live=allow_live,
-        allow_literature_network=allow_literature_network
+        allow_literature_network=allow_literature_network, allow_ade_upload=allow_ade_upload,
+        allow_stanford_upload=allow_stanford_upload, stanford_calibration=stanford_calibration
     )
     emit(result)
     if result["status"] != "complete":
@@ -71,11 +74,14 @@ def run(manifest: Path, output: Path, allow_live: bool = False, allow_literature
 
 
 @app.command("resume")
-def resume(output: Path, allow_live: bool = False, allow_literature_network: bool = False):
+def resume(output: Path, allow_live: bool = False, allow_literature_network: bool = False,
+        allow_ade_upload: bool = False, allow_stanford_upload: bool = False,
+        stanford_calibration: Path | None = None):
     if not allow_live:
         raise ValueError("Suite resume requires --allow-live; original budgets remain in force")
     config, _ = inspect_suite(output)
-    result = run_suite(config, output, allow_live=allow_live, allow_literature_network=allow_literature_network)
+    result = run_suite(config, output, allow_live=allow_live, allow_literature_network=allow_literature_network, allow_ade_upload=allow_ade_upload,
+        allow_stanford_upload=allow_stanford_upload, stanford_calibration=stanford_calibration)
     emit(result)
     if result["status"] != "complete":
         raise typer.Exit(2)

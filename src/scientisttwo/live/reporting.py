@@ -111,6 +111,7 @@ def write_report(store, config, synthetic):
             "review_cutoff": config.workflow.paper.review_cutoff,
             "search_provider": config.workflow.paper.search_provider,
             "review_ref": store.get("paper/current_peer"),
+            "stanford": store.get("paper/stanford"),
             "scope": "Simulation with Codex max. Scientific judgments require independent validation.",
         }
     ref = store.put_json(summary, "live-summary")
@@ -161,6 +162,20 @@ def write_report(store, config, synthetic):
         lines.append(
             f"- {label}: {result['status']}; score {result.get('score')}. [Native report](final/{label}/report.md)."
         )
+    held_out = summary.get("scientisttwo", {}).get("stanford")
+    if held_out:
+        lines += ["", "## Held-out manuscript review", ""]
+        if held_out["status"] == "complete":
+            if held_out["mode"] == "codex":
+                lines.append(f"Independent Codex max estimate {held_out['estimated_score']}/10 "
+                             f"({held_out['scoring']}).")
+            else:
+                rating = held_out.get("score")
+                lines.append("Stanford website review received." if rating is None else
+                             f"Stanford website ICLR rating {rating}/10.")
+            lines += ["", "[Review and provenance](stanford/stanford.json)"]
+        else:
+            lines.append(f"Review status is {held_out['status']}. Research remains frozen.")
     latex_prose = []
     if draft:
         lines += [

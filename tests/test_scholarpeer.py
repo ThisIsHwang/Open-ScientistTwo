@@ -405,18 +405,18 @@ def test_separate_google_and_public_benchmark_reporting():
         )
 
 
-def test_google_scholar_is_default_and_uses_dedicated_post(tmp_path, monkeypatch):
+def test_vertex_google_is_default_and_scholar_requires_explicit_selection(tmp_path, monkeypatch):
     from scientisttwo.research import literature
     from scientisttwo.research.policy import PAPER_PROFILE, profile_updates
     from test_scientisttwo_v1 import PROBLEM
 
-    assert PROBLEM.search_provider == "google_scholar"
-    assert profile_updates(PAPER_PROFILE)["workflow"].literature["providers"] == ["google_scholar"]
+    assert PROBLEM.search_provider == "vertex_google"
+    assert profile_updates(PAPER_PROFILE)["workflow"].literature["providers"] == ["vertex_google"]
     assert (
         TASK.validate_python(
             {**JOB, "task": "hmax", "human_review": ["ok"], "ai_review": "ok"}
         ).search_provider
-        == "google_scholar"
+        == "vertex_google"
     )
     calls = []
     key = "fake-transport-only"
@@ -459,7 +459,7 @@ def test_google_scholar_is_default_and_uses_dedicated_post(tmp_path, monkeypatch
 
     monkeypatch.setattr(literature, "build_opener", lambda *args: Response())
     with closing(Store(tmp_path)) as store:
-        search = ScholarSearch(store, "2026-09-17", allow_network=True)
+        search = ScholarSearch(store, "2026-09-17", allow_network=True, provider="google_scholar")
         items = search.find(["quality diversity"])
         assert [v["title"] for v in items] == ["Paper 0", "Paper 1"]
         assert all(v["scope"] == "Google Scholar snippet" for v in items)
@@ -479,7 +479,7 @@ def test_google_scholar_is_default_and_uses_dedicated_post(tmp_path, monkeypatch
         )
         assert key not in json.dumps(bundle)
         assert len(calls) == 1
-        assert ScholarSearch(store, "2026-09-17", replay=True).find(["quality diversity"]) == items
+        assert ScholarSearch(store, "2026-09-17", replay=True, provider="google_scholar").find(["quality diversity"]) == items
 
 
 def test_scholar_never_silently_switches_to_web_search(tmp_path):
@@ -489,4 +489,4 @@ def test_scholar_never_silently_switches_to_web_search(tmp_path):
 
     with closing(Store(tmp_path)) as store:
         with pytest.raises(ValueError, match="Google Scholar"):
-            ScholarSearch(store, "2026-01-01", allow_network=True, transport=send).find(["topic"])
+            ScholarSearch(store, "2026-01-01", allow_network=True, provider="google_scholar", transport=send).find(["topic"])

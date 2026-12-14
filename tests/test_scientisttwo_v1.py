@@ -52,9 +52,9 @@ def instant_synthetic_transport(monkeypatch):
 
 def transport(url, **kwargs):
     if (
-        "google.serper.dev" in url
+        any(domain in url for domain in ("google.serper.dev", "aiplatform.googleapis.com"))
         and "&page=" in url
-        and ("before" in url or "synthetic+offset+tests" not in url)
+        and "synthetic+offset+tests" not in url
     ):
         prefix = hashlib.sha256(url.encode()).hexdigest()[:16]
         return HTTPResponse(
@@ -72,7 +72,7 @@ def transport(url, **kwargs):
                 }
             ).encode(),
         )
-    if "google.serper.dev" in url:
+    if any(domain in url for domain in ("google.serper.dev", "aiplatform.googleapis.com")):
         return HTTPResponse(
             200,
             json.dumps({"organic": [{"link": "https://arxiv.org/abs/" + v} for v in IDS]}).encode(),
@@ -88,7 +88,7 @@ def make(
     reject_controls=False,
     rebuttal=False,
     publication=1.0,
-    provider="google_scholar",
+    provider="vertex_google",
 ):
     original, store, runner, agents, scientific = campaign(
         tmp_path, reject=reject, reject_controls=reject_controls, rebuttal=rebuttal

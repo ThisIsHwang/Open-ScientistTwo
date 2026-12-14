@@ -37,4 +37,6 @@ jobs/
 .env.*
 !.env.example
 *.local.json
+.paperreview.token
+stanford.json
 .DS_Store

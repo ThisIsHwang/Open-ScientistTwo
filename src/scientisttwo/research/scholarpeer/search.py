@@ -1,4 +1,4 @@
-"""Dated, replayable ScholarPeer searches. Never follow URLs returned by the model or Google."""
+"""Dated, replayable ScholarPeer searches. Resolve only allowlisted scholarly sources."""
 
 from datetime import date, timedelta
 import json
@@ -8,8 +8,10 @@ from urllib.parse import urlencode, urlsplit
 import xml.etree.ElementTree as ET
 
 from ...store import digest
+from .. import vertex
 from ..literature import (
     LiteratureConfig,
+    google_organic,
     _Requests,
     _ATOM,
     _normalize_arxiv,
@@ -63,7 +65,7 @@ def _proceedings(item, lower, cutoff):
             r"(?:published (?:at|as (?:a )?(?:conference )?paper (?:at|in)) |proceedings of (?:the )?(?:\d+\w+ )?)"
             r"(ICLR|NeurIPS|ICML|International Conference on Machine Learning|AISTATS)"
             r"[, (]+(20\d{2})\b",
-            snippet,
+            item.get("venue_text", snippet),
             re.I,
         )
         if not match:
@@ -78,17 +80,23 @@ def _proceedings(item, lower, cutoff):
         return None
     # For year-only records require the entire interval to fall inside the window.
     earliest, latest = date(year, 1, 1), date(year, 12, 31)
-    if latest > cutoff or (lower and earliest < lower):
+    exact = _iso(item.get("publication_date"))
+    if exact:
+        if exact.year != year or exact > cutoff or (lower and exact < lower):
+            return None
+    elif latest > cutoff or (lower and earliest < lower):
         return None
     return {
         "id": "venue:" + digest(link.encode())[:24],
         "url": link,
         "title": title[:600],
         "venue": venue,
-        "published": str(year),
-        "precision": "year",
-        "scope": "proceedings search snippet",
-        "text": snippet[:2000],
+        "published": exact.isoformat() if exact else str(year),
+        "precision": "day" if exact else "year",
+        "scope": "proceedings abstract"
+        if item.get("is_abstract")
+        else "proceedings search snippet",
+        "text": snippet[: 4000 if item.get("is_abstract") else 2000],
     }
 
 
@@ -161,7 +169,7 @@ class ScholarSearch:
         replay=False,
         remaining=None,
         max_requests=600,
-        provider="google_scholar",
+        provider="vertex_google",
     ):
         if not replay and not allow_network:
             raise NetworkDisabledError("ScholarPeer requires explicit literature networking")
@@ -169,13 +177,14 @@ class ScholarSearch:
         self.cutoff = date.fromisoformat(cutoff)
         self.replay = replay
         self.transport, self.remaining = transport, remaining
-        if provider not in ("public", "google", "google_scholar"):
+        if provider not in ("public", "google", "google_scholar", "vertex_google"):
             raise ValueError("Unknown ScholarPeer search provider")
         self.provider = provider
         self.config = LiteratureConfig(
             providers=[provider],
             max_requests=max_requests,
             max_results_per_provider=10,
+            request_timeout_seconds=60 if provider == "vertex_google" else 20,
             retrieve_arxiv_html=False,
         )
         self.log = []
@@ -218,12 +227,12 @@ class ScholarSearch:
             restriction += f" after:{lower - timedelta(days=1)}"
         domains = " OR ".join("site:" + host for host in SITES)
         q = _terms(query) + restriction + " (" + domains + ")"
-        params = {"q": q, "page": page}
-        raw = json.loads(fetch("https://google.serper.dev/search?" + urlencode(params)))
-        if not isinstance(raw, dict) or not isinstance(raw.get("organic"), list):
-            raise ValueError("Malformed Google results")
+        raw = json.loads(fetch(vertex.discovery_url(self.provider, q, page)))
+        items = google_organic(raw)
+        if self.provider == "vertex_google":
+            vertex.hydrate(items, client)
         papers, ids, ranked = {}, [], []
-        for item in raw["organic"][:10]:
+        for item in items[:10]:
             link = item.get("link") if isinstance(item, dict) else None
             if not isinstance(link, str) or not link.startswith("https://") or len(link) > 1024:
                 continue
@@ -244,6 +253,7 @@ class ScholarSearch:
             papers.update(arxiv_entries(fetch(url), ids, lower, self.cutoff))
         self.log.append(
             {
+                "provider": self.provider,
                 "query": q,
                 "page": page,
                 "requests": [r["key"] for r in client.receipts],

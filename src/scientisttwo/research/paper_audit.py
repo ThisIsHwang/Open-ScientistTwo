@@ -198,6 +198,9 @@ def verify_paper(store, config):
         pdf_sha256=Path(integrity["pdf_ref"]).stem,
         checked_sources=citations["cited_count"],
     )
+    from .stanford.jobs import check_attached
+    if status := check_attached(store, report["pdf_sha256"]):
+        report["stanford"] = status
     return [report]
 
 
@@ -237,16 +240,33 @@ def summarize(rows, reviews=()):
     if len(providers) > 1:
         raise ValueError("Summarize public and Google search conditions separately")
     successes = {k: v for k, v in runs.items() if v["outcome"] == "development_improvement"}
-    external = {}
+    external, decisions, estimates = {}, {}, {}
+    websites = 0
+    for identifier, row in successes.items():
+        result = row.get("stanford")
+        if not result or result["status"] != "complete":
+            continue
+        if result["pdf_sha256"] != row["pdf_sha256"] or result.get("synthetic"):
+            raise ValueError("Unbound or synthetic Stanford result")
+        if result["mode"] == "website":
+            websites += 1
+            if result["score"] is not None:
+                external[identifier] = result["score"]
+            if result["accepted"] is not None:
+                decisions[identifier] = result["accepted"]
+        elif result["mode"] == "codex":
+            group = result["fit_sha256"] or result["scoring"]
+            estimates.setdefault(group, []).append(result["estimated_score"])
     for item in reviews:
         identifier = item.benchmark_id
         if (
-            identifier in external
+            identifier in external or identifier in decisions
             or identifier not in successes
             or item.pdf_sha256 != successes[identifier]["pdf_sha256"]
         ):
             raise ValueError("Duplicate or unbound held-out review")
-        external[identifier] = item
+        external[identifier] = item.score
+        decisions[identifier] = item.accepted
     missing = sorted(set(roster) - runs.keys())
     incomplete = [k for k, v in runs.items() if v["outcome"] == "incomplete"]
     complete = not missing and not incomplete
@@ -278,11 +298,15 @@ def summarize(rows, reviews=()):
         },
         "held_out": {
             "count": len(external),
-            "average": fmean(x.score for x in external.values()) if external else None,
-            "acceptance_percent": 100 * fmean(x.accepted for x in external.values())
-            if external
-            else None,
-            "scope": "Externally supplied Stanford decisions on matching frozen PDFs only",
+            "website_responses": websites,
+            "average": fmean(external.values()) if external else None,
+            "decision_count": len(decisions),
+            "acceptance_percent": 100 * fmean(decisions.values()) if decisions else None,
+            "scope": "Stanford website and imported results on matching frozen PDFs only",
+        },
+        "independent_stanford_estimates": {
+            method: {"count": len(values), "average": fmean(values)}
+            for method, values in estimates.items()
         },
         "results": runs,
     }

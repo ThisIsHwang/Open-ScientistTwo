@@ -1256,8 +1256,8 @@ class ResearchController(ResearchStages):
                 from .literature import google_available
                 if not self.allow_network_literature:
                     raise EvidenceUnavailable("ScientistTwo requires --allow-literature-network")
-                if self.config.workflow.paper.search_provider != "public" and not self.literature_transport and not google_available():
-                    raise EvidenceUnavailable("The selected Google provider requires SERPER_API_KEY")
+                if self.config.workflow.paper.search_provider != "public" and not self.literature_transport and not google_available(self.config.workflow.paper.search_provider):
+                    raise EvidenceUnavailable("Configure Vertex AI credentials for vertex_google or SERPER_API_KEY for Serper")
                 self.store.set("paper/protocol", self.store.put_json({
                     "paper": "arXiv:2609.19644v1", "mode": self.config.workflow.profile,
                     "model": self.config.model, "effort": self.config.provider.reasoning_effort,

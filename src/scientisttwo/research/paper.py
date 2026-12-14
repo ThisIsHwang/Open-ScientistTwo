@@ -19,6 +19,7 @@ from ..live.output_contracts import AgentOutputError
 from ..models import Record
 from ..store import IntegrityError, canonical, digest
 from .literature import LiteratureConfig, retrieve_literature
+from .vertex import SEARCH as VERTEX_SEARCH
 from .policy import PAPER_PROFILE
 
 
@@ -295,6 +296,8 @@ class PaperStages:
                         if self.config.workflow.paper.search_provider == "public"
                         else "https://google.serper.dev/scholar?"
                         if self.config.workflow.paper.search_provider == "google_scholar"
+                        else VERTEX_SEARCH
+                        if self.config.workflow.paper.search_provider == "vertex_google"
                         else "https://google.serper.dev/search?")
                     for p in source.get("provenance", [])
                 )
