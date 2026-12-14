@@ -235,6 +235,18 @@ class DirectPilotExecutor:
         tokens = config.token_stop_threshold - self.inherited["tokens"]
         if calls <= 0 or tokens <= 0:
             raise relay.RelayError("Inherited dispatches exhausted the unchanged global model budget")
+        self.seed_history = None
+        if accounting_store is not None and (ref := accounting_store.get("seed_prefix_ref")):
+            from .seed_checkpoint import check_prefix, require
+            require(not self.inherited["manifest_ref"], "duplicate continuation accounting")
+            history = check_prefix(accounting_store.db, accounting_store.root, ref)
+            require(history["deadline"]==deadline and config.call_seconds==1800, "changed deadline or timeout")
+            # The controller already counts successful imported operations. A fresh
+            # local relay can only spend the smaller, unconsumed segment allowance.
+            calls -= history["replayed_calls"]
+            tokens -= history["recorded_tokens"]
+            require(calls==history["max_new_calls"] and tokens==history["stop_after_new_tokens"], "budget drift")
+            self.seed_history = history
         self.policy = relay.RelayPolicy(
             run_id="pilot-" + digest(str(Path(root).resolve()).encode())[:32],
             expires_at=deadline, model=config.model, allowed_models=(config.model,),
@@ -295,6 +307,14 @@ class DirectPilotExecutor:
                 "known_observed_tokens": sum(r["observed_tokens"] for r in receipts if r.get("usage_status") == "known"),
                 "usage_complete": not unknown, "policy": asdict(self.policy),
                 "transport": "direct_local_no_queue"}
+        if self.seed_history is not None:
+            h=self.seed_history
+            summary.update(local_usage_complete=summary["usage_complete"], usage_complete=False,
+                prior_successful_calls=h["replayed_calls"], prior_failed_calls=1, prior_unknown_tokens=None,
+                prior_observed_tokens=h["recorded_tokens"], reserved_tokens=h["reserved_tokens"],
+                total_attempts_including_parent=summary["claimed_calls"]+h["replayed_calls"]+1,
+                total_known_tokens_including_parent=summary["known_observed_tokens"]+h["recorded_tokens"],
+                prior_evidence_ref=self.accounting_store.get("seed_prefix_ref"))
         if self.inherited["manifest_ref"] is not None:
             summary.update(source="composite-direct-local-model-ledger",
                 inherited_model_accounting_ref=self.inherited["manifest_ref"],

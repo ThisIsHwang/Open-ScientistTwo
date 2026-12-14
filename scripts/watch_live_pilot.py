@@ -94,6 +94,14 @@ def diagnose(root, db, *, paper=False):
     calls, tokens = db.execute(
         "SELECT count(*), coalesce(sum(tokens),0) FROM live_operations WHERE kind='model'"
     ).fetchone()
+    if ref := saved("seed_prefix_ref"):
+        from scientisttwo.research.seed_checkpoint import check_prefix
+        history=check_prefix(db,root,ref)
+        if (policy.max_calls!=history["max_new_calls"] or policy.token_stop_threshold!=history["stop_after_new_tokens"]
+                or policy.expires_at!=history["deadline"]):
+            return Decision("hold","seed_policy_mismatch")
+        calls -= history["replayed_calls"]
+        tokens -= history["recorded_tokens"]
     if calls != totals["calls"] or tokens != totals["tokens"]:
         return Decision("hold", "usage_mismatch", calls)
     if calls >= policy.max_calls:

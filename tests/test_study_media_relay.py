@@ -248,7 +248,7 @@ def test_policy_uses_explicit_model_allowlist_and_source_binding():
     assert asdict(p)["model"] in p.allowed_models
     assert asdict(p)["source_sha256"] == "1" * 64
     assert policy(model="gpt-6.1-sol", allowed_models=("gpt-6.1-sol",)).model == "gpt-6.1-sol"
-    for change in ({"model": "gpt-6.1-sol"}, {"max_calls": 1001}, {"call_seconds": 601},
+    for change in ({"model": "gpt-6.1-sol"}, {"max_calls": 1001}, {"call_seconds": 1801},
                    {"token_stop_threshold": 10000001}, {"source_sha256": "mutable"}):
         with pytest.raises(relay.RelayError):
             policy(**change)
@@ -532,3 +532,20 @@ def test_media_matches_frozen_controller_prompt_identity():
     value["media"] = [media(PNG + b"modified")]
     with pytest.raises(relay.RelayError, match="frozen media bindings"):
         relay.validate_request(value, p)
+
+
+def test_restart_ceiling_does_not_extend_frozen_requests():
+    old=policy(call_seconds=600, expires_at=time.time()+3600)
+    with pytest.raises(relay.RelayError):
+        relay.validate_request(request(old, timeout=601.),old)
+    new=policy(call_seconds=1800, expires_at=time.time()+3600)
+    relay.validate_request(request(new, timeout=1800.),new)
+    with pytest.raises(relay.RelayError):
+        relay.validate_request(request(new, timeout=1801.),new)
+    with pytest.raises(relay.RelayError):
+        relay.validate_request(request(old),new)
+    with pytest.raises(relay.RelayError):
+        relay.validate_request(request(new),old)
+    for seconds in (float('inf'),float('nan'),0,-1,1800.01):
+        with pytest.raises(relay.RelayError):
+            policy(call_seconds=seconds)

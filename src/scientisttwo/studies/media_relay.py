@@ -229,7 +229,7 @@ class RelayPolicy:
                 or not isinstance(self.token_stop_threshold, int)
                 or isinstance(self.token_stop_threshold, bool)
                 or not 1 <= self.token_stop_threshold <= 10_000_000
-                or not _finite(self.call_seconds) or not 0 < self.call_seconds <= 600):
+                or not _finite(self.call_seconds) or not 0 < self.call_seconds <= 1800):
             raise RelayError("Invalid explicitly bounded live relay policy")
 
     @property
