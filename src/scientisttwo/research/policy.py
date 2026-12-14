@@ -37,13 +37,21 @@ class PaperProblem(Record):
     search_provider: Literal["vertex_google", "google_scholar", "google", "public"] = "vertex_google"
     review_guidelines: str | None = Field(default=None, min_length=1, max_length=30_000)
     review_examples: str = Field(default="", max_length=100_000)
-    benchmark_id: str | None = Field(default=None, pattern=r"^(neurips25|iclr26|icml26)-\d\d$")
+    benchmark_id: str | None = Field(
+        default=None, pattern=r"^(neurips25|iclr26|icml26|h100-emnlp26|h100-neurips26)-\d\d$"
+    )
 
     @model_validator(mode="after")
     def validate_task(self):
         if date.fromisoformat(self.review_cutoff) > datetime.now(timezone.utc).date():
             raise ValueError("The review cutoff cannot be in the future")
-        if self.benchmark_id:
+        if self.benchmark_id and self.benchmark_id.startswith("h100-"):
+            from .h100 import get_topic
+
+            target = get_topic(self.benchmark_id).target()
+            if any(getattr(self, key) != value for key, value in target.items()):
+                raise ValueError("Problem differs from the selected H100 paper or published target")
+        elif self.benchmark_id:
             text = unicodedata.normalize("NFKD", self.title).casefold()
             normalized = "".join(c for c in text if c.isalnum())
             if (

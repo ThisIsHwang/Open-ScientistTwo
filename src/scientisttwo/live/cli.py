@@ -56,17 +56,18 @@ def create(
     native_manifest: Path,
     output: Path,
     model: str = typer.Option(...),
-    max_calls: int = typer.Option(...),
-    seconds: float = typer.Option(...),
+    max_calls: int | None = typer.Option(None, help="Required unless using an H100 preset."),
+    seconds: float | None = typer.Option(None, help="Campaign deadline. Required unless using an H100 preset."),
     mode: str = "smoke",
     development: Path | None = None,
-    max_experiments: int = 30,
-    call_seconds: float = 120,
+    max_experiments: int | None = typer.Option(None, help="Experiment limit. Default 30, or 480 for H100."),
+    call_seconds: float | None = typer.Option(None, help="Per-model-call timeout. Default 120, or 1800 for H100."),
     token_stop_threshold: int | None = None,
     agent_output_retries: int = typer.Option(0, min=0, max=1, help="Bounded correction of completed outputs with invalid citation/seed contracts; uses the same budgets."),
     supplementary_seed_count: int = typer.Option(2, min=1, max=32, help="Maximum exact fresh seed count offered to each supplementary batch; requests are never silently shortened."),
     workflow_profile: str = "research-pilot",
     paper_problem: Path | None = typer.Option(None, help="Original paper JSON. Selects ScientistTwo with Codex max."),
+    h100_topic: str | None = typer.Option(None, "--h100-topic", help="Use the selected single-GPU paper, resource and budget preset in this new manifest."),
     literature_network: bool = False,
     compiler_image: str | None = None,
     require_pdf: bool = False,
@@ -85,7 +86,15 @@ def create(
     allow_insecure_http: bool = typer.Option(False, help="Explicitly permit non-loopback HTTP for a trusted custom endpoint."),
 ):
     """Freeze live configuration without enabling execution or making model calls."""
+    if h100_topic is not None and paper_problem is not None:
+        raise typer.BadParameter("Choose one of --h100-topic and --paper-problem")
     problem = PaperProblem.model_validate_json(paper_problem.read_text()) if paper_problem else None
+    topic = None
+    if h100_topic is not None:
+        from ..research.h100 import get_topic
+
+        topic = get_topic(h100_topic)
+        problem = topic.problem(h100_topic)
     if problem is not None:
         if workflow_profile not in (PAPER_PROFILE, "research-pilot"):
             raise ValueError("--paper-problem conflicts with the requested workflow")
@@ -93,23 +102,44 @@ def create(
         mode = "research"
     if workflow_profile == PAPER_PROFILE and not problem:
         raise ValueError("--paper-problem is required for the reproduction profile")
+    if not topic and (max_calls is None or seconds is None):
+        raise typer.BadParameter("--max-calls and --seconds are required without --h100-topic")
     native = task_spec(json.loads(native_manifest.read_text()))
+    limits = topic.limits() if topic else {"max_experiments": 30, "call_seconds": 120}
+    for key, value in {
+        "max_calls": max_calls, "campaign_seconds": seconds,
+        "max_experiments": max_experiments, "call_seconds": call_seconds,
+        "token_stop_threshold": token_stop_threshold,
+    }.items():
+        if value is not None:
+            limits[key] = value
+    if topic:
+        if not development:
+            raise typer.BadParameter("--h100-topic requires an installed adapter and --development")
+        # The preset applies to the new live manifest only. Keep the allocated
+        # device, artifact quotas and any larger prepared resource envelopes.
+        resources = native.resources.model_dump()
+        for key, value in topic.resources().items():
+            resources[key] = max(resources[key], value)
+        native = task_spec({**native.model_dump(), "resources": resources})
+        supplied = json.loads(development.read_text())
+        defaults = topic.development()
+        specs = {**defaults["metric_specs"], **supplied.get("metric_specs", {})}
+        dev = DevelopmentSpec.model_validate({**defaults, **supplied, "metric_specs": specs})
+        topic.validate_task(native, dev)
+    else:
+        dev = (DevelopmentSpec.model_validate_json(development.read_text()) if development
+               else default_development(native))
     config = LiveSpec(
         native=native,
-        development=DevelopmentSpec.model_validate_json(development.read_text())
-        if development
-        else default_development(native),
+        development=dev,
         model=model,
         provider=ModelProvider(kind=provider, base_url=base_url, api_key_env=api_key_env,
             max_output_tokens=max_output_tokens, structured_output=structured_output,
             vision=vision, temperature=temperature, api_version=api_version,
             allow_insecure_http=allow_insecure_http),
-        max_calls=max_calls,
-        campaign_seconds=seconds,
         mode=mode,
-        max_experiments=max_experiments,
-        call_seconds=call_seconds,
-        token_stop_threshold=token_stop_threshold,
+        **limits,
         agent_output_retries=agent_output_retries,
         supplementary_seed_count=supplementary_seed_count,
         implementation=implementation_identity(),
@@ -153,6 +183,8 @@ def create(
         {
             "manifest": str(output.resolve()),
             "mode": mode,
+            **({"h100_topic": h100_topic, "resources": native.resources.model_dump(),
+                "live_limits": limits} if topic else {}),
             "live_model_calls": 0,
             "execution_requires": "live run --allow-live",
         }

@@ -291,6 +291,10 @@ class LiveSpec(Record):
             if (problem.metric != self.development.metric
                     or problem.direction != metric_specs(self.development)[problem.metric].direction):
                 raise ValueError("Published metric and direction must match the development contract")
+            if problem.benchmark_id and problem.benchmark_id.startswith("h100-"):
+                from ..research.h100 import get_topic
+
+                get_topic(problem.benchmark_id).validate_task(self.native, self.development)
             if any(s.id == "original-paper" for s in self.sources):
                 raise ValueError("original-paper is reserved for the frozen paper")
         elif self.workflow.paper is not None:

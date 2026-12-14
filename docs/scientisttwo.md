@@ -110,6 +110,35 @@ Inspect `summary.json` and the content-addressed records referenced by its
 `unsupported_contribution`, or `development_improvement`. Blocked, interrupted
 and budget-limited runs remain incomplete for the study.
 
+## Single-node H100 study
+
+The [ten 2026 research topics](h100-2026.ko.md) use one allocated H100 per
+execution. The catalog includes the oral program, source paper, author commit,
+chosen table cell, candidate parameter ranges and resource settings. The
+proposed research questions and limits are independent design choices.
+
+```sh
+uv run --frozen scientisttwo workflow h100
+uv run --frozen scientisttwo workflow h100 h100-emnlp26-01
+uv run --frozen scientisttwo live create native.json study.json \
+  --h100-topic h100-emnlp26-01 --development development.json \
+  --model "$CODEX_MODEL" --compiler-image "$SCIENTISTTWO_PDF_IMAGE"
+uv run --frozen scientisttwo live check study.json
+```
+
+Supply a prepared workspace with an explicit single device and matching metric
+and direction. Its trusted adapter must supply the data, split, frozen sources,
+scoring and any required secondary metrics. Pin the datasets and weights locally.
+The preset fills missing development fields and raises the resource envelope in
+the new manifest only. Check the cluster allocation before running. Separate
+inference or scoring stages retain their own resource contracts. The campaign
+deadline still limits every execution. Explicit live budget flags take precedence.
+
+For manual configuration, `workflow h100 --output inputs` exports ten paper
+inputs into a new directory. With `--paper-problem` instead of `--h100-topic`,
+set your own budgets, workspace resources, seeds and metric constraints. The
+summary infers the study from the IDs and rejects mixed rosters.
+
 ## Optional 107-paper evaluation
 
 The 107 inputs are existing papers listed in [Appendix A.1, Tables 12–14](https://arxiv.org/pdf/2609.19644v1#page=28).

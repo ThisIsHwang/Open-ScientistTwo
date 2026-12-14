@@ -41,7 +41,7 @@ def _json_default(value):
 
 
 def _emit(value):
-    typer.echo(json.dumps(value, indent=2, allow_nan=False, default=_json_default))
+    typer.echo(json.dumps(value, indent=2, allow_nan=False, ensure_ascii=False, default=_json_default))
 
 
 def _error(operation, error):
@@ -117,6 +117,35 @@ def profiles_command(
                "note": "Workflow iteration limits are not resource estimates or permission to launch."})
     except (ValueError, OSError) as error:
         _error("profiles", error)
+
+
+@app.command("h100")
+def h100_command(
+    identifier: str | None = typer.Argument(None, help="Optionally show one topic, e.g. h100-emnlp26-01."),
+    output: Path | None = typer.Option(None, help="Export paper inputs into a new directory."),
+):
+    """Inspect the ten 2026 oral papers and their single-H100 experiment plans."""
+    from .h100 import get_topic, topics
+
+    try:
+        selected = {identifier: get_topic(identifier)} if identifier else topics()
+        plans = {}
+        for key, topic in selected.items():
+            plans[key] = {
+                **topic.model_dump(),
+                "resources": topic.resources(),
+                "development": topic.development(),
+                "live_limits": topic.limits(),
+            }
+        if output:
+            inputs = {key: topic.problem(key) for key, topic in selected.items()}
+            output.mkdir(parents=True, exist_ok=False)
+            for key, problem in inputs.items():
+                (output / f"{key}.json").write_text(problem.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        _emit({"topics": plans, "n_planned": len(plans), "exported_to": output,
+               "live_model_calls": 0, "execution_authorized": False})
+    except (ValueError, OSError) as error:
+        _error("h100", error)
 
 
 @app.command("paper-summary")

@@ -211,7 +211,7 @@ def collect(root):
     with closing(Store(root)) as store:
         config = LiveSpec.model_validate(store.json(store.get("live_spec_ref")))
         if not config.workflow.paper or not config.workflow.paper.benchmark_id:
-            raise ValueError("Every campaign must identify its original Appendix A.1 paper")
+            raise ValueError("Every campaign must identify a benchmark paper")
         if store.get("live_backend", {}).get("synthetic") is not False:
             raise ValueError("Synthetic experiments cannot be counted in the paper benchmark")
         if store.verify():
@@ -229,7 +229,15 @@ def collect(root):
 
 
 def summarize(rows, reviews=()):
-    roster = benchmark_titles()
+    from .h100 import IDS, VENUES
+
+    rows = list(rows)
+    h100 = any(row["input_id"] in IDS for row in rows)
+    if h100 and any(row["input_id"] not in IDS for row in rows):
+        raise ValueError("Summarize H100 topics separately from Appendix A.1")
+    roster = IDS if h100 else benchmark_titles()
+    venues = VENUES if h100 else ("neurips25", "iclr26", "icml26")
+    prefix = "h100-" if h100 else ""
     runs = {}
     for row in rows:
         identifier = row["input_id"]
@@ -272,7 +280,8 @@ def summarize(rows, reviews=()):
     complete = not missing and not incomplete
     gains = [v["gain_percent"] for v in successes.values()]
     return {
-        "study": "ScientistTwo v1 with Codex max and independently implemented reviews",
+        "study": ("H100 oral papers 2026 with Codex max" if h100 else
+                  "ScientistTwo v1 with Codex max and independently implemented reviews"),
         "search_provider": next(iter(providers), None),
         "n_planned": len(roster),
         "n_supplied": len(runs),
@@ -283,11 +292,11 @@ def summarize(rows, reviews=()):
         "success_percent": 100 * len(gains) / len(roster) if complete else None,
         "by_venue": {
             v: {
-                "planned": sum(i.startswith(v) for i in roster),
-                "supplied": sum(i.startswith(v) for i in runs),
-                "successful": sum(i.startswith(v) for i in successes),
+                "planned": sum(i.startswith(prefix + v + "-") for i in roster),
+                "supplied": sum(i.startswith(prefix + v + "-") for i in runs),
+                "successful": sum(i.startswith(prefix + v + "-") for i in successes),
             }
-            for v in ("neurips25", "iclr26", "icml26")
+            for v in venues
         },
         "successful_only": {
             "mean_gain_percent": fmean(gains) if gains else None,

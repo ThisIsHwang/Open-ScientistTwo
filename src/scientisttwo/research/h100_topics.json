@@ -1,0 +1,456 @@
+{
+  "h100-emnlp26-01": {
+    "title": "MICE: Minimal Interaction Cross-Encoders for efficient Re-ranking",
+    "question_ko": "문서와 질의가 상호작용하는 층을 질의별로 고르면 같은 연산량으로 재순위 품질을 높일 수 있을까?",
+    "url": "https://aclanthology.org/2026.emnlp-main.1736/",
+    "oral_program": "https://docs.google.com/spreadsheets/d/1aXGTy_7Xeh-OXIs3iJSbDpUsZ6YhbfA76b17kBZH0Yk/edit?gid=943432490#gid=943432490&range=A1801:L1801",
+    "session": "5221-MAIN · 2026-10-26 · Session 5 · Information Retrieval and Text Mining 1",
+    "code": "https://github.com/xpmir/mice/tree/c7e442adc1dea230a87f2c5ba1cc7ccc0f9b7192",
+    "table": "Table 2 (PDF p. 7), MiniLM-L12, MICE-ℓ4+3, DL19, nDCG@10 × 100",
+    "metric": "ndcg_at_10_pct",
+    "direction": "maximize",
+    "reported_value": 73.4,
+    "hardware": "Appendix A.2 (p. 13) reports one 80 GB H100 and about three hours for a typical MiniLM training run. Score passages in chunks.",
+    "protocol": "Train MiniLM-L12 MICE on MS MARCO with four contextualization and three interaction layers. Use 125000 steps, batch 32, learning rate 7e-6, 5000 warmup steps and nano-BEIR validation. Re-rank the same BM25 top 1000 per query on TREC DL 2019. Average five seeds. Match the reference interaction FLOPs and log latency.",
+    "search_space": {
+      "context_layers": [
+        3,
+        4,
+        5,
+        6
+      ],
+      "interaction_layers": [
+        2,
+        3,
+        4
+      ],
+      "learning_rate": [
+        3e-06,
+        7e-06,
+        1e-05
+      ],
+      "warmup_steps": [
+        2500,
+        5000,
+        7500
+      ]
+    },
+    "seeds": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "hours_per_seed": 12,
+    "campaign_days": 21
+  },
+  "h100-emnlp26-02": {
+    "title": "Gated Residual Discrepancy for Efficient Bi-Encoder Factuality Verification",
+    "question_ko": "문장 길이에 따라 증거를 요약하는 슬롯 수를 조절하면 비슷한 단어에 속는 사실 검증 오류가 줄어들까?",
+    "url": "https://aclanthology.org/2026.emnlp-main.84/",
+    "oral_program": "https://docs.google.com/spreadsheets/d/1aXGTy_7Xeh-OXIs3iJSbDpUsZ6YhbfA76b17kBZH0Yk/edit?gid=943432490#gid=943432490&range=A148:L148",
+    "session": "224-MAIN · 2026-10-27 · Session 11 · Efficient Methods for NLP 3",
+    "code": "https://github.com/lzy248/grd/tree/474dbb5e517788140daf14bc466ff3782fd1f927",
+    "table": "Table 1 (PDF p. 7), GRD, FEVER, Macro-F1 (%)",
+    "metric": "macro_f1_pct",
+    "direction": "maximize",
+    "reported_value": 87.42,
+    "hardware": "The appendix (p. 12) reports a single 24 GB RTX 4090. Only the verifier, pooling and small rank adapters need training.",
+    "protocol": "Reproduce GRD on BGE-large-en-v1.5 using the FEVER, Wiki-EN-Sentence, MNLI, SNLI and WANLI training mixture. Use 8 slots, 8 heads, hidden width 512 and dropout 0.1. Train PMA and GRD for four epochs at 5e-5, then include rank-8 LoRA in the last two layers for four epochs at 2e-5, batch 32. Score all 12656 FEVER-NLI pairs. Compare to static pooling at matched average slot count.",
+    "search_space": {
+      "slots": [
+        4,
+        8,
+        12,
+        16
+      ],
+      "lora_rank": [
+        4,
+        8,
+        16
+      ],
+      "stage2_lr": [
+        1e-05,
+        2e-05,
+        4e-05
+      ],
+      "dropout": [
+        0.05,
+        0.1,
+        0.2
+      ]
+    },
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "hours_per_seed": 12,
+    "campaign_days": 21
+  },
+  "h100-emnlp26-03": {
+    "title": "Accelerating Constrained Decoding with Token Space Compression",
+    "question_ko": "JSON 문법 상태를 이용한 토큰 선택으로 생성 속도를 유지하면서 요청을 정확히 충족하는 응답을 늘릴 수 있을까?",
+    "url": "https://aclanthology.org/2026.emnlp-main.749/",
+    "oral_program": "https://docs.google.com/spreadsheets/d/1aXGTy_7Xeh-OXIs3iJSbDpUsZ6YhbfA76b17kBZH0Yk/edit?gid=943432490#gid=943432490&range=A813:L813",
+    "session": "2026-MAIN · 2026-10-26 · Session 5 · Generation 1",
+    "code": "https://github.com/coli-saar/cfgzip-experiments/tree/9fc28250afc14fa4e5952e94d34640337a293089",
+    "table": "Table 2 (PDF p. 7), Qwen-4B, Constrained, JSON, functional correctness (%)",
+    "metric": "json_functional_pct",
+    "direction": "maximize",
+    "reported_value": 74.7,
+    "hardware": "Section 4.2 (p. 7) reports one H100 and 16 CPU threads. Use frozen 4B weights, one schema per request and at most 500 new tokens.",
+    "protocol": "Use Qwen3-4B-Instruct-2507 with the CFGZIP and XGrammar2 constrained path. Evaluate the 100 json-mode-eval queries, batch 1, temperature 0.2, five seeds, 500-token cap. Preserve the grammar, output validator and sampling budget. Score functional correctness separately from syntax. Record latency against the constrained baseline.",
+    "search_space": {
+      "grammar_lookahead": [
+        1,
+        2,
+        4
+      ],
+      "state_cache_entries": [
+        256,
+        1024,
+        4096
+      ],
+      "rerank_candidates": [
+        2,
+        4,
+        8
+      ]
+    },
+    "seeds": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "hours_per_seed": 8,
+    "campaign_days": 14
+  },
+  "h100-emnlp26-04": {
+    "title": "What Matters for Aggressive Decoding-Time KV Eviction? Temporal Aggregation and Ranking Preservation",
+    "question_ko": "토큰 순위가 바뀌는 시점에만 KV 점수를 다시 계산하면 캐시를 90% 줄인 상태에서 장문 이해도가 높아질까?",
+    "url": "https://aclanthology.org/2026.emnlp-main.2225/",
+    "oral_program": "https://docs.google.com/spreadsheets/d/1aXGTy_7Xeh-OXIs3iJSbDpUsZ6YhbfA76b17kBZH0Yk/edit?gid=943432490#gid=943432490&range=A2290:L2290",
+    "session": "7081-MAIN · 2026-10-25 · Session 2 · Efficient Methods for NLP 1",
+    "code": "https://github.com/BobTsang-NLP/InertiaKV/tree/4313d8e2dc2f0298a7ecfbaaace03d06e44e59b4",
+    "table": "Table 4 (PDF p. 9), Qwen2.5-7B, InertiaKV, LongBench, 0–100",
+    "metric": "longbench_score",
+    "direction": "maximize",
+    "reported_value": 46.01,
+    "hardware": "Section 4.2 (p. 5) lists H100/H200 hardware without a per-run count. A 7B BF16 checkpoint is about 14 GB. Use one sequence at a time, chunk prefill and measure peak memory before full runs.",
+    "protocol": "Freeze Qwen2.5-7B-Instruct and run the paper’s eight-task LongBench protocol. Retain the original prompts, context truncation, per-task scoring and averaging. Use 90% compression, sequential per-layer EMA with alpha 0.8, refresh every decode step, then compare with Lazy4 and adaptive refresh at identical capacity. Log latency, peak memory and refresh frequency. Exclude larger-model and long-context stress sweeps.",
+    "search_space": {
+      "ema_alpha": [
+        0.7,
+        0.8,
+        0.9,
+        0.95
+      ],
+      "max_refresh_gap": [
+        1,
+        2,
+        4,
+        8
+      ],
+      "rank_change_threshold": [
+        0.02,
+        0.05,
+        0.1
+      ]
+    },
+    "seeds": [
+      0
+    ],
+    "hours_per_seed": 24,
+    "campaign_days": 21
+  },
+  "h100-emnlp26-05": {
+    "title": "Bayesian Sparse Low-Rank Adaptation for Large Language Model Uncertainty Estimation",
+    "question_ko": "LoRA의 랭크별 불확실성을 다르게 추정하면 정답률을 유지하면서 과도한 확신을 줄일 수 있을까?",
+    "url": "https://aclanthology.org/2026.emnlp-main.328/",
+    "oral_program": "https://docs.google.com/spreadsheets/d/1aXGTy_7Xeh-OXIs3iJSbDpUsZ6YhbfA76b17kBZH0Yk/edit?gid=943432490#gid=943432490&range=A392:L392",
+    "session": "886-MAIN · 2026-10-26 · Session 9 · Machine Learning for NLP 3",
+    "code": "https://github.com/John-Wilson-ML/DALorRA/tree/e8f6b351c23cea880529fdaec07d5a9801981fb1",
+    "table": "Table 1 (PDF p. 7), DALorRA, in-distribution ARC-E, ECE in percentage points",
+    "metric": "ece_pct",
+    "direction": "minimize",
+    "reported_value": 2.88,
+    "hardware": "Table 2 (p. 8) profiles a rank-8 run on one A40. Use an approved Llama-3.1-8B checkpoint and sample masks sequentially. The profiling run is shorter than the training recipe.",
+    "protocol": "For ARC-Easy use the paper’s in-domain prompt, training and held-out split. Reproduce DALorRA on frozen Llama-3.1-8B with rank 8, alpha 16, AdamW for 5000 steps, batch 4, maximum length 300, learning rate 1e-4, mask learning rate 1e-2, warmup ratio 0.06 and 10 posterior draws. Compute 15-bin ECE on the 0–100 scale. Also report accuracy on the same split. Require accuracy at least the Table 1 value of 90.97%.",
+    "search_space": {
+      "rank": [
+        4,
+        8,
+        16
+      ],
+      "mask_lr": [
+        0.003,
+        0.01,
+        0.03
+      ],
+      "lr": [
+        5e-05,
+        0.0001,
+        0.0002
+      ],
+      "posterior_draws": [
+        10,
+        20,
+        40
+      ]
+    },
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "hours_per_seed": 12,
+    "campaign_days": 21,
+    "guardrails": {
+      "accuracy_pct": {
+        "direction": "maximize",
+        "hard_min": 90.97,
+        "hard_max": 100
+      }
+    }
+  },
+  "h100-neurips26-01": {
+    "title": "TiRex-2: Generalizing TiRex to Multivariate Data and Streaming",
+    "question_ko": "미래 공변량을 신뢰도별로 묶어 입력하면 장기 시계열 예측의 평균제곱오차가 줄어들까?",
+    "url": "https://arxiv.org/abs/2607.01204v2",
+    "oral_program": "https://neurips.cc/virtual/2026/oral/151701",
+    "session": "Orals 3D Time Series, Earth & Climate Modeling",
+    "code": "https://github.com/NX-AI/tirex-2/tree/2148b8921dad1f11e98be47fffb501bff13cb6c6",
+    "table": "Table 8 (PDF p. 22), TiRex-2, M=128, k=128, MSE of the median forecast",
+    "metric": "mse",
+    "direction": "minimize",
+    "reported_value": 0.819,
+    "hardware": "Appendix B.7 (p. 22) uses a single 48 GB A40 for inference profiling. Use the public pretrained checkpoint only. No pretraining or streaming engine needed.",
+    "protocol": "Use frozen TiRex-2. Reproduce the synthetic covariate experiment of Appendix B.7 with 128 independent unit-variance AR(1) streams, rho 0.9, normalized sum and additive Gaussian noise of standard deviation 0.3. Context 2048, horizon 320, all 128 known covariates. Average MSE across 128 paired realizations per evaluation. Do not expose future targets. Record the checkpoint identifier and per-call latency.",
+    "search_space": {
+      "covariate_groups": [
+        1,
+        4,
+        8,
+        16
+      ],
+      "reliability_window": [
+        64,
+        128,
+        256,
+        512
+      ],
+      "shrinkage": [
+        0.0,
+        0.05,
+        0.1,
+        0.2
+      ]
+    },
+    "seeds": [
+      0
+    ],
+    "hours_per_seed": 4,
+    "campaign_days": 14
+  },
+  "h100-neurips26-02": {
+    "title": "Graph Cascades: Contagion-Based Mesoscopic Rewiring for Structure-Aware Graph Machine Learning",
+    "question_ko": "이웃 연결 수에 맞춰 그래프 전파 임계값을 바꾸면 연결 수가 적은 노드의 분류 오류를 줄일 수 있을까?",
+    "url": "https://arxiv.org/abs/2606.05046v2",
+    "oral_program": "https://neurips.cc/virtual/2026/oral/155098",
+    "session": "Orals 3F Graphs, Sketching & Scalable Algorithms",
+    "code": "https://github.com/ruiz-lab/Graph-Cascades/tree/a35c4f3fbaae3fcbda53b23fc1b664d769aecb71",
+    "table": "Table 6 (PDF p. 10), CR-TAS, column B (chameleon in Table 3), mean test accuracy (%)",
+    "metric": "accuracy_pct",
+    "direction": "maximize",
+    "reported_value": 63.65,
+    "hardware": "The hardware description on p. 39 lists an RTX 4090 and 128 GB host RAM. Use the small DGL chameleon graph and run splits serially.",
+    "protocol": "Use CR-Graphormer with Threshold Adjacency Search on the original DGL chameleon graph. Keep the paper’s auxiliary-edge budget and 50/25/25 train/validation/test proportions on 20 paired random splits. Train for at most 2000 epochs and choose configurations using validation only. Compare a fixed threshold with a degree-conditioned rule and report accuracy by degree in addition to overall accuracy.",
+    "search_space": {
+      "tas_threshold": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "degree_buckets": [
+        1,
+        2,
+        4,
+        8
+      ],
+      "dropout": [
+        0.1,
+        0.3,
+        0.5
+      ],
+      "lr": [
+        0.0001,
+        0.0003,
+        0.001
+      ]
+    },
+    "seeds": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19
+    ],
+    "hours_per_seed": 4,
+    "campaign_days": 28
+  },
+  "h100-neurips26-03": {
+    "title": "Filtered Conformal Ellipsoids for Graph-Native Time Series",
+    "question_ko": "교통량이 급변할 때 공분산의 랭크를 조절하면 동시 포함률을 유지하면서 예측구간을 좁힐 수 있을까?",
+    "url": "https://arxiv.org/abs/2606.17014v2",
+    "oral_program": "https://neurips.cc/virtual/2026/oral/155801",
+    "session": "Orals 3D Time Series, Earth & Climate Modeling",
+    "code": "https://github.com/YannickLimmer/filter-cp/tree/e0b0d44ad5c5ba5681dc84210d6fb5222a19f46f",
+    "table": "Table 2 (PDF p. 8), unwrapped GNF, PEMS-BAY N=50, mean coordinate-projection length",
+    "metric": "wproj",
+    "direction": "minimize",
+    "reported_value": 1.98,
+    "hardware": "Appendix E.19 (p. 41) reports peak use of 6.2 GB on PEMS-BAY-50. Use the released 50-sensor experiment on one GPU.",
+    "protocol": "Use the released PEMS-BAY 50-sensor subset with the original chronological partitions and ten paired seeds. Reconstruct the graph neural filter without ACI at alpha 0.1, hidden size 32, covariance rank 4, learning rate 1e-3, weight decay 1e-4, 60 epochs and BPTT 64. Require mean joint coverage of at least 0.895. Freeze proposed schedules on synthetic pilot data before testing, as in the tuning ledger.",
+    "search_space": {
+      "covariance_rank": [
+        2,
+        4,
+        8
+      ],
+      "hidden_width": [
+        16,
+        32,
+        64
+      ],
+      "bptt": [
+        32,
+        64,
+        128
+      ],
+      "change_window": [
+        12,
+        24,
+        48
+      ]
+    },
+    "seeds": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "hours_per_seed": 6,
+    "campaign_days": 28,
+    "guardrails": {
+      "joint_coverage": {
+        "direction": "maximize",
+        "hard_min": 0.895,
+        "hard_max": 1
+      }
+    }
+  },
+  "h100-neurips26-04": {
+    "title": "Decomposing Earth Embeddings with Sparse Autoencoders",
+    "question_ko": "위성 영상 임베딩의 공간적 중복을 고려해 희소 특징을 고르면 같은 활성 수로 더 많은 정보를 복원할 수 있을까?",
+    "url": "https://arxiv.org/abs/2611.11398v1",
+    "oral_program": "https://neurips.cc/virtual/2026/oral/150169",
+    "session": "Orals 1B Interpretability & Analysis of Neural Networks",
+    "code": "https://github.com/EarthyScience/geosae/tree/13b3e9ca2c1e0e491399d67cba6e6672fdb019cc",
+    "table": "Appendix Table S3 (PDF p. 25), AlphaEarth, BatchTopK, FVE at L0 ≈ 16, fraction",
+    "metric": "fve",
+    "direction": "maximize",
+    "reported_value": 0.973,
+    "hardware": "Appendix A.5 (p. 19) reports one A100 or A40 and median 22 minutes per AlphaEarth run. Use just this embedding product, with local disk-backed patches if needed.",
+    "protocol": "Use the released AlphaEarth 64-dimensional embeddings with the exact geographic split from Appendix A.3. Reproduce BatchTopK with 1024 atoms and k=16. Use the original patch sampler, Adam at peak 1e-3, 1000 warmup steps, cosine decay and 50000 total steps. Select on validation reconstruction and evaluate three seeds on held-out pixels. Preserve the global activation budget and report test L0 alongside fraction of variance explained.",
+    "search_space": {
+      "dictionary_size": [
+        512,
+        1024,
+        2048
+      ],
+      "peak_lr": [
+        0.0003,
+        0.001,
+        0.002
+      ],
+      "spatial_penalty": [
+        0.0,
+        0.001,
+        0.01,
+        0.05
+      ]
+    },
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "hours_per_seed": 6,
+    "campaign_days": 14
+  },
+  "h100-neurips26-05": {
+    "title": "DD-CAM: Minimal Sufficient Explanations for Vision Models Using Delta Debugging",
+    "question_ko": "시각 모델의 채널을 유사도 순으로 묶어 제거하면 예측을 유지하면서 더 충실한 설명 지도를 만들 수 있을까?",
+    "url": "https://arxiv.org/abs/2602.19274v1",
+    "oral_program": "https://neurips.cc/virtual/2026/oral/151521",
+    "session": "Atlanta Orals 2B Trustworthy Vision: Explanation, Forensics & Identity",
+    "code": "https://github.com/krishnakhadka200416/DDCAM/tree/fa50fa9b8a6593c59aa87d6adf84931c656cb2cc",
+    "table": "Table 1 (PDF p. 6), RQ1, DD-CAM, CNN linear heads, mean ADCC, fraction",
+    "metric": "adcc",
+    "direction": "maximize",
+    "reported_value": 0.8087,
+    "hardware": "Section 6 (p. 8) reports a 12 GB GPU. Load one frozen CNN at a time and batch the feature masks.",
+    "protocol": "Run DD-CAM RQ1 on the same frozen set of 2000 sampled ILSVRC2012 validation images at 224×224 for ResNet-50, EfficientNet-B0 and Inception-v3. Average the three model scores. Preserve the predicted class, log the number of forward calls and compare to the original channel order. The repository includes only ten demo images. Use licensed validation data and record sampled IDs. If the original IDs are unavailable, disclose the sampling difference.",
+    "search_space": {
+      "initial_partitions": [
+        2,
+        4,
+        8
+      ],
+      "mask_batch": [
+        8,
+        16,
+        32,
+        64
+      ],
+      "similarity_groups": [
+        4,
+        8,
+        16,
+        32
+      ]
+    },
+    "seeds": [
+      0
+    ],
+    "hours_per_seed": 12,
+    "campaign_days": 14
+  }
+}

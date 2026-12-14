@@ -11,7 +11,11 @@ The original project is [duyvuleo/Open-ScientistTwo](https://github.com/duyvuleo
 For a new research problem, use the [ScientistTwo Codex max profile](docs/scientisttwo.md).
 It separates initial evaluation from four evolutionary rounds, stops when no idea
 succeeds, tests component attribution and runs a search-grounded review cycle.
-The 107-task comparison is optional. Existing pilot settings stay separate.
+The [2026 H100 shortlist](docs/h100-2026.ko.md) contains ten single-node research
+topics from five EMNLP and five NeurIPS oral papers. Inspect the frozen sources,
+training choices and budgets with `scientisttwo workflow h100`. Choose one with
+`live create --h100-topic ID` on a prepared workspace. The original 107-paper
+evaluation and existing pilot settings stay separate.
 New paper campaigns and standalone reviews use **Google Search on Vertex AI**
 for discovery. The Google tool locates primary sources. Codex max performs the
 research and review. See [search credentials and alternatives](docs/scholarpeer.md#choose-a-search-provider)
