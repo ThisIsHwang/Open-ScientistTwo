@@ -286,7 +286,7 @@ class LiveSpec(Record):
                                      "network_literature", "literature", "closing_fraction"))
                     or self.workflow.writer_backend != "paperorchestra"
                     or self.workflow.paperorchestra_writing_scope != "upstream"):
-                raise ValueError("ScientistTwo loop, Google Search, baseline or PaperOrchestra settings changed")
+                raise ValueError("ScientistTwo loop, search provider, baseline or PaperOrchestra settings changed")
             from .evaluation import metric_specs
             if (problem.metric != self.development.metric
                     or problem.direction != metric_specs(self.development)[problem.metric].direction):

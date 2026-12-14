@@ -65,3 +65,16 @@ This is an independent implementation of the workflow described in
 [ScientistTwo](https://arxiv.org/abs/2609.19644). It is not the authors' released
 implementation and does not claim to reproduce their reported benchmark or
 review scores. See `docs/fidelity.md` and `CITATION.cff`.
+
+## ScholarPeer prompt templates
+
+`src/scientisttwo/research/scholarpeer/templates.json` contains the 20 original
+listing bodies from Appendices G and H of [ScholarPeer, arXiv:2601.22638v2](https://arxiv.org/abs/2601.22638v2)
+by Palash Goyal, Mihir Parmar, Yiwen Song, Hamid Palangi, Tomas Pfister and
+Jinsung Yoon (2026), licensed under [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/).
+The [source archive](https://arxiv.org/src/2601.22638v2) contains the LaTeX
+listings. We grouped them in JSON with attribution and named each template.
+`scripts/import_scholarpeer_prompts.py` verifies the original source and exact text.
+The runtime fills placeholders and adds structured response and search handling.
+The surrounding implementation is independent. No endorsement by Google or the
+authors is implied.

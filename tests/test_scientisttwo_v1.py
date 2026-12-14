@@ -1,5 +1,6 @@
 """Synthetic paper-flow tests using actual controller, writer, storage and fake external I/O."""
 
+import hashlib
 import json
 import re
 
@@ -28,6 +29,7 @@ PROBLEM = PaperProblem(
     metric="mse",
     direction="minimize",
     reported_value=1.0,
+    review_cutoff="2026-09-17",
 )
 
 IDS = ["2301.01234", "2302.01235", "2303.01236"]
@@ -35,6 +37,7 @@ FEED = (
     '<feed xmlns="http://www.w3.org/2005/Atom">'
     + "".join(
         f"<entry><id>http://arxiv.org/abs/{v}v1</id><title>Example {v}</title>"
+        "<published>2023-04-10T00:00:00Z</published>"
         f"<summary>Verified fixture text {v}</summary></entry>"
         for v in IDS
     )
@@ -42,7 +45,33 @@ FEED = (
 ).encode()
 
 
+@pytest.fixture(autouse=True)
+def instant_synthetic_transport(monkeypatch):
+    monkeypatch.setattr("scientisttwo.research.literature.time.sleep", lambda _delay: None)
+
+
 def transport(url, **kwargs):
+    if (
+        "google.serper.dev" in url
+        and "&page=" in url
+        and ("before" in url or "synthetic+offset+tests" not in url)
+    ):
+        prefix = hashlib.sha256(url.encode()).hexdigest()[:16]
+        return HTTPResponse(
+            200,
+            json.dumps(
+                {
+                    "organic": [
+                        {
+                            "title": f"Original synthetic study {prefix} {i}",
+                            "link": f"https://proceedings.neurips.cc/paper_files/paper/2024/hash/{prefix}{i}-Abstract.html",
+                            "snippet": f"Abstract and results for fixture {i}.",
+                        }
+                        for i in range(10)
+                    ]
+                }
+            ).encode(),
+        )
     if "google.serper.dev" in url:
         return HTTPResponse(
             200,
@@ -52,13 +81,24 @@ def transport(url, **kwargs):
     return HTTPResponse(200, FEED)
 
 
-def make(tmp_path, *, reject=False, reject_controls=False, rebuttal=False, publication=1.0):
+def make(
+    tmp_path,
+    *,
+    reject=False,
+    reject_controls=False,
+    rebuttal=False,
+    publication=1.0,
+    provider="google_scholar",
+):
     original, store, runner, agents, scientific = campaign(
         tmp_path, reject=reject, reject_controls=reject_controls, rebuttal=rebuttal
     )
     values = original.config.model_dump()
     changes = profile_updates(
-        PAPER_PROFILE, problem=PROBLEM.model_copy(update={"reported_value": publication})
+        PAPER_PROFILE,
+        problem=PROBLEM.model_copy(
+            update={"reported_value": publication, "search_provider": provider}
+        ),
     )
     workflow = changes.pop("workflow").model_dump()
     workflow.update(
@@ -90,7 +130,7 @@ def make(tmp_path, *, reject=False, reject_controls=False, rebuttal=False, publi
                 },
                 "change_plan": {"changed_files": ["custom.py"], "reason": "Synthetic test"},
             }
-        if role in ("paper_query", "peer_expand", "peer_scout"):
+        if role == "paper_query":
             return {"query": "synthetic offset tests"}
         if role == "novelty_checker":
             assert len(inputs["literature"]["sources"]) == 2
@@ -109,19 +149,87 @@ def make(tmp_path, *, reject=False, reject_controls=False, rebuttal=False, publi
                 "reason": "Synthetic matched loss",
                 "supporting_control_ids": list(inputs["eligible_controls"]),
             }
-        if role == "peer_summary":
-            return {
-                "claims": ["synthetic observation"],
-                "experiments": "fixture",
-                "method": "offset",
-                "subdomain_query": "synthetic offset tests",
-            }
-        if role == "peer_questions":
-            return dict.fromkeys(
-                ("novelty", "validity", "comparisons", "reproducibility"), "Evidence?"
-            )
-        if role in ("peer_literature", "peer_history", "peer_baselines", "peer_answers"):
-            return {"analysis": "Synthetic analysis", "source_ids": [inputs["papers"][0]["id"]]}
+        if role.startswith("peer_"):
+            assert inputs["published_prompt"]["section"].startswith("G.")
+            found = inputs.get("search_results", [])
+            if role == "peer_summary":
+                return {
+                    "summary": "A synthetic review.",
+                    "claims": ["offset", "scale"],
+                    "queries": [f"offset topic {i}" for i in range(5)],
+                    "baseline_queries": ["offset benchmark"],
+                }
+            if role in ("peer_literature", "peer_expand"):
+                result = {
+                    "references": [
+                        {
+                            "source_id": r["id"],
+                            "title": r["title"],
+                            "venue_year": r["venue"] + " " + r["published"][:4],
+                            "authors": "Synthetic",
+                            "is_foundational": True,
+                            "is_sota_candidate": False,
+                            "is_dataset_paper": False,
+                            "is_survey_paper": False,
+                            "core_method": "offset",
+                            "datasets_and_performance": "Synthetic",
+                            "known_limitations": "unknown",
+                        }
+                        for r in found[: 30 if role == "peer_literature" else 1]
+                    ],
+                    "next_queries": ["offset gap " + str(roles.count("peer_expand") % 3)],
+                }
+                if role == "peer_literature":
+                    result["domain_analysis"] = {
+                        "broad_domain": "ML",
+                        "specific_subfield": "offset",
+                        "primary_datasets_commonly_used": ["suite"],
+                        "standard_metrics_used": ["mse"],
+                    }
+                return result
+            if role == "peer_historian":
+                return {"narrative": "History, open problems and significance."}
+            if role == "peer_scout":
+                return {"missing_baselines": [], "missing_datasets": []}
+            if role == "peer_novelty_questions":
+                return {
+                    "questions": [
+                        {
+                            "claim": text,
+                            "question": f"Is {text} new?",
+                            "query": f"related work {text}",
+                        }
+                        for text in ["offset", "scale"]
+                    ]
+                }
+            if role == "peer_other_questions":
+                return {"questions": [f"How valid is check {i}?" for i in range(8)]}
+            if role == "peer_novelty_answer":
+                return {
+                    "answer": "Some overlap.",
+                    "novelty": "medium",
+                    "significance": "low",
+                    "no_significant_prior_art": False,
+                    "supporting_papers": [
+                        {"source_id": r["id"], "key_findings": "offset"} for r in found[:2]
+                    ],
+                }
+            if role == "peer_other_answer":
+                assert "search_results" not in inputs
+                return {"answer": "Synthetic manuscript check"}
+            if role == "peer_review":
+                assert "ledger" not in inputs and "scientific_history" not in inputs
+                raw = fallback(
+                    "scientific_review", {"supplementary_coverage": roles.count(role) > 1}
+                )
+                return {
+                    **raw,
+                    "strengths": ["reproducible"],
+                    "weaknesses": ["synthetic"],
+                    "questions": ["More tests?"],
+                    "limitations_and_ethics": "Fixture only.",
+                }
+            raise AssertionError(role)
         if role == "selection_review":
             best = min(inputs["candidates"], key=lambda t: t["result"]["value"])
             return {"selected_id": best["id"], "reason": "Lowest MSE", "limitations": []}
@@ -194,7 +302,12 @@ def test_all_bad_stops_after_initial_and_four_evolutions(tmp_path):
         assert verify_paper(store, c.config)[0]["full_good"] == 0
         assert len(store.json(store.get("paper/round/4"))["previous_trials"]) == 8
         assert not store.get("live_frozen") and not store.get("research_manuscript")
-        assert not {"paperorchestra_model", "paper_meta", "scientific_review"} & set(roles)
+        assert not {
+            "paperorchestra_model",
+            "paper_meta",
+            "scientific_review",
+            "peer_summary",
+        } & set(roles)
         before = len(roles)
         assert c.run() == state and len(roles) == before
     finally:
@@ -228,7 +341,12 @@ def test_scientisttwo_end_to_end(tmp_path):
     try:
         state = c.run()
         assert state["outcome"] == "development_improvement", state
-        assert roles.count("peer_summary") == 2 and roles.count("peer_answers") == 8
+        assert roles.count("peer_summary") == roles.count("peer_review") == 2
+        assert roles.count("peer_novelty_answer") == 4 and roles.count("peer_other_answer") == 16
+        assert roles.count("peer_expand") == 6
+        transcript = store.json(store.get("paper/current_peer"))
+        assert len(transcript["calls"]) == 20 and len(transcript["qa"]) == 10
+        assert transcript["initial_references"] == 30 and transcript["expanded_references"] == 33
         assert roles.count("paper_tables") == 10 and roles.count("rebuttal_planner") == 1
         assert roles.count("paper_meta") == 1 and "meta" not in roles
         assert store.json(store.get("paper/table_summary"))["gain_percent"] == 93.75
@@ -247,6 +365,12 @@ def test_scientisttwo_end_to_end(tmp_path):
             replay.close()
         before = len(roles)
         assert c.run() == state and len(roles) == before
+        transcript["qa"][0]["answer"] = "Replaced after grading"
+        altered = store.put_json(transcript)
+        store.set("paper/current_peer", altered)
+        store.set("paper/peer/" + transcript["key"], altered)
+        with pytest.raises(IntegrityError, match="ScholarPeer evidence"):
+            verify_paper(store, c.config)
     finally:
         store.close()
 

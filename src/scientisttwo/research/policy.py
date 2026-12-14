@@ -1,5 +1,6 @@
 """Frozen workflow choices; model backend and experiment task are independent."""
 
+from datetime import date, datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -30,10 +31,18 @@ class PaperProblem(Record):
     reported_value: float = Field(allow_inf_nan=False, strict=True)
     # N0 is not specified. Figure 9 distinguishes the initial batch from k=1..4.
     initial_count: int = Field(default=2, ge=1, le=4)
+    # Freeze this at preparation so a resumed review cannot drift into future literature.
+    review_cutoff: str = Field(default_factory=lambda: datetime.now(timezone.utc).date().isoformat(),
+                              pattern=r"^\d{4}-\d{2}-\d{2}$")
+    search_provider: Literal["google_scholar", "google", "public"] = "google_scholar"
+    review_guidelines: str | None = Field(default=None, min_length=1, max_length=30_000)
+    review_examples: str = Field(default="", max_length=100_000)
     benchmark_id: str | None = Field(default=None, pattern=r"^(neurips25|iclr26|icml26)-\d\d$")
 
     @model_validator(mode="after")
     def validate_task(self):
+        if date.fromisoformat(self.review_cutoff) > datetime.now(timezone.utc).date():
+            raise ValueError("The review cutoff cannot be in the future")
         if self.benchmark_id:
             text = unicodedata.normalize("NFKD", self.title).casefold()
             normalized = "".join(c for c in text if c.isalnum())
@@ -114,11 +123,11 @@ def profile_updates(name, *, problem: PaperProblem | None = None):
                 max_ablation_plans=6,
                 network_literature=True,
                 literature={
-                    "providers": ["google"],
+                    "providers": [problem.search_provider if problem else "google_scholar"],
                     "max_sources": 2,
                     "max_results_per_provider": 10,
                     "retrieve_arxiv_html": False,
-                    "max_requests": 200,
+                    "max_requests": 600,
                 },
                 closing_fraction=0,
                 writing_refinements=1,

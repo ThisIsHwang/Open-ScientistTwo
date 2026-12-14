@@ -1,0 +1,10 @@
+{
+  "task": "review",
+  "title": "Replace with the title of the anonymous submission",
+  "abstract": "Replace with the abstract of the submission.",
+  "paper_text": "Replace with the entire manuscript text or LaTeX, including its experimental tables and references.",
+  "cutoff_date": "2026-09-17",
+  "search_provider": "google_scholar",
+  "review_guidelines": null,
+  "review_examples": ""
+}

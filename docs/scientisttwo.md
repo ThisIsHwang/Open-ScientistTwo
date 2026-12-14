@@ -6,9 +6,9 @@ All internal agents use the same Codex model with `model_reasoning_effort="max"`
 Neither an email nor a manuscript is sent to an external reviewer.
 
 [ScientistTwo v1](https://arxiv.org/abs/2609.19644v1) supplies the algorithm.
-The authors used different models. The exact prompts, some task-specific
-parameters and their live search snapshots are unavailable. This implementation
-records the choices below. Its scores are independent experimental results.
+The authors used different models. We have the published ScholarPeer prompts.
+The original ScientistTwo role prompts, some task parameters and historical
+search snapshots remain unavailable. The scores here are independent results.
 
 ## Prepare a run
 
@@ -21,14 +21,18 @@ records the choices below. Its scores are independent experimental results.
    to a local file. It contains synthetic values. Insert the paper's title,
    URL, problem and method text, full-set reported value and table location.
    Match the evaluator units exactly. The URL is provenance, not a web loader.
-   Leave `benchmark_id` null for an independent project.
+   Leave `benchmark_id` null for an independent project. Set `review_cutoff`
+   to the submission date, or omit it to freeze the UTC date at creation.
+   The example has an illustrative historical date. Provide venue instructions
+   and examples through `review_guidelines` and `review_examples` if available.
 3. Install and authenticate a Codex CLI/model supporting max effort. Prepare
    the [pinned PDF compiler image](paperorchestra.md#prepare-the-pdf-container).
-   Configure `SERPER_API_KEY` in the controller environment for
-   [Google Search through Serper](https://serper.dev/). Search terms are
-   transmitted to the provider, and paper IDs and titles can go to arXiv or
-   Crossref. Use publishable inputs. The API key stays out of task files and
-   the search receipt URLs.
+   Choose a [search provider](scholarpeer.md#choose-a-search-provider).
+   For the default `google_scholar` setting, configure `SERPER_API_KEY` in
+   the controller environment. To match the papers' general Google Search
+   choice select `google`. Set `"search_provider": "public"` for direct
+   arXiv and Crossref searches without a search key. Search terms and paper
+   metadata go to the selected services. Use publishable inputs.
 4. Set `CODEX_MODEL` and `SCIENTISTTWO_PDF_IMAGE` locally. The following example
    uses illustrative spending limits. Checking a manifest does not make a
    model call. Live execution consumes model quota, search quota and compute.
@@ -58,18 +62,19 @@ change its implementation.
 
 | Stage | Controller behavior |
 | --- | --- |
-| Limitations and novelty | Up to 16 rounds. Google ranks arXiv papers. The controller resolves abstracts and deduplicates them. Each novelty assessment must cite two distinct accessible papers. Missing evidence blocks the run. |
+| Limitations and novelty | Up to 16 rounds. Google Scholar ranks publications by default. The controller deduplicates titles and distinguishes snippets from resolved abstracts. The key-free condition queries arXiv and Crossref directly. Each novelty assessment must cite two distinct accessible papers. Missing evidence blocks the run. |
 | Initial and evolutionary search | Figure 9 shows an initial batch and four later rounds. The initial count defaults to two and can be set from one to four. Reserve four additional unused seeds. Each subsequent round takes the next seed and a hypothesis informed by previous successes and failures. Stop after four full-set successes. Zero successes terminate before drafting. |
 | Evaluation | Reconstruct the baseline. Compare the subset to the measured reference. Compare the full set to the published value under the declared guardrails. Keep the reproduced full result separately. Allow up to two engineering refinements per stage. Reject candidates that violate the task. |
 | Selection and ablation | The selector sees every eligible full-set success. Test component removals with matched execution. Only successful, accepted controls that lose performance on removal can support attribution. The critic must cite their IDs and exclude gains explained by generic tuning. Re-plan after a strictly better refinement. Allow one improvement attempt. |
 | Draft and integrity | Use the pinned PaperOrchestra integration with its ICLR 2025 template. Re-execute the development evidence used by the draft with matching seeds, source, protocol and tolerances. Check cited scholarly records, task compliance and method/code alignment. Allow one correction for unresolved manuscript issues. |
-| Peer review | Reconstruct [ScholarPeer §3](https://arxiv.org/abs/2601.22638) with summarization, literature search and expansion, a domain history, baseline scouting, questions, separate answers and final synthesis. The raw 1–10 score controls stopping. Below 8, execute supplementary experiments and revise before a new review, up to two rounds. |
+| Peer review | Run [ScholarPeer v2](scholarpeer.md) with its Appendix G templates. Use 30–50 initial sources, three expansion passes, a domain history, a three-year baseline search and ten Q&A pairs. Each primary claim gets a separate novelty search. Technical questions use the submitted paper. The raw 1–10 score controls stopping. Below 8, execute supplementary experiments and revise before a new review, up to two rounds. |
 | Meta-review | Accept or refine the underlying method. One attempt. A strict gain triggers new ablations, drafting and review. Preserve the prior method and manuscript on a failed improvement. |
 | Results | Parse the main comparison ten times, checking the quoted table against the measured values. Record the mean signed relative gain over the reproduced baseline. Freeze before protected grading. The internal 8-point threshold is not an acceptance decision. |
 
-The initial count, search provider and corpus, four review questions, control
-support test, correction allowance, score tolerances and code-review prompts
-are reconstruction choices. The official ScholarPeer service was not used.
+The initial count, search transport and venue filters, division of ten questions
+between aspects, control support test, correction allowance, score tolerances
+and code-review prompts are reconstruction choices. The ScholarPeer controller
+and review scores are independent of the original authors' infrastructure.
 The final protected evaluation is an additional safeguard. These checks cannot
 prove novelty or causal attribution. An unsupported claim, missing citation or
 unavailable service must not be counted as a successful reproduction.
@@ -127,7 +132,7 @@ observations, not independently authenticated service responses.
 ## Offline tests
 
 ```sh
-uv run --frozen pytest -q tests/test_scientisttwo_v1.py tests/test_watch_live_pilot.py
+uv run --frozen pytest -q tests/test_scientisttwo_v1.py tests/test_scholarpeer.py tests/test_watch_live_pilot.py
 ```
 
 These tests exercise controller logic and the bundled writing pipeline. The

@@ -7,7 +7,7 @@ name = "scientisttwo"
 version = "0.4.0"
 description = "Open-ScientistTwo: an independent experimental research workflow implementation"
 readme = "README.md"
-license = "MIT AND Apache-2.0 AND LPPL-1.3c"
+license = "MIT AND Apache-2.0 AND LPPL-1.3c AND CC-BY-4.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/*.txt", "src/scientisttwo/research/templates/iclr2025/LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = ["pydantic>=2.10,<3", "typer>=0.15,<1", "numpy>=2,<3", "scikit-learn>=1.6,<2", "pandas>=2.2,<3", "PyYAML>=6,<7"]

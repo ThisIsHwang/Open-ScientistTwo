@@ -12,6 +12,14 @@ For a new research problem, use the [ScientistTwo Codex max profile](docs/scient
 It separates initial evaluation from four evolutionary rounds, stops when no idea
 succeeds, tests component attribution and runs a search-grounded review cycle.
 The 107-task comparison is optional. Existing pilot settings stay separate.
+New paper campaigns and standalone reviews default to **Google Scholar** via
+Serper. Choose [`public` search](docs/scholarpeer.md#choose-a-search-provider)
+for key-free arXiv and Crossref retrieval, or `google` for general Google Search.
+
+The [ScholarPeer v2 integration](docs/scholarpeer.md) runs all published
+Appendix G agent prompts with Codex max. It can also review a single manuscript
+or run the Appendix H evaluations separately. The original prompt listings are
+bundled under CC BY 4.0. The execution code is an independent implementation.
 
 An independent, experimental implementation of the research workflow described in
 [ScientistTwo: Pioneering the Human Knowledge Frontier with Autonomous AI](https://arxiv.org/abs/2609.19644).

@@ -13,6 +13,8 @@ from .contracts import (BaselinePlan, FullSetHandoff, SelectionReview, AblationD
 from .literature import LiteratureConfig, NoveltyAssessment, retrieve_literature, validate_novelty
 from .diagnostic_stages import DiagnosticStages
 from .paper import EvidenceUnavailable, PaperStages
+from .scholarpeer.workflow import CALLS, run_review
+from .scholarpeer.search import ScholarSearch
 
 
 ROLE_INSTRUCTIONS = {
@@ -55,7 +57,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
         # A manuscript pass (including its configured writing refinements), an
         # independent scientific review, and meta-review. Conditional rebuttals
         # and editorial loops remain bounded separately, never promised here.
-        return self.writing_calls() + 2
+        return self.writing_calls() + (CALLS + 1 if self.paper_mode else 2)
 
     def writing_calls(self):
         if self.config.workflow.writer_backend == "paperorchestra":
@@ -621,26 +623,32 @@ class ResearchStages(PaperStages, DiagnosticStages):
             if errors:
                 raise AgentOutputError("; ".join(errors))
 
-        peer = {}
         if self.paper_mode:
-            peer = {"scholarpeer": self.paper_peer(key, manuscript, self.authoritative_writer_context(bundle)),
-                    "review_protocol": "Synthesize the literature, missing baselines, historian and Q&A evidence, strengths, weaknesses and questions. A score below 8 requires concrete open concerns for the rebuttal planner."}
-        review = self.ask(key, "scientific_review", {
-            **peer,
-            **({"instruction": ROLE_INSTRUCTIONS["scientific_review"] + " Use the independent ScholarPeer assessment, including the historical context, baseline gaps and four question-answer pairs, to produce the final review. Include strengths, weaknesses and targeted questions."} if self.paper_mode else {}),
-            "score_contract": {"minimum": 1, "maximum": 10, "score_scale": 10,
-                "early_stop_threshold": 8, "acceptance_scope": "internal_workflow_only",
-                "instruction": "Use the same 1–10 scale for all ratings. The criterion is faithful evidence and the declared task scope, not invented novelty. A low score is not an executable experiment request; report only real, stable concerns."},
-            "manuscript": manuscript.model_dump(), "ledger": ledger, "sources": self.sources,
-            "scientific_history": self.scientific_history(),
-            "search_outcome": "selected_improvement" if self.best is not None else "no_approved_improvement",
-            "writing_review": writing.model_dump() if writing else None,
-            "previous_concerns": [c.model_dump() for c in latest.values()],
-            "mechanical_checks": checks.model_dump(), "action_contract": self.supplementary_contract(),
-            "supplementary_coverage": self.supplementary_coverage(),
-            **self.authoritative_writer_context(bundle),
-            **({"manuscript_revision": manuscript_revision} if manuscript_revision else {}),
-        }, ScientificReview, validator=validate_review)
+            authoritative = self.authoritative_writer_context(bundle)["authoritative_manuscript"]
+            problem = self.config.workflow.paper
+            search = ScholarSearch(self.store, problem.review_cutoff, provider=problem.search_provider,
+                allow_network=self.allow_network_literature, transport=self.literature_transport,
+                remaining=self.budget.remaining, max_requests=self.config.workflow.literature["max_requests"])
+            review, report = run_review(key, problem, manuscript, authoritative["latex"], search,
+                self.ask, validate_review, self.store.get("research_manuscript_bundle"))
+            peer_ref = self.store.put_json(report, "scholarpeer-review")
+            self.store.set("paper/peer/" + key, peer_ref)
+            self.store.set("paper/current_peer", peer_ref)
+        else:
+            review = self.ask(key, "scientific_review", {
+                "score_contract": {"minimum": 1, "maximum": 10, "score_scale": 10,
+                    "early_stop_threshold": 8, "acceptance_scope": "internal_workflow_only",
+                    "instruction": "Use the same 1–10 scale for all ratings. The criterion is faithful evidence and the declared task scope, not invented novelty. A low score is not an executable experiment request; report only real, stable concerns."},
+                "manuscript": manuscript.model_dump(), "ledger": ledger, "sources": self.sources,
+                "scientific_history": self.scientific_history(),
+                "search_outcome": "selected_improvement" if self.best is not None else "no_approved_improvement",
+                "writing_review": writing.model_dump() if writing else None,
+                "previous_concerns": [c.model_dump() for c in latest.values()],
+                "mechanical_checks": checks.model_dump(), "action_contract": self.supplementary_contract(),
+                "supplementary_coverage": self.supplementary_coverage(),
+                **self.authoritative_writer_context(bundle),
+                **({"manuscript_revision": manuscript_revision} if manuscript_revision else {}),
+            }, ScientificReview, validator=validate_review)
         gate = review_gate(review, integrity_passed=checks.status == "pass",
                            previous_concerns=list(latest.values()))
         self.scientific_reviews.append(review)

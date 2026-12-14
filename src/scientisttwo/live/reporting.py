@@ -107,7 +107,10 @@ def write_report(store, config, synthetic):
             "integrity_ref": store.get("paper/current_integrity"),
             "table_summary_ref": store.get("paper/table_summary"),
             "internal_review_score": review.get("score"),
-            "review_system": "independent ScholarPeer reconstruction",
+            "review_system": "ScholarPeer v2 Appendix G, independent Codex max execution",
+            "review_cutoff": config.workflow.paper.review_cutoff,
+            "search_provider": config.workflow.paper.search_provider,
+            "review_ref": store.get("paper/current_peer"),
             "scope": "Simulation with Codex max. Scientific judgments require independent validation.",
         }
     ref = store.put_json(summary, "live-summary")

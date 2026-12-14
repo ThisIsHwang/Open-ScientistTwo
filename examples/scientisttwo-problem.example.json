@@ -7,5 +7,9 @@
   "direction": "minimize",
   "reported_value": 1.0,
   "initial_count": 2,
+  "review_cutoff": "2026-09-17",
+  "search_provider": "google_scholar",
+  "review_guidelines": null,
+  "review_examples": "",
   "benchmark_id": null
 }

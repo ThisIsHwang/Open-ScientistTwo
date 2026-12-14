@@ -37,10 +37,10 @@ _ARXIV = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$"
 
 class LiteratureConfig(Record):
     schema_version: Literal["research-literature-v1"] = SCHEMA_VERSION
-    providers: list[Literal["local", "arxiv", "crossref", "google"]] = ["local"]
+    providers: list[Literal["local", "arxiv", "crossref", "google", "google_scholar", "public"]] = ["local"]
     max_results_per_provider: int = Field(default=4, ge=1, le=20)
     max_sources: int = Field(default=8, ge=1, le=40)
-    max_requests: int = Field(default=16, ge=1, le=200)
+    max_requests: int = Field(default=16, ge=1, le=600)
     max_document_bytes: int = Field(default=2_000_000, ge=256, le=10_000_000)
     max_passages: int = Field(default=4, ge=1, le=10)
     max_passage_chars: int = Field(default=2000, ge=100, le=10_000)
@@ -53,6 +53,8 @@ class LiteratureConfig(Record):
 
     @model_validator(mode="after")
     def unique_providers(self):
+        if self.max_requests > 200 and self.providers not in (["google"], ["google_scholar"], ["crossref"], ["public"]):
+            raise ValueError("Extended search budgets are reserved for the review workflow")
         if len(self.providers) != len(set(self.providers)):
             raise ValueError("Literature providers must be unique")
         return self
@@ -62,7 +64,7 @@ class SourcePassage(Record):
     id: str
     text: str
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
-    scope: Literal["abstract", "fulltext_excerpt", "supplied_excerpt"]
+    scope: Literal["abstract", "fulltext_excerpt", "supplied_excerpt", "search_snippet"]
 
     @model_validator(mode="after")
     def hash_matches(self):
@@ -80,12 +82,12 @@ class SourceRecord(Record):
     doi: str | None = None
     arxiv_id: str | None = None
     url: str | None = None
-    provider: Literal["local", "arxiv", "crossref"]
+    provider: Literal["local", "arxiv", "crossref", "google_scholar"]
     scholarly: bool = False
     retrieved_at: str
     version: str | None = None
     metadata_status: Literal["verified", "supplied", "unverified"]
-    content_status: Literal["metadata_only", "abstract", "fulltext_excerpt", "supplied_excerpt"] = (
+    content_status: Literal["metadata_only", "abstract", "fulltext_excerpt", "supplied_excerpt", "search_snippet"] = (
         "metadata_only"
     )
     passages: list[SourcePassage] = []
@@ -165,7 +167,7 @@ def _validate_url(url: str) -> None:
     ):
         raise ValueError("Only public HTTPS provider endpoints are permitted")
     permitted = (
-        parsed.hostname == "google.serper.dev" and parsed.path == "/search"
+        parsed.hostname == "google.serper.dev" and parsed.path in ("/search", "/scholar")
         or parsed.hostname == "export.arxiv.org"
         and parsed.path == "/api/query"
         or parsed.hostname == "arxiv.org"
@@ -197,8 +199,13 @@ def public_transport(url: str, *, timeout: float, max_bytes: int) -> HTTPRespons
         # in a URL, model prompt, frozen configuration or HTTP error body.
         if not google_available():
             raise NetworkDisabledError("Google Search requires SERPER_API_KEY")
-        query = parse_qs(urlsplit(url).query)["q"][0]
-        request = Request("https://google.serper.dev/search", data=canonical({"q": query, "num": 10}),
+        params = parse_qs(urlsplit(url).query)
+        body = {"q": params["q"][0], "num": 10}
+        if "page" in params:
+            body["page"] = int(params["page"][0])
+            if body["page"] not in (1, 2, 3):
+                raise ValueError("Unexpected Google results page")
+        request = Request("https://google.serper.dev" + urlsplit(url).path, data=canonical(body),
                           headers={"Content-Type": "application/json",
                                    "X-API-KEY": os.environ["SERPER_API_KEY"].strip()})
     # Disable ambient proxies and authentication handlers; credentials are never forwarded.
@@ -275,8 +282,9 @@ def _passages(text: str, scope: str, config: LiteratureConfig) -> list[SourcePas
 
 
 class _Requests:
-    def __init__(self, store: Store, config: LiteratureConfig, transport: Transport):
+    def __init__(self, store: Store, config: LiteratureConfig, transport: Transport, *, replay_only=False):
         self.store, self.config, self.transport = store, config, transport
+        self.replay_only = replay_only
         self.waited = 0.0
         self.receipts: list[dict] = []
 
@@ -296,6 +304,8 @@ class _Requests:
                 self.store.read(cached["body_ref"])
             self.receipts.append(cached)
             return cached
+        if self.replay_only:
+            raise ValueError("Missing frozen literature request")
         pending = self.store.get(key)
         if pending is not None:
             result = {
@@ -490,6 +500,16 @@ class GoogleLiteratureProvider:
         records = ArxivLiteratureProvider(self.requests)._query(
             "https://export.arxiv.org/api/query?" + urlencode({"id_list": ",".join(ids), "max_results": len(ids)})
         )
+        before = re.search(r" before:(\d{4}-\d{2}-\d{2})$", query)
+        if before and records:
+            from datetime import date, timedelta
+            from .scholarpeer.search import arxiv_entries
+
+            cutoff = date.fromisoformat(before[1]) - timedelta(days=1)
+            body = self.requests.store.read(records[0].provenance[0]["body_ref"])
+            admitted = arxiv_entries(body, ids, None, cutoff)
+            records = [v for v in records if v.url == admitted.get(
+                v.id.removeprefix("arxiv:"), {}).get("url")]
         mapped = {v.id: v for v in records if v.passages and v.title.strip()}
         ranked = []
         for identifier in ids:
@@ -701,7 +721,8 @@ def _deduplicate(sources: list[SourceRecord]) -> list[SourceRecord]:
         groups.append(group)
         keys.append(identifiers)
     result = []
-    quality = {"metadata_only": 0, "abstract": 1, "supplied_excerpt": 2, "fulltext_excerpt": 3}
+    quality = {"metadata_only": 0, "search_snippet": 1, "abstract": 2,
+               "supplied_excerpt": 3, "fulltext_excerpt": 4}
     for group in groups:
 
         def rank(s):
@@ -766,10 +787,16 @@ def retrieve_literature(
                 store.read(receipt["body_ref"])
         return cached
     requests = _Requests(store, config, transport or public_transport)
-    sources = ([] if config.providers == ["google"] else
+    sources = ([] if config.providers in (["google"], ["google_scholar"], ["public"]) else
                LocalLiteratureProvider(store, config, local_sources).search(query))
     providers = {"arxiv": ArxivLiteratureProvider, "crossref": CrossrefLiteratureProvider,
                  "google": GoogleLiteratureProvider}
+    if "google_scholar" in config.providers:
+        from .scholarpeer.scholar import ScholarLiteratureProvider
+        providers["google_scholar"] = ScholarLiteratureProvider
+    if "public" in config.providers:
+        from .scholarpeer.public import PublicLiteratureProvider
+        providers["public"] = PublicLiteratureProvider
     for name in config.providers:
         if name in providers:
             sources.extend(providers[name](requests).search(query))
@@ -834,6 +861,8 @@ def validate_novelty(assessment: NoveltyAssessment | dict, bundle: dict) -> Nove
         limitations.append(
             "Assessment includes abstract-only evidence; unobserved full-text details remain unverified."
         )
+    if any(s.content_status == "search_snippet" for s in usable):
+        limitations.append("Google Scholar snippets are partial excerpts. Check original sources before citing.")
     if any(s.metadata_status != "verified" for s in usable):
         limitations.append(
             "At least one supplied bibliographic identity has not been independently resolved."

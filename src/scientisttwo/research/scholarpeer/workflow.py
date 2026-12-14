@@ -1,0 +1,536 @@
+"""ScholarPeer v2 §§3 and D, driven by the accounted research controller.
+
+The search terms are structured side outputs of the preceding role. This keeps
+the published 7 fixed calls + 3 expansions + 10 independent answers schedule
+without granting the Codex subprocess direct web access.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Annotated, Literal
+
+from pydantic import Field
+
+from ...live.output_contracts import AgentOutputError
+from ...models import Record
+from ...store import canonical, digest, IntegrityError
+from ..reviews import ScientificReview
+from .prompts import BUNDLE_SHA256, GUIDELINES, INSTRUCTION, render, search_scope
+from .search import ScholarSearch, normalize, _terms
+
+TEXT = Annotated[str, Field(min_length=1, max_length=5000)]
+TERM = Annotated[str, Field(min_length=3, max_length=240)]
+N_QUESTIONS = 10
+EXPANSIONS = 3
+CALLS = 7 + EXPANSIONS + N_QUESTIONS
+
+
+class Summary(Record):
+    summary: TEXT
+    claims: list[TEXT] = Field(
+        min_length=1,
+        max_length=N_QUESTIONS - 1,
+        description="Enumerate distinct primary contributions. Group closely related subclaims.",
+    )
+    queries: list[TERM] = Field(
+        min_length=5,
+        max_length=8,
+        description="Distinct public searches for foundations, datasets, SOTA, competitors and surveys.",
+    )
+    baseline_queries: list[TERM] = Field(
+        min_length=1,
+        max_length=3,
+        description="Independent searches for competing methods and datasets on the paper's tasks.",
+    )
+
+
+class Domain(Record):
+    broad_domain: TEXT
+    specific_subfield: TEXT
+    primary_datasets_commonly_used: list[TEXT]
+    standard_metrics_used: list[TEXT]
+
+
+class Reference(Record):
+    source_id: TEXT
+    title: TEXT
+    venue_year: TEXT
+    authors: TEXT
+    is_foundational: bool
+    is_sota_candidate: bool
+    is_dataset_paper: bool
+    is_survey_paper: bool
+    core_method: TEXT
+    datasets_and_performance: TEXT
+    known_limitations: TEXT
+
+
+class Literature(Record):
+    domain_analysis: Domain
+    references: list[Reference] = Field(min_length=30, max_length=50)
+    next_queries: list[TERM] = Field(min_length=1, max_length=3)
+
+
+class Expansion(Record):
+    references: list[Reference] = Field(max_length=30)
+    next_queries: list[TERM] = Field(max_length=3)
+
+
+class History(Record):
+    narrative: TEXT
+
+
+class Omission(Record):
+    name: TEXT
+    reference: TEXT
+    reason: TEXT
+    source_id: TEXT
+
+
+class Scout(Record):
+    missing_baselines: list[Omission]
+    missing_datasets: list[Omission]
+
+
+class Probe(Record):
+    claim: TEXT
+    question: TEXT
+    query: TERM
+
+
+class NoveltyQuestions(Record):
+    questions: list[Probe]
+
+
+class Questions(Record):
+    questions: list[TEXT]
+
+
+class Citation(Record):
+    source_id: TEXT
+    key_findings: TEXT
+
+
+class NoveltyAnswer(Record):
+    answer: TEXT
+    novelty: Literal["high", "medium", "low", "incremental", "none"]
+    significance: Literal["high", "medium", "low", "none"]
+    no_significant_prior_art: bool
+    supporting_papers: list[Citation] = Field(max_length=3)
+
+
+class Answer(Record):
+    answer: TEXT
+
+
+class Review(ScientificReview):
+    strengths: list[TEXT] = Field(min_length=1)
+    weaknesses: list[TEXT]
+    questions: list[TEXT]
+    limitations_and_ethics: TEXT
+
+
+SCHEMAS = {
+    "summary": Summary,
+    "literature": Literature,
+    "expand": Expansion,
+    "historian": History,
+    "scout": Scout,
+    "novelty_questions": NoveltyQuestions,
+    "other_questions": Questions,
+    "novelty_answer": NoveltyAnswer,
+    "other_answer": Answer,
+    "review": Review,
+}
+ROLES = {"peer_" + name: INSTRUCTION for name in SCHEMAS}
+
+
+def _ensure(condition, message):
+    if not condition:
+        raise AgentOutputError(message)
+
+
+def _unique(items):
+    keys = {normalize(v) for v in items}
+    _ensure("" not in keys and len(keys) == len(items), "Expected unique nonempty items")
+
+
+def _queries(queries):
+    try:
+        _unique([_terms(q) for q in queries])
+    except ValueError as exc:
+        raise AgentOutputError(str(exc)) from exc
+
+
+def _json(data):
+    return json.dumps(data, ensure_ascii=False, sort_keys=True)
+
+
+def _abstract(tex, manuscript):
+    match = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", tex, re.S)
+    header = tex.split(r"\begin{document}", 1)[0]
+    return _json(
+        {
+            "title": manuscript.title,
+            "authors": next(iter(re.findall(r"\\author\{([^\n]{1,500})\}", header)), "Anonymous"),
+            "abstract": match.group(1).strip() if match else manuscript.abstract.text,
+        }
+    )
+
+
+def _index(records):
+    return {v["id"]: v for v in records}
+
+
+def _check_refs(result, offered, used):
+    ids = [r.source_id for r in result.references]
+    _ensure(
+        len(set(ids)) == len(ids) and not set(ids).intersection(used),
+        "Return each retrieved reference only once",
+    )
+    for row in result.references:
+        source = offered.get(row.source_id)
+        _ensure(
+            source and normalize(source["title"]) == normalize(row.title),
+            "Use the exact retrieved ID and title",
+        )
+        _ensure(source["published"][:4] in row.venue_year, "Use the dated source year")
+    _queries(result.next_queries)
+
+
+def _convert(result):
+    # Preserve the full G.8 result separately. The original scientific review
+    # contract passes all review text to the planner, enhancer and meta-review.
+    data = result.model_dump(include=set(ScientificReview.model_fields))
+    for field in ("strengths", "weaknesses", "questions", "limitations_and_ethics"):
+        values = getattr(result, field)
+        if values:
+            text = values if isinstance(values, str) else "\n".join(values)
+            data["summary"] += "\n" + field.replace("_", " ").title() + "\n" + text
+    _ensure(len(data["summary"]) <= 10000, "Keep the combined review within 10000 characters")
+    return ScientificReview.model_validate(data)
+
+
+def run_review(key, problem, manuscript, tex, search, ask, validate_review, bundle_ref):
+    calls = []
+
+    def invoke(name, values, *, suffix="", records=None, contract="", check=None):
+        inputs = {
+            "instruction": INSTRUCTION,
+            "published_prompt": render(name, **values),
+            "response_contract": contract,
+        }
+        if records is not None:
+            inputs["search_results"] = records
+            inputs["search_scope"] = search_scope(problem.search_provider)
+        call_key = f"{key}/peer_{name}{suffix}"
+        reply = ask(call_key, "peer_" + name, inputs, SCHEMAS[name], validator=check)
+        calls.append(
+            {
+                "key": call_key,
+                "name": name,
+                "input_sha256": digest(canonical(inputs)),
+                "output_sha256": digest(canonical(reply)),
+            }
+        )
+        return reply
+
+    cutoff = problem.review_cutoff
+
+    def check_summary(result):
+        _unique(result.claims)
+        _queries(result.queries)
+        _queries(result.baseline_queries)
+
+    summary = invoke(
+        "summary",
+        {"paper_text": tex},
+        check=check_summary,
+        contract="Extract the primary contribution list and plan public search keywords.",
+    )
+    initial = search.find(summary.queries, minimum=30, exclude=[manuscript.title])
+    reference_contract = (
+        "Only use the supplied results. Copy the exact title, source_id and publication year. "
+        "Mark unavailable details as unknown. Plan targeted next_queries for gaps in the list. "
+        "Use datasets_and_performance for the datasets_and_metrics field."
+    )
+    literature = invoke(
+        "literature",
+        {"paper_abstract": _abstract(tex, manuscript), "cutoff_date": cutoff},
+        records=initial,
+        contract=reference_contract,
+        check=lambda item: _check_refs(item, _index(initial), set()),
+    )
+    references = {r.source_id: r for r in literature.references}
+
+    def context():
+        return _json(
+            {
+                "domain_analysis": literature.domain_analysis.model_dump(),
+                "references": [r.model_dump() for r in references.values()],
+            }
+        )
+
+    queries = literature.next_queries
+    for i in range(EXPANSIONS):
+        records = search.find(
+            queries, minimum=0, exclude=[manuscript.title, *(r.title for r in references.values())]
+        )
+        records = [r for r in records if r["id"] not in references]
+
+        def check_expansion(value):
+            _check_refs(value, _index(records), references)
+            _ensure(i == EXPANSIONS - 1 or value.next_queries, "Plan the next expansion")
+
+        expanded = invoke(
+            "expand",
+            {"current_references_json": context(), "cutoff_date": cutoff},
+            suffix="/" + str(i),
+            records=records,
+            check=check_expansion,
+            contract=reference_contract
+            + f" Expansion {i + 1} of {EXPANSIONS}. Empty additions are allowed.",
+        )
+        references.update((r.source_id, r) for r in expanded.references)
+        queries = expanded.next_queries
+
+    history = invoke("historian", {"literature_review_json": context()})
+    candidates = search.find(
+        summary.baseline_queries, recent=True, minimum=0, exclude=[manuscript.title]
+    )
+
+    def check_scout(value):
+        _ensure(
+            all(
+                r.source_id in _index(candidates)
+                for r in value.missing_baselines + value.missing_datasets
+            ),
+            "Every omitted baseline and dataset must have a retrieved source",
+        )
+
+    scout = invoke(
+        "scout",
+        {"paper_text": tex, "cutoff_date": cutoff},
+        records=candidates,
+        check=check_scout,
+        contract="Use the supplied three-year search only. Return empty lists if none qualify.",
+    )
+    shared = {
+        "domain_narrative": history.narrative,
+        "literature_review": context(),
+        "missing_baselines_datasets": _json(scout.model_dump()),
+        "summary": summary.summary,
+    }
+    question_inputs = {**shared, "paper_text": tex}
+    n = len(summary.claims)
+
+    def check_novelty(value):
+        _ensure(
+            [q.claim for q in value.questions] == summary.claims,
+            "Match every contribution claim exactly in order, one question each",
+        )
+        _unique([v.question for v in value.questions])
+        for probe in value.questions:
+            _queries([probe.query])
+
+    novelty = invoke(
+        "novelty_questions",
+        {**question_inputs, "num_questions": n},
+        contract="Provide one distinct question and a public search query per claim in this order. "
+        "Repeat each claim verbatim. " + _json(summary.claims),
+        check=check_novelty,
+    )
+
+    def check_other(value):
+        _ensure(len(value.questions) == N_QUESTIONS - n, "Incorrect technical question count")
+        _unique(value.questions + [q.question for q in novelty.questions])
+
+    soundness = invoke(
+        "other_questions",
+        {
+            **question_inputs,
+            "num_questions": N_QUESTIONS - n,
+            "aspect": "technical soundness, including clarity of definitions, mathematical consistency, "
+            "experimental validity and reproducibility",
+        },
+        check=check_other,
+    )
+    qa = []
+    for i, probe in enumerate(novelty.questions):
+        matches = search.find([probe.query], minimum=0, exclude=[manuscript.title])
+        by_id = _index(matches)
+
+        def check_answer(value):
+            ids = [v.source_id for v in value.supporting_papers]
+            _unique(ids)
+            _ensure(set(ids) <= by_id.keys(), "Citations must come from this question's search")
+            if value.no_significant_prior_art:
+                _ensure(
+                    not ids and value.novelty == "high", "Explain the lack of applicable prior art"
+                )
+            else:
+                _ensure(2 <= len(ids) <= 3, "Cite two or three relevant publications")
+
+        answer = invoke(
+            "novelty_answer",
+            {**shared, "question": probe.question, "cutoff_date": cutoff},
+            suffix=f"/{i}",
+            records=matches,
+            check=check_answer,
+            contract="Cite source IDs only from this search. If no comparable prior art exists, "
+            "explain this and return an empty support list. Never infer novelty from a network failure.",
+        )
+        supporting = [
+            {**v.model_dump(), **{k: x for k, x in by_id[v.source_id].items() if k != "text"}}
+            for v in answer.supporting_papers
+        ]
+        qa.append(
+            {
+                "aspect": "novelty",
+                "claim": probe.claim,
+                "question": probe.question,
+                **answer.model_dump(),
+                "supporting_papers": supporting,
+            }
+        )
+
+    for i, question in enumerate(soundness.questions):
+        answer = invoke(
+            "other_answer",
+            {**question_inputs, "question": question},
+            suffix=f"/{i}",
+            contract="Answer from the manuscript. No external search.",
+        )
+        qa.append({"aspect": "soundness", "question": question, "answer": answer.answer})
+
+    def check_final(value):
+        validate_review(_convert(value))
+
+    final = invoke(
+        "review",
+        {
+            "review_guidelines": problem.review_guidelines or GUIDELINES,
+            "summary": summary.summary,
+            "qa_pairs_text": _json(qa),
+            "paper_text": tex,
+            "fewshot_examples": problem.review_examples,
+        },
+        check=check_final,
+        contract=(
+            "Use score_scale 10. Supply all report sections within 10000 combined characters. "
+            "Use stable IDs for concerns. Do not invent ledger or claim IDs. Below 8, identify specific "
+            "unresolved concerns that the authors can address. Report a scientific judgment only."
+        ),
+    )
+    if len(calls) != CALLS:
+        raise IntegrityError("Incorrect ScholarPeer schedule")
+    return _convert(final), {
+        "key": key,
+        "bundle_ref": bundle_ref,
+        "templates_sha256": BUNDLE_SHA256,
+        "cutoff": cutoff,
+        "search_provider": problem.search_provider,
+        "calls": calls,
+        "searches": search.log,
+        "qa": qa,
+        "initial_references": len(literature.references),
+        "expanded_references": len(references),
+        "review": final.model_dump(),
+        "scope": "Independent Codex max execution of ScholarPeer v2",
+    }
+
+
+def verify_reviews(store, config):
+    """Replay prompt binding and all searches using committed receipts only."""
+    from ..audit import _agent, _metadata
+    from ..manuscript import ManuscriptRecord
+    from ..reviews import validate_live_review_scale
+
+    def replay_ask(key, role, inputs, schema, *, validator):
+        request, raw = _agent(store, key)
+        sent = dict(request["inputs"])
+        sent.pop("reference_contract", None)
+        sent.pop("output_correction", None)
+        if (
+            sent != inputs
+            or request["role"] != role
+            or request["model"] != config.model
+            or request["schema"] != schema.model_json_schema()
+        ):
+            raise IntegrityError("ScholarPeer call differs from reconstructed prompt: " + key)
+        result = schema.model_validate(raw)
+        if validator:
+            validator(result)
+        return result
+
+    def check(value):
+        _ensure(not validate_live_review_scale(value), "Invalid review scale")
+        _ensure(
+            value.score >= 8 or any(c.resolution != "resolved" for c in value.concerns),
+            "Missing reviewer objections",
+        )
+
+    current = store.get("paper/current_peer")
+    entries = dict(_metadata(store, "paper/peer/"))
+    if not current or current not in entries.values():
+        raise IntegrityError("Missing ScholarPeer transcript")
+    problem = config.workflow.paper
+    previous = {}
+    for key, ref in entries.items():
+        trace = store.json(ref)
+        bundle_ref = trace["bundle_ref"]
+        bundle = store.json(bundle_ref)
+        manifest = store.json(bundle["manifest_ref"])
+        if (
+            bundle["manuscript_ref"] != manifest["manuscript_ref"]
+            or bundle["pdf_ref"] != manifest["pdf_ref"]
+            or bundle["latex_ref"] != manifest["files"]["main.tex"]["ref"]
+        ):
+            raise IntegrityError("ScholarPeer submission does not match its manifest")
+        manuscript = ManuscriptRecord.model_validate(store.json(bundle["manuscript_ref"]))
+        search = ScholarSearch(
+            store,
+            problem.review_cutoff,
+            replay=True,
+            provider=problem.search_provider,
+            max_requests=config.workflow.literature["max_requests"],
+        )
+        try:
+            review, reproduced = run_review(
+                key,
+                problem,
+                manuscript,
+                store.read(bundle["latex_ref"]).decode(),
+                search,
+                replay_ask,
+                check,
+                bundle_ref,
+            )
+        except (AgentOutputError, ValueError, KeyError) as exc:
+            raise IntegrityError("Cannot replay ScholarPeer evidence: " + key) from exc
+        review_ref = store.get("research_review/" + key)
+        if reproduced != trace or not review_ref or store.json(review_ref) != review.model_dump():
+            raise IntegrityError("ScholarPeer evidence does not reproduce the recorded review")
+        if ref == current:
+            latest = store.json(store.get("live_review"))
+            if (
+                latest["review_ref"] != review_ref
+                or latest["score"] != review.score
+                or store.get("research_manuscript_bundle") != bundle_ref
+            ):
+                raise IntegrityError("ScholarPeer review is not bound to the final submission")
+        match = re.fullmatch(r"method/([01])/review/([012])", key)
+        if not match:
+            raise IntegrityError("Invalid ScholarPeer review stage")
+        method, round_id = map(int, match.groups())
+        if round_id and previous.get((method, round_id - 1), 10) >= 8:
+            raise IntegrityError("Invalid ScholarPeer rebuttal order")
+        previous[method, round_id] = review.score
+    for (method, index), score in previous.items():
+        if score < 8 and index < config.review_rounds and (method, index + 1) not in previous:
+            raise IntegrityError("Missing ScholarPeer rebuttal")
+    if (0, 0) not in previous:
+        raise IntegrityError("Missing initial ScholarPeer review")
+    return len(entries)

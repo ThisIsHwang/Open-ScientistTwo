@@ -192,8 +192,10 @@ def check(manifest: Path):
     checks.update(images=images, model_access="unverified_without_inference", live_model_calls=0)
     if config.workflow.profile == PAPER_PROFILE:
         from ..research.literature import google_available
-        checks["google_search_configured"] = google_available()
-        checks["ready"] &= checks["google_search_configured"]
+        checks["search_provider"] = config.workflow.paper.search_provider
+        if checks["search_provider"] != "public":
+            checks["google_search_configured"] = google_available()
+            checks["ready"] &= checks["google_search_configured"]
     checks["writer_ready"] = True
     if config.workflow.writer_backend == "paperorchestra":
         from ..integrations.paperorchestra.runtime import verify_upstream

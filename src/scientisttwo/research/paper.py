@@ -6,6 +6,7 @@ contacted by importing this module, preparing a manifest or replaying an audit.
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 import math
 import re
 from typing import Literal
@@ -50,25 +51,6 @@ class MetaVerdict(Record):
     reason: str = Field(min_length=1)
 
 
-class PeerSummary(Record):
-    claims: list[str] = Field(min_length=1, max_length=12)
-    method: str = Field(min_length=1)
-    experiments: str = Field(min_length=1)
-    subdomain_query: str = Field(min_length=3, max_length=220)
-
-
-class PeerNote(Record):
-    analysis: str = Field(min_length=1)
-    source_ids: list[str]
-
-
-class Questions(Record):
-    novelty: str = Field(min_length=1)
-    validity: str = Field(min_length=1)
-    comparisons: str = Field(min_length=1)
-    reproducibility: str = Field(min_length=1)
-
-
 class TableReading(Record):
     metric: str = Field(min_length=1)
     baseline: float = Field(allow_inf_nan=False)
@@ -82,14 +64,6 @@ PAPER_PROMPTS = {
     "paper_attribution": "Use matched ablations to establish what caused the improvement. Require evidence for a novel mechanism, ruling out capacity, regularization, compute, tuning and evaluator changes. Return the exact supporting control observation IDs. Reject a generic training gain. Refine a fixable mechanism if warranted. Good requires attributable gains.",
     "paper_alignment": "Independently compare all claims, algorithm steps, numerical statements and the submitted LaTeX against the actual selected code, experiments, and attribution evidence. Identify precise corrections. Unsupported claims or unverified citations require correction.",
     "paper_meta": "Assess the revised submission and reviews against top-tier venue standards. Accept or Refine. Refine requests a substantive executable scientific change. Give an actionable strategy. The peer stopping threshold is not a publication rule.",
-    "peer_summary": "Summarize core claims, method and evidence for review. Produce concise public search keywords about the subdomain, omitting any private data and project names.",
-    "peer_literature": "Analyze the retrieved literature for related work and possible overlaps. Cite only IDs from the supplied papers.",
-    "peer_expand": "Choose a short public search query targeting an important gap in the related work. Use topical keywords only.",
-    "peer_history": "Construct a chronological account of advances, open gaps and the significance of the claimed novelty. Cite supplied paper IDs.",
-    "peer_scout": "Propose public scholarly search keywords to find missing state-of-the-art baselines or competing datasets. Use topical keywords only.",
-    "peer_baselines": "Compare methods, omitted baselines and data coverage against the supplied search results. Cite supplied paper IDs. Avoid assuming older papers are directly comparable.",
-    "peer_questions": "Ask four distinct, falsifiable reviewer questions about novelty, validity, comparison fairness and reproducibility. Use the evidence and historical context.",
-    "peer_answers": "Answer the specified reviewer question skeptically against manuscript, experimental results and retrieved papers. Cite only supplied paper IDs. Mark unresolved facts explicitly.",
     "paper_tables": "Independently read the main table of the submitted LaTeX. Return comparable reproduced baseline and proposed values on the declared primary metric and a literal supporting table excerpt. Copy displayed numbers without changing their scale.",
 }
 
@@ -141,14 +115,16 @@ class PaperStages:
         bundle = retrieve_literature(
             self.store,
             config,
-            _public_query(query),
+            _public_query(query) + " before:" + (
+                date.fromisoformat(self.config.workflow.paper.review_cutoff) + timedelta(days=1)
+            ).isoformat(),
             self.store.json(frozen),
             allow_network=self.allow_network_literature,
             transport=self.literature_transport,
         )
         if len(bundle["sources"]) < min(2, count):
             raise EvidenceUnavailable(
-                "Google search did not resolve enough distinct scholarly papers"
+                "Search did not resolve enough distinct scholarly papers"
             )
         return bundle
 
@@ -290,73 +266,6 @@ class PaperStages:
                 raise EvidenceUnavailable("Score re-execution failed for " + obs.id)
         return refs
 
-    def paper_peer(self, key, manuscript, authoritative):
-        """Independent reconstruction of ScholarPeer §3 (arXiv:2601.22638)."""
-
-        def ask(role, inputs, schema, *, suffix="", validator=None):
-            return self.ask(f"{key}/{role}{suffix}", role, inputs, schema, validator=validator)
-
-        summary = ask(
-            "peer_summary", {"submission": manuscript.model_dump(), **authoritative}, PeerSummary
-        ).model_dump()
-        papers, searches = {}, []
-
-        def search(query):
-            bundle = self.paper_search(query, count=5)
-            searches.append(bundle["provenance"]["operation_key"])
-            for item in bundle["sources"]:
-                papers[item["id"]] = {
-                    k: item[k] for k in ("id", "title", "year", "url", "passages")
-                }
-
-        def note(role, context, *, suffix=""):
-            def check(result):
-                if not set(result.source_ids) <= papers.keys():
-                    raise AgentOutputError("Reviewer cited missing literature")
-                if role != "peer_answers" and not result.source_ids:
-                    raise AgentOutputError("Ground the analysis in the retrieved literature")
-
-            return ask(
-                role,
-                {**context, "papers": list(papers.values())},
-                PeerNote,
-                suffix=suffix,
-                validator=check,
-            ).model_dump()
-
-        search(summary["subdomain_query"])
-        context = {"summary": summary}
-        context["literature"] = note("peer_literature", context)
-        expansion = ask("peer_expand", context, SearchTerms)
-        search(expansion.query)
-        context["history"] = note("peer_history", context)
-        scout = ask("peer_scout", context, SearchTerms)
-        search(scout.query)
-        context["baselines"] = note("peer_baselines", context)
-        questions = ask("peer_questions", context, Questions)
-        answers = {}
-        for aspect, question in questions.model_dump().items():
-            answers[aspect] = note(
-                "peer_answers",
-                {
-                    **context,
-                    **authoritative,
-                    "aspect": aspect,
-                    "question": question,
-                },
-                suffix="/" + aspect,
-            )
-        report = {
-            **context,
-            "questions": questions.model_dump(),
-            "answers": answers,
-            "searches": searches,
-            "papers": list(papers.values()),
-            "scope": "Independent Codex max implementation of ScholarPeer, not official scores",
-        }
-        self.store.set("paper/peer/" + key, self.store.put_json(report, "paper-review-context"))
-        return report
-
     def paper_citations(self, latex):
         """Verify actual citation keys against resolved scholarly records, not labels."""
         from ..integrations.paperorchestra.evidence import _CITE
@@ -378,10 +287,15 @@ class PaperStages:
                 source.get("metadata_status") == "verified"
                 and source.get("scholarly")
                 and source.get("content_ref")
-                and source.get("arxiv_id")
+                and (source.get("arxiv_id") or source.get("doi"))
                 and digest(self.store.read(source["content_ref"])) == source.get("content_sha256")
                 and any(
-                    p.get("url", "").startswith("https://google.serper.dev/search?")
+                    p.get("url", "").startswith(
+                        ("https://export.arxiv.org/api/query?", "https://api.crossref.org/works?")
+                        if self.config.workflow.paper.search_provider == "public"
+                        else "https://google.serper.dev/scholar?"
+                        if self.config.workflow.paper.search_provider == "google_scholar"
+                        else "https://google.serper.dev/search?")
                     for p in source.get("provenance", [])
                 )
             ):
@@ -391,7 +305,7 @@ class PaperStages:
                 continue
             # The original task paper and any supplied material require an independent lookup.
             config = LiteratureConfig(
-                providers=["crossref"], max_results_per_provider=5, max_sources=10, max_requests=200
+                providers=["crossref"], max_results_per_provider=5, max_sources=10, max_requests=600
             )
             local = self.store.json(self.store.get("research_local_sources"))
             bundle = retrieve_literature(

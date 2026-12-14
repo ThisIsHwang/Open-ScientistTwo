@@ -1,3 +1,4 @@
 src/scientisttwo/_vendor/** -text -whitespace linguist-vendored
 src/scientisttwo/research/templates/iclr2025/** -text -whitespace linguist-vendored
 licenses/** -text -whitespace
+src/scientisttwo/research/scholarpeer/templates.json -text linguist-vendored

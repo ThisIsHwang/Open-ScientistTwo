@@ -16,6 +16,8 @@ from ..models import Record
 from ..store import IntegrityError, Store, canonical
 from .paper import TableReading
 from .policy import PAPER_PROFILE, benchmark_titles
+from .scholarpeer.prompts import BUNDLE_SHA256
+from .scholarpeer.workflow import verify_reviews
 
 
 class HeldOutReview(Record):
@@ -50,7 +52,9 @@ def verify_paper(store, config):
     require(
         protocol["problem"] == problem.model_dump()
         and protocol["model"] == config.model
-        and protocol["effort"] == "max",
+        and protocol["effort"] == "max"
+        and protocol["scholarpeer"]["templates_sha256"] == BUNDLE_SHA256
+        and protocol["scholarpeer"]["review_cutoff"] == problem.review_cutoff,
         "protocol or model changed",
     )
     successes = store.get("paper/successes")
@@ -60,7 +64,12 @@ def verify_paper(store, config):
         and len(successes) == len(set(successes)),
         "invalid full-set successes",
     )
-    report = {"outcome": outcome, "full_good": len(successes), "input_id": problem.benchmark_id}
+    report = {
+        "outcome": outcome,
+        "full_good": len(successes),
+        "input_id": problem.benchmark_id,
+        "search_provider": problem.search_provider,
+    }
     if len(successes) < 4:
         for k in range(5):
             plan = store.json(store.get(f"paper/round/{k}"))
@@ -185,6 +194,7 @@ def verify_paper(store, config):
     report.update(
         gain_percent=fmean(gains),
         internal_score=review["score"],
+        verified_reviews=verify_reviews(store, config),
         pdf_sha256=Path(integrity["pdf_ref"]).stem,
         checked_sources=citations["cited_count"],
     )
@@ -207,7 +217,11 @@ def collect(root):
         return (
             results[0]
             if results
-            else {"input_id": config.workflow.paper.benchmark_id, "outcome": "incomplete"}
+            else {
+                "input_id": config.workflow.paper.benchmark_id,
+                "outcome": "incomplete",
+                "search_provider": config.workflow.paper.search_provider,
+            }
         )
 
 
@@ -219,6 +233,9 @@ def summarize(rows, reviews=()):
         if identifier not in roster or identifier in runs:
             raise ValueError("Duplicate or unknown input paper")
         runs[identifier] = row
+    providers = {row.get("search_provider", "unspecified") for row in runs.values()}
+    if len(providers) > 1:
+        raise ValueError("Summarize public and Google search conditions separately")
     successes = {k: v for k, v in runs.items() if v["outcome"] == "development_improvement"}
     external = {}
     for item in reviews:
@@ -236,6 +253,7 @@ def summarize(rows, reviews=()):
     gains = [v["gain_percent"] for v in successes.values()]
     return {
         "study": "ScientistTwo v1 with Codex max and independently implemented reviews",
+        "search_provider": next(iter(providers), None),
         "n_planned": len(roster),
         "n_supplied": len(runs),
         "missing": missing,

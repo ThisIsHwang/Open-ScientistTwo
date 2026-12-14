@@ -38,6 +38,8 @@ from ..live.context import (
     present_inputs,
     validate_presentation,
 )
+from .scholarpeer.workflow import ROLES as PEER_ROLES
+from .scholarpeer.prompts import BUNDLE_SHA256
 from .stages import ResearchAdmissionDeferred, ResearchStages, ROLE_INSTRUCTIONS
 from .paper import (PAPER_PROMPTS, EvidenceUnavailable, MetaVerdict, UnsupportedContribution,
                     published_comparison)
@@ -61,6 +63,7 @@ PROMPTS = {
 }
 PROMPTS.update(ROLE_INSTRUCTIONS)
 PROMPTS.update(PAPER_PROMPTS)
+PROMPTS.update(PEER_ROLES)
 
 ALLOWED = {
     "created": {"limitations"},
@@ -145,7 +148,12 @@ class ResearchController(ResearchStages):
             return self._ask_once(key, role, inputs, schema)
         scope = invocation_scope(self.store, role, inputs, self.sources)
         original_inputs = deepcopy(inputs)
-        if role == "scientific_review":
+        if role in PEER_ROLES:
+            original_inputs["reference_contract"] = {
+                "source_ids": [s["id"] for s in inputs.get("search_results", [])],
+                "meaning": "Only records in this request are eligible external search evidence.",
+            }
+        elif role == "scientific_review":
             original_inputs["reference_contract"] = {
                 "source_ids": list(scope.source_ids),
                 "evidence_ids": sorted(inputs.get("ledger", {}).get("entries", {})),
@@ -1184,6 +1192,8 @@ class ResearchController(ResearchStages):
 
             paths = [
                 *Path(__file__).parent.glob("*.py"),
+                *(Path(__file__).parent / "scholarpeer").glob("*.py"),
+                Path(__file__).parent / "scholarpeer" / "templates.json",
                 *(Path(__file__).parents[1] / "live").glob("*.py"),
                 *(Path(__file__).parents[1] / "integrations").rglob("*.py"),
                 *(Path(__file__).parents[1] / "studies").rglob("*.py"),
@@ -1246,16 +1256,18 @@ class ResearchController(ResearchStages):
                 from .literature import google_available
                 if not self.allow_network_literature:
                     raise EvidenceUnavailable("ScientistTwo requires --allow-literature-network")
-                if not self.literature_transport and not google_available():
-                    raise EvidenceUnavailable("Google Search requires SERPER_API_KEY")
+                if self.config.workflow.paper.search_provider != "public" and not self.literature_transport and not google_available():
+                    raise EvidenceUnavailable("The selected Google provider requires SERPER_API_KEY")
                 self.store.set("paper/protocol", self.store.put_json({
                     "paper": "arXiv:2609.19644v1", "mode": self.config.workflow.profile,
                     "model": self.config.model, "effort": self.config.provider.reasoning_effort,
                     "problem": self.config.workflow.paper.model_dump(), "synthetic": self.backend.synthetic,
+                    "scholarpeer": {"source": "arXiv:2601.22638v2", "templates_sha256": BUNDLE_SHA256,
+                                    "review_cutoff": self.config.workflow.paper.review_cutoff},
                     "initial_candidates": self.config.workflow.paper.initial_count,
                     "evolution_rounds": self.config.search_rounds,
                     "assumptions": ["Initial count is configurable", "k=0 precedes four evolution rounds",
-                                    "Independent Codex implementation of ScholarPeer and integrity audits"],
+                                    "Published ScholarPeer v2 listings with independent Codex orchestration and integrity audits"],
                 }, "paper-protocol"))
             self.runner.preflight()
             if self.research_enabled and self.config.workflow.require_pdf:

@@ -31,17 +31,16 @@ from scientisttwo.integrations.paperorchestra.manuscript_binding import PaperOrc
 from scientisttwo.store import canonical
 
 
+from scientisttwo.research.scholarpeer.workflow import SCHEMAS as PEER_SCHEMAS
 from scientisttwo.research.paper import (
-    Attribution, Finding, MetaVerdict, PeerNote, PeerSummary, Questions, SearchTerms, TableReading,
+    Attribution, Finding, MetaVerdict, SearchTerms, TableReading,
 )
 
 
 ROLE_SCHEMAS = {
     "paper_query": [SearchTerms], "paper_rules": [Finding], "paper_attribution": [Attribution],
     "paper_alignment": [Finding], "paper_meta": [MetaVerdict], "paper_tables": [TableReading],
-    "peer_summary": [PeerSummary], "peer_literature": [PeerNote],
-    "peer_expand": [SearchTerms], "peer_history": [PeerNote], "peer_scout": [SearchTerms],
-    "peer_baselines": [PeerNote], "peer_questions": [Questions], "peer_answers": [PeerNote],
+    **{"peer_" + k: [v] for k, v in PEER_SCHEMAS.items()},
     "limitations": [LimitationAssessment], "verify_limitations": [LimitationAssessment],
     "seeds": [Seeds], "implement": [Candidate, ParentPatch], "critic": [CriticDecision],
     "engineer": [Candidate, ParentPatch], "evolve": [MethodChange], "refine": [MethodChange],
