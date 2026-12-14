@@ -11,6 +11,7 @@ from typing import Annotated, Literal
 from pydantic import Field, TypeAdapter, create_model, model_validator
 
 from ...models import Record
+from ..policy import DEFAULT_SEARCH, SearchProvider
 from .prompts import INSTRUCTION, render, search_scope
 from .workflow import TERM, TEXT
 
@@ -28,7 +29,7 @@ Document = Annotated[str, Field(min_length=1, max_length=400_000)]
 
 
 class Paper(Record):
-    search_provider: Literal["vertex_google", "google_scholar", "google", "public"] = "vertex_google"
+    search_provider: SearchProvider = DEFAULT_SEARCH
     paper_text: Document
     cutoff_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
 

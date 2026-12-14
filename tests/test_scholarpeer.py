@@ -146,6 +146,7 @@ def test_insufficient_sources_and_failed_network_are_not_novelty(tmp_path):
             store,
             "2026-09-17",
             allow_network=True,
+            provider="vertex_google",
             transport=lambda *a, **kw: HTTPResponse(200, b'{"organic":[]}'),
         )
         with pytest.raises(ValueError, match="need 30"):
@@ -154,6 +155,7 @@ def test_insufficient_sources_and_failed_network_are_not_novelty(tmp_path):
             store,
             "2026-09-17",
             allow_network=True,
+            provider="vertex_google",
             transport=lambda *a, **kw: HTTPResponse(401, b""),
         )
         with pytest.raises(ValueError, match="retrieval unavailable"):
@@ -172,9 +174,14 @@ def test_standalone_dry_run_without_authorization(tmp_path):
         assert result.exit_code != 0 and not (tmp_path / "no-run").exists()
 
 
+def _vertex_job():
+    # The fixture transport returns Google grounded results.
+    return TASK.validate_json(EXAMPLE.read_bytes()).model_copy(update={"search_provider": "vertex_google"})
+
+
 def test_standalone_replay_and_per_claim_counts(tmp_path):
     original, fixture, roles = make(tmp_path)
-    job = TASK.validate_json(EXAMPLE.read_bytes())
+    job = _vertex_job()
     try:
         with closing(Store(tmp_path / "standalone")) as store:
             result = execute(store, job, original.backend, allow_network=True, transport=transport)
@@ -207,7 +214,7 @@ def test_unjustified_or_incomplete_claims_rejected(tmp_path, fault):
         with closing(Store(tmp_path / "bad")) as store, pytest.raises(AgentOutputError):
             execute(
                 store,
-                TASK.validate_json(EXAMPLE.read_bytes()),
+                _vertex_job(),
                 original.backend,
                 allow_network=True,
                 transport=transport,
@@ -238,7 +245,7 @@ def test_h_judges_independent_and_labels_restored(tmp_path):
         {"task": "hmax", "ai_review": "summary", "human_review": ["human"]},
         {"task": "pairwise", "review_a": "one", "review_b": "two"},
     ):
-        job = TASK.validate_python({**JOB, **data})
+        job = TASK.validate_python({**JOB, **data, "search_provider": "vertex_google"})
         with closing(Store(tmp_path / job.task)) as store:
             record = execute(
                 store, job, FixtureBackend(responder), allow_network=True, transport=transport
@@ -283,7 +290,7 @@ def test_all_twenty_codex_requests_carry_exact_max_prompts(tmp_path):
 
     original, fixture, roles = make(tmp_path)
     event = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 9, "output_tokens": 1}})
-    job = TASK.validate_json(EXAMPLE.read_bytes())
+    job = _vertex_job()
 
     def simulate(argv, timeout, *, stdin):
         assert argv.count('model_reasoning_effort="max"') == 1
@@ -312,7 +319,7 @@ def test_all_twenty_codex_requests_carry_exact_max_prompts(tmp_path):
 
 def test_interrupted_scholarpeer_reuses_committed_calls(tmp_path):
     original, fixture, roles = make(tmp_path)
-    job = TASK.validate_json(EXAMPLE.read_bytes())
+    job = _vertex_job()
     try:
         with closing(Store(tmp_path / "interrupted")) as store:
 
@@ -405,18 +412,18 @@ def test_separate_google_and_public_benchmark_reporting():
         )
 
 
-def test_vertex_google_is_default_and_scholar_requires_explicit_selection(tmp_path, monkeypatch):
+def test_browser_is_default_and_scholar_requires_explicit_selection(tmp_path, monkeypatch):
     from scientisttwo.research import literature
     from scientisttwo.research.policy import PAPER_PROFILE, profile_updates
     from test_scientisttwo_v1 import PROBLEM
 
-    assert PROBLEM.search_provider == "vertex_google"
-    assert profile_updates(PAPER_PROFILE)["workflow"].literature["providers"] == ["vertex_google"]
+    assert PROBLEM.search_provider == "browser"
+    assert profile_updates(PAPER_PROFILE)["workflow"].literature["providers"] == ["browser"]
     assert (
         TASK.validate_python(
             {**JOB, "task": "hmax", "human_review": ["ok"], "ai_review": "ok"}
         ).search_provider
-        == "vertex_google"
+        == "browser"
     )
     calls = []
     key = "fake-transport-only"

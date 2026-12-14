@@ -246,7 +246,7 @@ def summarize(rows, reviews=()):
         runs[identifier] = row
     providers = {row.get("search_provider", "unspecified") for row in runs.values()}
     if len(providers) > 1:
-        raise ValueError("Summarize public and Google search conditions separately")
+        raise ValueError("Summarize different search providers separately")
     successes = {k: v for k, v in runs.items() if v["outcome"] == "development_improvement"}
     external, decisions, estimates = {}, {}, {}
     websites = 0

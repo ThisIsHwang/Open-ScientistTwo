@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import time
 
+from .browser_search import BrowserPending
 from ..backends import BackendError
 from ..runner import PrerequisiteError
 from ..models import AgentResult, CriticDecision, Refinement
@@ -1256,7 +1257,7 @@ class ResearchController(ResearchStages):
                 from .literature import google_available
                 if not self.allow_network_literature:
                     raise EvidenceUnavailable("ScientistTwo requires --allow-literature-network")
-                if self.config.workflow.paper.search_provider != "public" and not self.literature_transport and not google_available(self.config.workflow.paper.search_provider):
+                if self.config.workflow.paper.search_provider not in ("public", "browser") and not self.literature_transport and not google_available(self.config.workflow.paper.search_provider):
                     raise EvidenceUnavailable("Configure Vertex AI credentials for vertex_google or SERPER_API_KEY for Serper")
                 self.store.set("paper/protocol", self.store.put_json({
                     "paper": "arXiv:2609.19644v1", "mode": self.config.workflow.profile,
@@ -1501,6 +1502,8 @@ class ResearchController(ResearchStages):
             return self.finalize(frozen)
         except UnsupportedContribution as error:
             return self.finish("unsupported_contribution", str(error))
+        except BrowserPending as error:
+            return self.finish("awaiting_browser_links", str(error), status="interrupted")
         except EvidenceUnavailable as error:
             return self.finish("paper_evidence_incomplete", str(error), status="blocked")
         except AgentOutputError as error:

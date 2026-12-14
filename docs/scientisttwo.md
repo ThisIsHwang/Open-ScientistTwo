@@ -29,11 +29,10 @@ search snapshots remain unavailable. The scores here are independent results.
 3. Install and authenticate a Codex CLI/model supporting max effort. Prepare
    the [pinned PDF compiler image](paperorchestra.md#prepare-the-pdf-container).
    Choose a [search provider](scholarpeer.md#choose-a-search-provider).
-   For the default `vertex_google` setting, configure a Vertex express
-   `VERTEX_API_KEY` or set `GOOGLE_CLOUD_PROJECT` with Google Cloud OAuth.
-   Vertex handles discovery only. The optional `google` and `google_scholar`
-   settings use Serper. Select `public` for direct arXiv and Crossref
-   retrieval. Only use inputs cleared for external search.
+   The default `browser` setting uses [Codex Desktop](scholarpeer.md#codex-desktop-browser).
+   Keep the desktop session active and give it access to the exchange directory.
+   The worker checks exact identifiers with arXiv and Crossref. It never switches
+   to another search service on its own. Only use public topic keywords.
 4. Set `CODEX_MODEL` and `SCIENTISTTWO_PDF_IMAGE` locally. The following example
    uses illustrative spending limits. Checking a manifest does not make a
    model call. Live execution consumes model quota, search quota and compute.
@@ -69,7 +68,7 @@ change its implementation.
 
 | Stage | Controller behavior |
 | --- | --- |
-| Limitations and novelty | Up to 16 rounds. Google Search on Vertex AI locates papers across venues by default. The controller deduplicates titles and distinguishes snippets from resolved abstracts. The key-free condition queries arXiv and Crossref directly. Each novelty assessment must cite two distinct accessible papers. Missing evidence blocks the run. |
+| Limitations and novelty | Up to 16 rounds. The browser skill supplies candidate links by default. The controller checks the publication window, deduplicates titles and retrieves verified abstracts. Each novelty assessment must cite two distinct accessible papers. Missing evidence blocks the run. |
 | Initial and evolutionary search | Figure 9 shows an initial batch and four later rounds. The initial count defaults to two and can be set from one to four. Reserve four additional unused seeds. Each subsequent round takes the next seed and a hypothesis informed by previous successes and failures. Stop after four full-set successes. Zero successes terminate before drafting. |
 | Evaluation | Reconstruct the baseline. Compare the subset to the measured reference. Compare the full set to the published value under the declared guardrails. Keep the reproduced full result separately. Allow up to two engineering refinements per stage. Reject candidates that violate the task. |
 | Selection and ablation | The selector sees every eligible full-set success. Test component removals with matched execution. Only successful, accepted controls that lose performance on removal can support attribution. The critic must cite their IDs and exclude gains explained by generic tuning. Re-plan after a strictly better refinement. Allow one improvement attempt. |
@@ -169,7 +168,7 @@ observations, not independently authenticated service responses.
 ## Offline tests
 
 ```sh
-uv run --frozen pytest -q tests/test_scientisttwo_v1.py tests/test_scholarpeer.py tests/test_vertex_search.py tests/test_stanford.py tests/test_watch_live_pilot.py
+uv run --frozen pytest -q tests/test_scientisttwo_v1.py tests/test_scholarpeer.py tests/test_browser_search.py tests/test_vertex_search.py tests/test_stanford.py tests/test_watch_live_pilot.py
 ```
 
 These tests exercise controller logic and the bundled writing pipeline. The

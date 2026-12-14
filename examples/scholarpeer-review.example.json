@@ -4,7 +4,7 @@
   "abstract": "Replace with the abstract of the submission.",
   "paper_text": "Replace with the entire manuscript text or LaTeX, including its experimental tables and references.",
   "cutoff_date": "2026-09-17",
-  "search_provider": "vertex_google",
+  "search_provider": "browser",
   "review_guidelines": null,
   "review_examples": ""
 }

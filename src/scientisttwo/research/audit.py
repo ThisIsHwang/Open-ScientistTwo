@@ -217,7 +217,8 @@ def _literature(store, replay):
             raise IntegrityError("Literature replay requires an unrecorded external request")
 
         reproduced = retrieve_literature(
-            replay, config, bundle["query"], local_sources, allow_network=True, transport=no_network
+            replay, config, bundle["query"], local_sources, allow_network=True, transport=no_network,
+            replay_only=config.providers == ["browser"],
         )
         if canonical(_without_retrieval_times(reproduced)) != canonical(
             _without_retrieval_times(bundle)

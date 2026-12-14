@@ -16,10 +16,12 @@ topics from five EMNLP and five NeurIPS oral papers. Inspect the frozen sources,
 training choices and budgets with `scientisttwo workflow h100`. Choose one with
 `live create --h100-topic ID` on a prepared workspace. The original 107-paper
 evaluation and existing pilot settings stay separate.
-New paper campaigns and standalone reviews use **Google Search on Vertex AI**
-for discovery. The Google tool locates primary sources. Codex max performs the
-research and review. See [search credentials and alternatives](docs/scholarpeer.md#choose-a-search-provider)
-for Serper, Google Scholar and key-free arXiv and Crossref access.
+New paper campaigns and ScholarPeer reviews default to **Codex Desktop browser
+links**. The [scientisttwo-browser skill](.agents/skills/scientisttwo-browser/SKILL.md)
+finds the papers. The worker looks up only submitted arXiv IDs and DOIs.
+This path needs an active desktop session and no Vertex or Serper key.
+See [desktop setup and remote workers](docs/scholarpeer.md#codex-desktop-browser)
+and [other search providers](docs/scholarpeer.md#choose-a-search-provider).
 
 [Held-out Stanford evaluation](docs/stanford.md) starts after the submission
 PDF is frozen and protected grading succeeds. Authorize the Stanford website

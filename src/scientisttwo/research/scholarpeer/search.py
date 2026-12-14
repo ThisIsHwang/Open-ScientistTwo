@@ -8,7 +8,8 @@ from urllib.parse import urlencode, urlsplit
 import xml.etree.ElementTree as ET
 
 from ...store import digest
-from .. import vertex
+from .. import browser_search, vertex
+from ..policy import DEFAULT_SEARCH, search_options
 from ..literature import (
     LiteratureConfig,
     google_organic,
@@ -169,7 +170,7 @@ class ScholarSearch:
         replay=False,
         remaining=None,
         max_requests=600,
-        provider="vertex_google",
+        provider=DEFAULT_SEARCH,
     ):
         if not replay and not allow_network:
             raise NetworkDisabledError("ScholarPeer requires explicit literature networking")
@@ -177,14 +178,14 @@ class ScholarSearch:
         self.cutoff = date.fromisoformat(cutoff)
         self.replay = replay
         self.transport, self.remaining = transport, remaining
-        if provider not in ("public", "google", "google_scholar", "vertex_google"):
+        if provider not in ("browser", "public", "google", "google_scholar", "vertex_google"):
             raise ValueError("Unknown ScholarPeer search provider")
         self.provider = provider
         self.config = LiteratureConfig(
             providers=[provider],
             max_requests=max_requests,
             max_results_per_provider=10,
-            request_timeout_seconds=60 if provider == "vertex_google" else 20,
+            **search_options(provider),
             retrieve_arxiv_html=False,
         )
         self.log = []
@@ -269,6 +270,24 @@ class ScholarSearch:
                 lower = self.cutoff.replace(year=self.cutoff.year - 3)
             except ValueError:
                 lower = self.cutoff.replace(year=self.cutoff.year - 3, day=28)
+        if self.provider == "browser":
+            if self.remaining:
+                self.remaining()
+            client = _Requests(
+                self.store, self.config, self.transport or public_transport,
+                replay_only=self.replay, remaining=self.remaining,
+            )
+            pairs = browser_search.results(
+                client, queries, self.cutoff, minimum=minimum, lower=lower, exclude=exclude
+            )
+            self.log.append({
+                "provider": self.provider,
+                "queries": [_terms(q) for q in queries],
+                "desktop_selections": client.discovery,
+                "requests": [r["key"] for r in client.receipts],
+                "accepted": [paper["id"] for _, paper in pairs],
+            })
+            return [paper for _, paper in pairs]
         found = {}
         target = minimum or 2
         seen = {normalize(title) for title in exclude}

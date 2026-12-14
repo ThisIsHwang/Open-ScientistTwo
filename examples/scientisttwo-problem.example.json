@@ -8,7 +8,7 @@
   "reported_value": 1.0,
   "initial_count": 2,
   "review_cutoff": "2026-09-17",
-  "search_provider": "vertex_google",
+  "search_provider": "browser",
   "review_guidelines": null,
   "review_examples": "",
   "benchmark_id": null

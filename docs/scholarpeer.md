@@ -13,12 +13,13 @@ switches providers if a service fails or credits run out.
 
 | Value | Search sources | What you need |
 | --- | --- | --- |
-| `vertex_google` (default) | [Vertex Google Search](https://docs.cloud.google.com/gemini/platform/models/tools/grounding/grounding-with-google-search) as in [ScholarPeer Appendix C](https://arxiv.org/pdf/2601.22638v2#page=15). The tool supplies candidate links. arXiv and official proceedings provide the text. | `VERTEX_API_KEY` for express mode, or `GOOGLE_CLOUD_PROJECT` with OAuth. |
+| `browser` (default) | Papers found in the Codex Desktop browser. The worker retrieves metadata only for the exact arXiv IDs and DOIs supplied. | Active Codex Desktop skill and an exchange folder. No search key. |
+| `vertex_google` | [Vertex Google Search](https://docs.cloud.google.com/gemini/platform/models/tools/grounding/grounding-with-google-search) as in [ScholarPeer Appendix C](https://arxiv.org/pdf/2601.22638v2#page=15). The tool supplies candidate links. arXiv and official proceedings provide the text. | `VERTEX_API_KEY` for express mode, or `GOOGLE_CLOUD_PROJECT` with OAuth. |
 | `google_scholar` | Google Scholar via the dedicated [Serper](https://serper.dev/) `/scholar` endpoint. Scholar result order, arXiv abstracts where resolvable and dated scholarly snippets. | `SERPER_API_KEY` in the controller environment. Searches can consume credits. |
 | `google` | General Google Search via Serper `/search`, arXiv metadata and selected conference proceedings. Serper ranks the results. | `SERPER_API_KEY` |
 | `public` | [arXiv](https://info.arxiv.org/help/api/tou.html) and [Crossref](https://www.crossref.org/documentation/retrieve-metadata/rest-api/access-and-authentication/) directly | No search key. Public rate limits apply. No calls to Google or Serper. |
 
-The default uses the Vertex `googleSearch` REST tool with `gemini-3.1-pro-preview`
+The optional `vertex_google` provider uses the Vertex `googleSearch` REST tool with `gemini-3.1-pro-preview`
 and temperature 0.7 for discovery. The project OAuth option accepts a short-lived
 `GOOGLE_OAUTH_ACCESS_TOKEN` or refreshes via the signed-in `gcloud` CLI. Express
 mode takes precedence when both credentials exist. Availability depends on
@@ -35,12 +36,59 @@ are separate. The model receives the manuscript and reviews. Only use material
 you have permission to process with these services. Model-generated search terms
 can reveal topics from a manuscript. Standalone ScholarPeer does not submit a PDF to an external reviewer.
 
+## Codex Desktop browser
+
+Open this checkout in Codex Desktop. Use the bundled
+[`$scientisttwo-browser` skill](../.agents/skills/scientisttwo-browser/SKILL.md)
+and give it the exchange folder for your run. The worker cannot launch the
+desktop session. A skill must be working on the requests while the worker runs.
+
+The folder defaults to `<run>/browser`. If the worker runs on a remote node,
+set `SCIENTISTTWO_BROWSER_DIR` on that node to a private shared directory.
+Tell Codex Desktop the corresponding local path. You can also transfer the
+individual request and answer files with their original names. No database,
+cookies or manuscript files need to move between machines.
+
+```sh
+# Optional worker setting for a shared folder
+export SCIENTISTTWO_BROWSER_DIR=/shared/study-01/browser
+```
+
+The worker emits a `*.request.json` with public topic phrases, inclusive dates,
+the minimum number of new papers, used IDs and opaque identifiers. The skill
+works from the desktop checkout using these commands.
+
+```sh
+uv run --frozen scientisttwo workflow browser-pending "$EXCHANGE" --wait-seconds 60
+uv run --frozen scientisttwo workflow browser-submit "$REQUEST" "$URL_1" "$URL_2"
+```
+
+Here `EXCHANGE` is the local folder, `REQUEST` is the returned path and each
+URL is a direct HTTPS link observed in the browser. Use arXiv abstract or
+PDF links, or doi.org links. One answer can include up to 60 unique links.
+An optional search can explicitly return `--no-results` after a real search.
+A missing answer always stays pending. The worker accepts no supplied abstract
+text. It checks exact metadata, revision dates, abstracts and duplicates.
+A shortfall generates another request for the missing count. The initial
+ScholarPeer search still requires 30 distinct eligible papers. Restrict write
+access to the folder to trusted participants. A file records the submitted links
+and cannot prove which browser visited them.
+
+A running worker continues automatically when the answer arrives. The default
+wait is 1,800 seconds **per request** within the original job deadline. Set
+`SCIENTISTTWO_BROWSER_WAIT_SECONDS=0` for immediate checkpointing. After a timeout,
+submit the links, then use `live resume` with the original permissions or repeat
+the standalone review command. A waiting suite assignment can be resumed with
+`live suite resume`. Waiting counts toward the wall-clock budget. The recorded
+answers and exact metadata responses support offline replay without the shared
+folder. Existing frozen runs keep their provider and require their pinned code.
+
 ## Review a single paper
 
 Copy [this JSON template](../examples/scholarpeer-review.example.json). Supply
 the anonymous title, abstract, complete manuscript text or LaTeX and actual
-submission date. Use an ISO date for `cutoff_date`. Set `search_provider` to
-`public` for key-free search. Specify venue guidance and examples if available.
+submission date. Use an ISO date for `cutoff_date`. The template uses `browser`.
+Specify venue guidance and examples if available.
 
 ```sh
 uv run --frozen scientisttwo scholarpeer check submission.json
@@ -101,8 +149,8 @@ ICLR-style rubric on a 1–10 scale and no examples. Both slots are configurable
 The split across aspects is also unspecified. We group related subclaims into
 one to nine primary contributions, reserve at least one soundness question and
 assign the rest of the ten questions to soundness. The controller schedules
-searches from the preceding role's keywords. The native Google Search tool
-executes those requests separately from the Codex reasoning calls. The original
+searches from the preceding role's keywords. The selected provider handles
+those requests separately from the Codex reasoning calls. The original
 authors' search sessions, individual intermediate queries, ranking snapshots
 and exact scores are unavailable.
 

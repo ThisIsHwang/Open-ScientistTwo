@@ -72,6 +72,11 @@ INSTRUCTION = (
 
 
 def search_scope(provider):
+    if provider == "browser":
+        return (
+            "Use only the papers selected in the Codex Desktop browser and verified by "
+            "the controller. Do not assume Google ranking or exhaustive coverage."
+        )
     if provider == "google_scholar":
         return "Use Google Scholar results supplied by the controller. Snippets provide partial context only."
     if provider == "public":

@@ -281,13 +281,12 @@ def check_assignment(config):
             checks["provider_ready"] = False
             checks.setdefault("errors", []).append("PaperOrchestra requires provider vision capability")
     if config.workflow.paper is not None:
-        from ..research.literature import google_available
+        from ..research.literature import search_readiness
         from ..research.stanford.jobs import readiness as review_readiness
         checks["stanford"] = review_readiness()
         checks["search_provider"] = config.workflow.paper.search_provider
-        if checks["search_provider"] != "public":
-            checks["google_search_configured"] = google_available(checks["search_provider"])
-            checks["ready"] &= checks["google_search_configured"]
+        checks.update(search_readiness(checks["search_provider"]))
+        checks["ready"] &= checks.get("google_search_configured", True)
     checks["writer_ready"] = True
     if config.workflow.writer_backend == "paperorchestra":
         from ..integrations.paperorchestra.runtime import verify_upstream

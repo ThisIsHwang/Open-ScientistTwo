@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 
 from pydantic import Field, model_validator
 
-from . import vertex
+from . import browser_search, vertex
 from ..models import Record
 from ..store import Store, canonical, digest
 
@@ -39,7 +39,7 @@ _ARXIV = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$"
 
 class LiteratureConfig(Record):
     schema_version: Literal["research-literature-v1"] = SCHEMA_VERSION
-    providers: list[Literal["local", "arxiv", "crossref", "google", "google_scholar", "vertex_google", "public"]] = ["local"]
+    providers: list[Literal["local", "arxiv", "crossref", "google", "google_scholar", "vertex_google", "browser", "public"]] = ["local"]
     max_results_per_provider: int = Field(default=4, ge=1, le=20)
     max_sources: int = Field(default=8, ge=1, le=40)
     max_requests: int = Field(default=16, ge=1, le=600)
@@ -55,8 +55,12 @@ class LiteratureConfig(Record):
 
     @model_validator(mode="after")
     def unique_providers(self):
-        if self.max_requests > 200 and self.providers not in (["vertex_google"], ["google"], ["google_scholar"], ["crossref"], ["public"]):
+        if self.max_requests > 200 and self.providers not in (["browser"], ["vertex_google"], ["google"], ["google_scholar"], ["crossref"], ["public"]):
             raise ValueError("Extended search budgets are reserved for the review workflow")
+        if "browser" in self.providers and self.providers != ["browser"]:
+            raise ValueError("Desktop links must be a separate retrieval condition")
+        if self.providers == ["browser"]:
+            self.retrieve_arxiv_html = False
         if "vertex_google" in self.providers and self.providers != ["vertex_google"]:
             raise ValueError("Vertex search must be a separate retrieval condition")
         if len(self.providers) != len(set(self.providers)):
@@ -196,6 +200,14 @@ def google_available(provider="google") -> bool:
     return bool(os.environ.get("SERPER_API_KEY", "").strip())
 
 
+def search_readiness(provider):
+    if provider == "browser":
+        return {"browser_skill": "scientisttwo-browser", "requires_desktop_links": True}
+    if provider == "public":
+        return {}
+    return {"google_search_configured": google_available(provider)}
+
+
 def public_transport(url: str, *, timeout: float, max_bytes: int) -> HTTPResponse:
     _validate_url(url)
     if url.startswith(vertex.SEARCH):
@@ -291,14 +303,25 @@ def _passages(text: str, scope: str, config: LiteratureConfig) -> list[SourcePas
 
 
 class _Requests:
-    def __init__(self, store: Store, config: LiteratureConfig, transport: Transport, *, replay_only=False):
+    def __init__(self, store: Store, config: LiteratureConfig, transport: Transport, *, replay_only=False, remaining=None):
         self.store, self.config, self.transport = store, config, transport
         self.replay_only = replay_only
         self.waited = 0.0
         self.receipts: list[dict] = []
+        self.remaining = remaining
+        self.discovery: list[dict] = []
 
     def get(self, url: str) -> dict:
         _validate_url(url)
+        if self.config.providers == ["browser"]:
+            if not self.discovery or url not in {
+                target for target, _, _ in browser_search.metadata_requests(
+                    self.discovery[-1]["links"], self.config.max_results_per_provider
+                )
+            }:
+                raise ValueError("Desktop search requires exact paper identifiers")
+            if self.remaining:
+                self.remaining()
         inputs = {
             "url": url,
             "version": GOOGLE_VERSION if url.startswith(vertex.SEARCH) else PROVIDER_VERSION,
@@ -755,6 +778,8 @@ def retrieve_literature(
     *,
     allow_network: bool = False,
     transport: Transport | None = None,
+    replay_only: bool = False,
+    remaining=None,
 ) -> dict:
     """Freeze a bounded search bundle; repeated identical requests perform no I/O.
 
@@ -772,6 +797,8 @@ def retrieve_literature(
             "Configured network literature providers require allow_network=True"
         )
     version = GOOGLE_VERSION if {"google", "vertex_google"} & set(config.providers) else PROVIDER_VERSION
+    if "browser" in config.providers:
+        version = browser_search.VERSION
     inputs = {
         "schema_version": SCHEMA_VERSION,
         "provider_version": version,
@@ -790,10 +817,12 @@ def retrieve_literature(
             if receipt.get("body_ref"):
                 store.read(receipt["body_ref"])
         return cached
-    requests = _Requests(store, config, transport or public_transport)
-    sources = ([] if config.providers in (["vertex_google"], ["google"], ["google_scholar"], ["public"]) else
+    requests = _Requests(
+        store, config, transport or public_transport, replay_only=replay_only, remaining=remaining
+    )
+    sources = ([] if config.providers in (["browser"], ["vertex_google"], ["google"], ["google_scholar"], ["public"]) else
                LocalLiteratureProvider(store, config, local_sources).search(query))
-    providers = {"arxiv": ArxivLiteratureProvider, "crossref": CrossrefLiteratureProvider,
+    providers = {"browser": browser_search.BrowserLiteratureProvider, "arxiv": ArxivLiteratureProvider, "crossref": CrossrefLiteratureProvider,
                  "google": GoogleLiteratureProvider, "vertex_google": GoogleLiteratureProvider}
     if "google_scholar" in config.providers:
         from .scholarpeer.scholar import ScholarLiteratureProvider
@@ -817,6 +846,7 @@ def retrieve_literature(
             "config": config.model_dump(mode="json"),
             "network_used": bool(requests.receipts),
             "requests": requests.receipts,
+            **({"desktop_selections": requests.discovery} if requests.discovery else {}),
             "created_at": _now(),
             "operation_key": key,
         },

@@ -122,6 +122,7 @@ class PaperStages:
             self.store.json(frozen),
             allow_network=self.allow_network_literature,
             transport=self.literature_transport,
+            remaining=self.budget.remaining,
         )
         if len(bundle["sources"]) < min(2, count):
             raise EvidenceUnavailable(
@@ -271,6 +272,7 @@ class PaperStages:
         """Verify actual citation keys against resolved scholarly records, not labels."""
         from ..integrations.paperorchestra.evidence import _CITE
         from .manuscript import _bib_key
+        from .browser_search import selected
 
         mapping = {_bib_key(s["id"]): s for s in self.sources}
         cited = {k.strip() for match in _CITE.findall(latex) for k in match.split(",")}
@@ -290,10 +292,14 @@ class PaperStages:
                 and source.get("content_ref")
                 and (source.get("arxiv_id") or source.get("doi"))
                 and digest(self.store.read(source["content_ref"])) == source.get("content_sha256")
+                and (
+                    self.config.workflow.paper.search_provider != "browser"
+                    or selected(self.store, source)
+                )
                 and any(
                     p.get("url", "").startswith(
                         ("https://export.arxiv.org/api/query?", "https://api.crossref.org/works?")
-                        if self.config.workflow.paper.search_provider == "public"
+                        if self.config.workflow.paper.search_provider in ("public", "browser")
                         else "https://google.serper.dev/scholar?"
                         if self.config.workflow.paper.search_provider == "google_scholar"
                         else VERTEX_SEARCH
@@ -305,6 +311,9 @@ class PaperStages:
                 verified.append(
                     {"key": k, "id": source["id"], "metadata_ref": source["content_ref"]}
                 )
+                continue
+            if self.config.workflow.paper.search_provider == "browser":
+                errors.append(f"Replace {k} with a verified paper selected in the desktop browser.")
                 continue
             # The original task paper and any supplied material require an independent lookup.
             config = LiteratureConfig(

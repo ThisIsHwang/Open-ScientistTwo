@@ -1,0 +1,4 @@
+interface:
+  display_name: "ScientistTwo Paper Search"
+  short_description: "Find and verify papers without search API keys"
+  default_prompt: "Use $scientisttwo-browser to find and verify relevant research papers."

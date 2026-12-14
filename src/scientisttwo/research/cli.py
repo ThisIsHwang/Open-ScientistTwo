@@ -278,3 +278,45 @@ def schema_command(
         _emit(schema)
     except ValueError as error:
         _error("schema", error)
+
+
+@app.command("browser-pending")
+def browser_pending(directory: Path, wait_seconds: int = typer.Option(0, min=0, max=3600)):
+    """List unanswered Codex Desktop requests without opening a campaign database."""
+    import time
+    from .browser_search import request_data, response_path
+
+    try:
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            pending = [
+                {"path": str(path.resolve()), **request_data(path)}
+                for path in sorted(directory.glob("*.request.json"))
+                if not response_path(path).exists()
+            ]
+            left = deadline - time.monotonic()
+            if pending or left <= 0:
+                if not directory.is_dir():
+                    raise ValueError("Provide a desktop exchange directory")
+                return _emit(pending)
+            time.sleep(min(2, left))
+    except (OSError, ValueError) as error:
+        _error("browser-pending", error)
+
+
+@app.command("browser-submit")
+def browser_submit(
+    request: Path,
+    links: list[str] = typer.Argument(None),
+    no_results: bool = typer.Option(False, "--no-results"),
+):
+    """Answer one request with direct paper URLs in browser rank order."""
+    from .browser_search import submit
+
+    try:
+        if bool(links) == no_results:
+            raise ValueError("Supply paper links or explicitly select --no-results")
+        target = submit(request, links or [])
+        _emit({"path": str(target), "submitted": len(links or []), "live_model_calls": 0})
+    except (OSError, ValueError) as error:
+        _error("browser-submit", error)

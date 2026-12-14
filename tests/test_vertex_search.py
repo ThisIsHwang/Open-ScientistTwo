@@ -115,15 +115,15 @@ def test_real_wire_novelty_two_ranked_across_venues(tmp_path, google):
         assert not any(b"do not use" in f.read_bytes() for f in (tmp_path / "artifacts").iterdir())
 
 
-def test_default_scholarpeer_uses_grounded_sources_and_replays(tmp_path, google, monkeypatch):
+def test_vertex_scholarpeer_uses_grounded_sources_and_replays(tmp_path, google, monkeypatch):
     with closing(Store(tmp_path)) as store:
-        search = ScholarSearch(store, "2025-09-17", allow_network=True)
+        search = ScholarSearch(store, "2025-09-17", allow_network=True, provider="vertex_google")
         results = search.find(["optimization"], minimum=2)
         assert [r["venue"] for r in results] == ["NeurIPS", "arXiv"]
         assert search.log[0]["provider"] == "vertex_google"
         monkeypatch.delenv("VERTEX_API_KEY")
         assert (
-            ScholarSearch(store, "2025-09-17", replay=True).find(["optimization"], minimum=2)
+            ScholarSearch(store, "2025-09-17", replay=True, provider="vertex_google").find(["optimization"], minimum=2)
             == results
         )
         assert len(google) == 4 and HOSTILE not in google

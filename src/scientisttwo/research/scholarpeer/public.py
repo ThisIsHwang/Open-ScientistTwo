@@ -31,7 +31,8 @@ def _interval(parts):
 
 def _crossref_dates(body, lower, cutoff):
     entries = {}
-    for row in json.loads(body)["message"]["items"]:
+    message = json.loads(body)["message"]
+    for row in message.get("items", [message]):
         if not isinstance(row, dict):
             continue
         published = row.get("published")
@@ -74,12 +75,6 @@ def public_results(requests, query, cutoff, lower=None, page=1):
             {"search_query": search, "start": offset, "max_results": rows, "sortBy": "relevance"}
         )
     )
-    dates = {}
-    if arxiv:
-        ids = [s.id.removeprefix("arxiv:") for s in arxiv]
-        dates = arxiv_entries(
-            requests.store.read(arxiv[0].provenance[0]["body_ref"]), ids, lower, cutoff
-        )
     filters = ["until-pub-date:" + cutoff.isoformat(), "has-abstract:true"]
     if lower:
         filters.append("from-pub-date:" + lower.isoformat())
@@ -95,14 +90,24 @@ def public_results(requests, query, cutoff, lower=None, page=1):
             }
         )
     )
-    cr_dates = {}
-    if crossref:
-        cr_dates = _crossref_dates(requests.store.read(crossref[0].content_ref), lower, cutoff)
     if any(r["status"] == "unknown_completion" for r in requests.receipts):
         raise ValueError("Uncommitted public literature request")
     if not any(r["status"] == "retrieved" and not r.get("parse_status") for r in requests.receipts):
         raise ValueError("Neither arXiv nor Crossref supplied a usable response")
 
+    return dated_pairs(arxiv, crossref, requests, lower, cutoff)
+
+
+def dated_pairs(arxiv, crossref, requests, lower, cutoff):
+    dates = {}
+    if arxiv:
+        ids = [s.id.removeprefix("arxiv:") for s in arxiv]
+        dates = arxiv_entries(
+            requests.store.read(arxiv[0].provenance[0]["body_ref"]), ids, lower, cutoff
+        )
+    cr_dates = {}
+    if crossref:
+        cr_dates = _crossref_dates(requests.store.read(crossref[0].content_ref), lower, cutoff)
     ordered, seen = [], set()
     for row in [*arxiv, *crossref]:
         key = normalize(row.title)

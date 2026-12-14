@@ -13,6 +13,14 @@ from ..models import Record
 
 
 PAPER_PROFILE = "scientisttwo-codex-max"
+SearchProvider = Literal["browser", "vertex_google", "google_scholar", "google", "public"]
+DEFAULT_SEARCH: SearchProvider = "browser"
+
+
+def search_options(provider: SearchProvider):
+    if provider == "vertex_google":
+        return {"request_timeout_seconds": 60}
+    return {}
 
 
 def benchmark_titles():
@@ -34,7 +42,7 @@ class PaperProblem(Record):
     # Freeze this at preparation so a resumed review cannot drift into future literature.
     review_cutoff: str = Field(default_factory=lambda: datetime.now(timezone.utc).date().isoformat(),
                               pattern=r"^\d{4}-\d{2}-\d{2}$")
-    search_provider: Literal["vertex_google", "google_scholar", "google", "public"] = "vertex_google"
+    search_provider: SearchProvider = DEFAULT_SEARCH
     review_guidelines: str | None = Field(default=None, min_length=1, max_length=30_000)
     review_examples: str = Field(default="", max_length=100_000)
     benchmark_id: str | None = Field(
@@ -121,6 +129,7 @@ def profile_updates(name, *, problem: PaperProblem | None = None):
     if name not in {"offline-pilot", "research-pilot", "paper-methodology", PAPER_PROFILE}:
         raise ValueError("Unknown research workflow profile")
     if name == PAPER_PROFILE:
+        provider = problem.search_provider if problem else DEFAULT_SEARCH
         return {
             "engine_version": "research-v2",
             "workflow": ResearchPolicy(
@@ -131,9 +140,9 @@ def profile_updates(name, *, problem: PaperProblem | None = None):
                 max_ablation_plans=6,
                 network_literature=True,
                 literature={
-                    "providers": [problem.search_provider if problem else "vertex_google"],
+                    "providers": [provider],
                     "max_sources": 2,
-                    **({"request_timeout_seconds": 60} if not problem or problem.search_provider == "vertex_google" else {}),
+                    **search_options(provider),
                     "max_results_per_provider": 10,
                     "retrieve_arxiv_html": False,
                     "max_requests": 600,

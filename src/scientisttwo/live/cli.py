@@ -223,13 +223,12 @@ def check(manifest: Path):
             images[image] = None
     checks.update(images=images, model_access="unverified_without_inference", live_model_calls=0)
     if config.workflow.profile == PAPER_PROFILE:
-        from ..research.literature import google_available
+        from ..research.literature import search_readiness
         from ..research.stanford.jobs import readiness
         checks["stanford"] = readiness()
         checks["search_provider"] = config.workflow.paper.search_provider
-        if checks["search_provider"] != "public":
-            checks["google_search_configured"] = google_available(checks["search_provider"])
-            checks["ready"] &= checks["google_search_configured"]
+        checks.update(search_readiness(checks["search_provider"]))
+        checks["ready"] &= checks.get("google_search_configured", True)
     checks["writer_ready"] = True
     if config.workflow.writer_backend == "paperorchestra":
         from ..integrations.paperorchestra.runtime import verify_upstream

@@ -153,7 +153,7 @@ def run(
     if not isinstance(job, Gains):
         if not allow_literature_network:
             raise typer.BadParameter("Provide --allow-literature-network")
-        if job.search_provider != "public" and not google_available(job.search_provider):
+        if job.search_provider not in ("public", "browser") and not google_available(job.search_provider):
             raise typer.BadParameter(
                 "Configure Vertex AI credentials for vertex_google or SERPER_API_KEY for Serper."
             )
