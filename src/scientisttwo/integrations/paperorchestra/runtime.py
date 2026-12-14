@@ -2,8 +2,8 @@
 
 Only reviewed upstream Python is executed here. Generated LaTeX is passed to an
 isolated PDF service; the runtime never invokes a shell, compiler, model SDK, or
-network client. Frozen literature replaces the upstream retrieval stage and is
-always disclosed. This is an adapted integration, not the unmodified upstream CLI.
+network client. The research controller owns literature retrieval and supplies
+verified records to the writing agents. Offline exports use frozen literature.
 """
 
 from __future__ import annotations
@@ -29,9 +29,11 @@ SOURCE_HASHES = {
     "utils/prompt_utils.py": "72b19f8adda3b870bc797c30e1260331ce5e429c346e39b05a0ad932b858df9e",
     "autoraters/agent_review.py": "7d1cf9326d68a5fe5a2744d1c284f3333e9781db99600ed3606cf01c7e00062b",
     "methods/agents/content_refinement_agent.py": "c6dc3e5d36d85adaae931b8036327756c630cccb8f1dddc9d9282d1eb4c1a038",
+    "methods/agents/literature_review_agent.py": "b0eac8f21c6a3a93af07e32aa36eedff4e9ad31a228ea8fc2fd23884cc232128",
     "methods/agents/outline_agent.py": "bc1724362938e5ed2ff96f509c0d0a6169c55461b0ab860bb9cd52a4a0d7e169",
     "methods/agents/section_writing_agent.py": "747e150ee450a7ad6a9d50b6f4a31e20e643609d619e1183de7d28e83a6f015e",
     "methods/prompts/content_refinement_agent.py": "539c0584d8e85505a17495f9a646c1551201e5a1c95264464516b1fcc5ff6a59",
+    "methods/prompts/literature_review_agent.py": "f77594cbf49bc2115acb8cf6b3ff53c3c143e01043a12a34d34ac7861eeda8c4",
     "methods/prompts/outline_agent.py": "fb9d318dc432208cff41ee1fc340b920ca392e9db4da5dbc1d78a7493ebb2c5b",
     "methods/prompts/section_writing_agent.py": "e222611a6f57708fe8a1b8fbee73ddcc5318eac774cd46f03478118345d3a383",
     "templates/iclr2025/fancyhdr.sty": "b56ec4434b9f4607529a4b23dc68ad8d4b94f1f631c8cddaf7da78140d53a5ea",
@@ -321,7 +323,9 @@ class _Runtime:
         system = (generation_configs or {}).get("system_instruction", "")
         texts, media = [system, prompt], []
         for part in contents:
-            if part.text is not None:
+            if isinstance(part, str) and self.phase == "literature_review":
+                texts.append(part)
+            elif part.text is not None:
                 texts.append(part.text)
             elif part.data is not None:
                 if part.mime_type != "application/pdf" or len(part.data) > 25_000_000:
@@ -453,7 +457,7 @@ class _Runtime:
         module.__file__ = str(self.root / relative)
         module.__dict__["__builtins__"] = {**vars(builtins), "__import__": self.import_module}
         self.modules[name] = module
-        exec(compile(source, module.__file__, "exec"), module.__dict__)
+        exec(compile(source, module.__file__, "exec", dont_inherit=True), module.__dict__)
         return module
 
     def import_module(self, name, globals=None, locals=None, fromlist=(), level=0):
@@ -461,6 +465,10 @@ class _Runtime:
             return self.modules[name]
         if name.replace(".", "/") + ".py" in SOURCE_HASHES:
             return self.load(name)
+        if (globals or {}).get("__name__") == "methods.agents.literature_review_agent" and name in {
+            "datetime", "threading", "re", "concurrent.futures", "pydantic",
+        }:
+            return builtins.__import__(name, globals, locals, fromlist, level)
         if name not in {"os", "traceback", "json", "shutil", "typing", "numpy"}:
             raise _Abort("Unreviewed upstream dependency: " + name)
         return builtins.__import__(name, globals, locals, fromlist, level)
@@ -471,12 +479,18 @@ class _Runtime:
             value.__dict__.update(attributes)
             self.modules[name] = value
             return value
-        module("google.genai", types=SimpleNamespace(Part=_Part))
+        # The literature agent declares its search tool in __init__. Only the
+        # declarative objects are needed. No Google client is available here.
+        module("google.genai", types=SimpleNamespace(
+            Part=_Part, Tool=SimpleNamespace, GoogleSearch=SimpleNamespace))
         module("utils.common_utils", load_md_file=lambda path: self.owned_path(path).read_text())
         module("utils.gemini_utils", call_gemini_with_contents=self.call,
                call_gemini_with_images=self.call, call_gemini_with_text_prompt=self.call,
                parse_gemini_latex_results=_parse_latex,
                parse_gemini_json_latex_response=_parse_refinement)
+        # The upstream discovery client is deliberately excluded. The controller
+        # resolves outline queries before freezing the draft's citation registry.
+        module("utils.scholar_utils", s2_title_search=None)
         module("utils.llm_backend_utils", call_llm_with_images=self.call)
         module("utils.pdf_utils", compile_latex=self.compile, load_paper=self.text,
                pdf_to_grid_images=self.render)
@@ -493,10 +507,22 @@ class _Runtime:
         review.perform_review_agentreview = bounded_review
 
 
+def write_outline(runtime, materials, writeup, output, *, cutoff=None):
+    options = {"cutoff_date": cutoff} if cutoff else {}
+    return runtime.load("methods.agents.outline_agent").OutlineAgent(
+        model_name=runtime.config.model_name, **options).run(
+            idea_file=str(materials / "idea_sparse.md"),
+            experimental_log_file=str(materials / "experimental_log.md"),
+            latex_template_file=str(writeup / "template.tex"),
+            conference_guidelines_file=str(writeup / "guidelines.md"),
+            output_filepath=str(output))
+
+
 def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_dir: Path,
                       transport: ModelTransport, pdf_tools: PdfTools,
                       config: RuntimeConfig | None = None, *,
                       expected_manifest_sha256: str | None = None,
+                      literature_plan: dict | None = None,
                       initial_tex: Path | None = None,
                       revision_feedback: str | None = None,
                       expected_initial_tex_sha256: str | None = None) -> RuntimeResult:
@@ -514,6 +540,8 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
             and not re.fullmatch(r"[a-f0-9]{64}", expected_manifest_sha256)):
         raise ValueError("Expected evidence manifest identity must be a SHA256 digest")
     initial_bytes = None
+    if literature_plan is not None and (initial_tex is not None or not expected_manifest_sha256):
+        raise ValueError("Literature review requires a verified initial manuscript bundle")
     if initial_tex is None:
         if revision_feedback is not None or expected_initial_tex_sha256 is not None:
             raise ValueError("Manuscript revision requires an authoritative initial_tex")
@@ -562,7 +590,8 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
               "runtime_sha256": _sha(Path(__file__).read_bytes()),
               "config": asdict(config), "transport": transport.name,
               "synthetic_agents": transport.synthetic, "synthetic_pdf": pdf_tools.synthetic,
-              "adaptations": ["Frozen evidence-backed literature replaces HybridLiteratureAgent retrieval.",
+              "adaptations": [("HybridLiteratureAgent uses the controller search service and verified citation keys."
+                               if literature_plan else "Frozen evidence-backed literature replaces HybridLiteratureAgent retrieval."),
                               "Model calls use an explicit bounded transport instead of upstream SDKs.",
                               "PDF compilation, extraction and rendering use an isolated adapter.",
                               "Official agent methods run once; upstream whole-paper retry loop is bypassed.",
@@ -623,22 +652,24 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
         runtime.setup_modules()
         outline = output / "outline.json"
         if initial_bytes is None:
-            runtime.load("methods.agents.outline_agent").OutlineAgent(
-                model_name=config.model_name).run(
-                    idea_file=str(materials / "idea_sparse.md"),
-                    experimental_log_file=str(materials / "experimental_log.md"),
-                    latex_template_file=str(writeup / "template.tex"),
-                    conference_guidelines_file=str(writeup / "guidelines.md"),
-                    output_filepath=str(outline))
+            write_outline(runtime, materials, writeup, outline,
+                          cutoff=literature_plan["cutoff"] if literature_plan else None)
             report["stages"].append("official_outline_agent")
         literature = output / "literature_agent_output"
         literature.mkdir()
-        for name in ["citation_map.json", "references.bib"]:
-            shutil.copyfile(materials / name, literature / name)
-        if initial_bytes is None:
-            shutil.copyfile(outline, literature / "outline_v1.json")
-        shutil.copyfile(writeup / "template.tex", literature / "updated_template.tex")
-        report["stages"].append("adapted_frozen_literature")
+        if literature_plan is not None:
+            from .literature import write_literature
+            runtime.phase = "literature_review"
+            report["literature"] = write_literature(
+                runtime, materials, writeup, outline, literature, literature_plan)
+            report["stages"].append("official_hybrid_literature_agent")
+        else:
+            for name in ["citation_map.json", "references.bib"]:
+                shutil.copyfile(materials / name, literature / name)
+            if initial_bytes is None:
+                shutil.copyfile(outline, literature / "outline_v1.json")
+            shutil.copyfile(writeup / "template.tex", literature / "updated_template.tex")
+            report["stages"].append("adapted_frozen_literature")
         raw_tex = writeup / "raw_draft_paper.tex"
         if initial_bytes is None:
             runtime.phase = "section_writing"

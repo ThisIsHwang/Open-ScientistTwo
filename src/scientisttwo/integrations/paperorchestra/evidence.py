@@ -292,6 +292,27 @@ def _experimental_log(ledger):
     return "\n".join(lines).encode()
 
 
+def verified_abstract(source, verification):
+    """Return only recorded abstract passages of a retrieved scholarly source."""
+    if (verification.get("metadata_existence") != "pass" or verification.get("content_identity") != "pass"
+            or not source.get("scholarly") or source.get("content_status") != "abstract"
+            or not source.get("content_ref") or not (source.get("arxiv_id") or source.get("doi"))):
+        return ""
+    if not source.get("content_sha256") or not any(
+        receipt.get("status") == "retrieved"
+        and receipt.get("body_ref") == source["content_ref"]
+        and receipt.get("sha256") == source["content_sha256"]
+        and type(receipt.get("http_status")) is int and 200 <= receipt["http_status"] < 300
+        for receipt in source.get("provenance", [])
+    ):
+        return ""
+    passages = source.get("passages", [])
+    if not passages or any(p.get("scope") != "abstract" or not p.get("text")
+                           or digest(p["text"].encode()) != p.get("sha256") for p in passages):
+        return ""
+    return "".join(p["text"] for p in passages).strip()
+
+
 def export_evidence_bundle(store, destination: Path, *, ledger: dict, title: str,
                            hypothesis: str, upstream_revision: str,
                            max_bytes: int = DEFAULT_MAX_BYTES) -> dict:
@@ -318,7 +339,8 @@ def export_evidence_bundle(store, destination: Path, *, ledger: dict, title: str
         citation_map[_bib_key(identifier)] = {
             "source_id": identifier, "title": source.get("title", identifier),
             "authors": source.get("authors", []), "year": source.get("year") or "",
-            "abstract": "No independently verified abstract supplied; do not invent literature claims.",
+            "abstract": verified_abstract(source, metadata[identifier]["verification"])
+                        or "No independently verified abstract supplied; do not invent literature claims.",
         }
     source_name = store.root.name
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,192}", source_name):

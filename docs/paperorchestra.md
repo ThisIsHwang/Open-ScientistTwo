@@ -6,19 +6,57 @@ at revision `ca1b3fa01c2970fc7cda32d16245db38d57b3f56`. Selecting the
 `paperorchestra` writer uses this bundle by default. A second checkout is not
 required.
 
-The bundle contains 17 hash-locked upstream files covering the selected writing
+The bundle contains 19 hash-locked upstream files covering the selected writing
 agents, internal reviewer, prompts, utilities, templates, and upstream license.
 It is shipped in the source tree and Python distribution. The integration
 verifies the file hashes before use and adapts model calls and PDF operations
-to bounded services. Frozen supplied literature replaces upstream retrieval.
-The full upstream frontend, retrieval system, and optional plotting pipeline are
-outside this bundle. See [third-party notices](../THIRD_PARTY_NOTICES.md) for
+to bounded services. The upstream frontend, SDK clients, and plotting pipeline
+remain outside this bundle. See [third-party notices](../THIRD_PARTY_NOTICES.md) for
 Apache-2.0 attribution and file-specific template terms.
 
 Scripted responses or explicitly enabled live calls supply the agent outputs.
 PaperOrchestra's internal reviewer is not ScholarPeer. The default offline
 quickstart retains the canonical writer; selecting PaperOrchestra additionally
 requires the PDF container below.
+
+## Literature review on a new ScientistTwo draft
+
+New `scientisttwo-codex-max` studies use `--paperorchestra-literature hybrid`
+by default. The initial writer runs these steps in order.
+
+1. OutlineAgent plans the paper and public search terms. The controller commits
+   this response before searching. It uses the paper's review cutoff.
+2. HybridLiteratureAgent supplies the search tasks. The controller runs up to
+   eight distinct searches, using the campaign's selected provider, cutoff,
+   request budget and existing literature authorization. The browser provider
+   can pause for [desktop selections](scholarpeer.md#codex-desktop-browser).
+   The adapter passes topic terms and keeps the experimental log local to
+   the writer. There is no direct Gemini or Semantic Scholar client.
+3. The controller registers up to four sources per query and sixteen in total.
+   It requires a retrieved scholarly record with an arXiv ID or DOI and recorded
+   abstract passages. It freezes the expanded source list and checks that every
+   experimental entry matches the outline snapshot. Empty results stop the draft
+   with an evidence error. A missing abstract is never filled by the model.
+4. HybridLiteratureAgent uses the pinned synthesis prompt to write Introduction
+   and Related Work. The adapter accepts only those sections, checks cited keys
+   against the registry, and retains the controller's BibTeX file. SectionWritingAgent
+   receives the updated outline, populated template and verified abstract excerpts.
+   Abstracts support a limited literature comparison. The researcher must still
+   check whether each citation supports the corresponding claim.
+5. Content refinement, PDF compilation, integrity checks and the independent
+   ScholarPeer review follow. Revisions of an existing manuscript start from
+   its saved TeX and skip initial discovery.
+
+The literature synthesis uses one model call from the existing writer budget.
+The runtime counts the original outline once, including when resuming from a
+desktop pause. Inspect `runtime-report.json` for the provider, query receipt
+keys, citation registry and the `official_hybrid_literature_agent` stage.
+The prepared TeX and updated outline are in `literature_agent_output/`.
+
+Select `--paperorchestra-literature frozen` at creation to use the existing
+library without a separate literature call. Standalone exports and offline
+workflows continue to use supplied sources. Resume existing campaigns with
+the implementation recorded in their manifests.
 
 ## Prepare the PDF container
 

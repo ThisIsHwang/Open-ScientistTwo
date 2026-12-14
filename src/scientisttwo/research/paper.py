@@ -105,7 +105,7 @@ class PaperStages:
     def paper_mode(self):
         return getattr(getattr(self.config, "workflow", None), "profile", None) == PAPER_PROFILE
 
-    def paper_search(self, query, *, count=2):
+    def paper_search(self, query, *, count=2, minimum=2):
         self.budget.remaining()
         frozen = self.store.get("research_local_sources")
         if not frozen:
@@ -124,7 +124,7 @@ class PaperStages:
             transport=self.literature_transport,
             remaining=self.budget.remaining,
         )
-        if len(bundle["sources"]) < min(2, count):
+        if len(bundle["sources"]) < min(minimum, count):
             raise EvidenceUnavailable(
                 "Search did not resolve enough distinct scholarly papers"
             )

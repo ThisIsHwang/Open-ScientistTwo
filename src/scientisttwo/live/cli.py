@@ -73,6 +73,8 @@ def create(
     require_pdf: bool = False,
     template_directory: Path | None = None,
     writer_backend: str | None = typer.Option(None, help="Research defaults to paperorchestra; canonical is an explicit alternative."),
+    paperorchestra_literature: str | None = typer.Option(
+        None, help="ScientistTwo initial drafts use hybrid outline-guided search. Select frozen for the legacy writer."),
     paperorchestra_root: Path | None = typer.Option(None, help="Optional pinned-source override; the PaperOrchestra writer uses its bundled engine by default."),
     paperorchestra_swap_policy: str = typer.Option("deny", help="PDF containers: deny swap, or explicitly inherit a Podman worker's swap policy."),
     provider: str = typer.Option("codex", help="codex, openai, anthropic, or openai_compatible."),
@@ -155,6 +157,8 @@ def create(
     config.workflow.template_directory = str(template_directory.resolve()) if template_directory else None
     config.workflow.writer_backend = writer_backend or ("paperorchestra" if mode == "research" else "canonical")
     config.workflow.paperorchestra_root = str(paperorchestra_root.resolve()) if paperorchestra_root else None
+    if paperorchestra_literature is not None:
+        config.workflow.paperorchestra_literature = paperorchestra_literature
     config.workflow.paperorchestra_swap_policy = paperorchestra_swap_policy
     config.model_retries = 0
     config = LiveSpec.model_validate(config.model_dump(mode="json"))

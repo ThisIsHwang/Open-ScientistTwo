@@ -485,6 +485,20 @@ class ResearchStages(PaperStages, DiagnosticStages):
                 diagnostics=self.research_diagnostics, history_refs=history_snapshot["trial_refs"],
                 method_facts=methods)
         ledger, comparisons = register_writer_comparisons(self.store, ledger, self.baselines)
+        literature_ref = None
+        if (self.paper_mode and self.config.workflow.paperorchestra_literature == "hybrid"
+                and self.config.workflow.writer_backend == "paperorchestra" and not manuscript_revision):
+            from ..integrations.paperorchestra.literature import prepare_literature
+            # Search from the official outline before committing the final
+            # source ledger. Never mutate an existing measurement snapshot.
+            literature_ref = prepare_literature(self, key + "/manuscript", best, ledger)
+            initial_entries = ledger["entries"]
+            ledger = build_evidence_ledger(self.store, evidence, self.sources,
+                diagnostics=self.research_diagnostics, history_refs=history_snapshot["trial_refs"],
+                method_facts=methods)
+            ledger, comparisons = register_writer_comparisons(self.store, ledger, self.baselines)
+            if canonical(initial_entries) != canonical(ledger["entries"]):
+                raise IntegrityError("Literature discovery changed experimental evidence")
         comparison_ref = self.store.put_json(comparisons, "writer-comparison-provenance")
         self.store.set("writer-comparisons/" + key, comparison_ref)
         ledger_ref = self.store.put_json(ledger, "manuscript-ledger")
@@ -504,6 +518,8 @@ class ResearchStages(PaperStages, DiagnosticStages):
                   "supplementary_actions": self.supplementary_context(),
                   "synthetic_agents": self.backend.synthetic,
                   "deferred_research_work": self.research_deferrals}
+        if literature_ref:
+            inputs["paperorchestra_literature_ref"] = literature_ref
         if previous is not None:
             inputs.update(previous_manuscript=previous, manuscript_revision=manuscript_revision)
 

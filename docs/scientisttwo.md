@@ -64,6 +64,12 @@ the problem and compiler are supplied. The separate `live-pilot` entry point
 continues to use frozen literature. Never update an in-progress manifest to
 change its implementation.
 
+New studies use [outline-guided literature review](paperorchestra.md#literature-review-on-a-new-scientisttwo-draft)
+for their first draft. This adds one accounted writing call before the section
+writer. With browser discovery, respond to the writing queries before the later
+ScholarPeer survey. To retain the earlier behavior, pass
+`--paperorchestra-literature frozen` when creating the campaign.
+
 ## Scientific decisions
 
 | Stage | Controller behavior |

@@ -170,6 +170,15 @@ def test_campaign_pauses_then_continues_and_audits_without_desktop(tmp_path, mon
     controller, store, roles = make(tmp_path, provider="browser")
     root = browser.directory(store)
     controller.literature_transport = metadata
+    writer_roles = []
+    responder = controller.backend.responder
+
+    def tracked(role, inputs):
+        if role == "paperorchestra_model":
+            writer_roles.append(inputs["upstream_role"])
+        return responder(role, inputs)
+
+    controller.backend.responder = tracked
     try:
         state = controller.run()
         assert state["outcome"] == "awaiting_browser_links" and state["status"] == "interrupted"
@@ -177,6 +186,20 @@ def test_campaign_pauses_then_continues_and_audits_without_desktop(tmp_path, mon
         path = pending(root)
         assert browser.request_data(path)["minimum"] == 2
         browser.submit(path, [ARXIV + IDS[0], ARXIV + IDS[1]])
+        # The next desktop pause belongs to outline-guided literature, before
+        # the independent ScholarPeer survey. A restart must reuse the outline.
+        first = ResearchController(
+            store, controller.config, controller.adapter, controller.backend, controller.runner,
+            budget=controller.budget, allow_network_literature=True, literature_transport=metadata,
+        )
+        state = first.run()
+        assert state["outcome"] == "awaiting_browser_links", state
+        assert roles.count("paperorchestra_model") == 1
+        path = pending(root)
+        data = browser.request_data(path)
+        assert data["queries"] == ["synthetic offset tests literature"]
+        assert data["minimum"] == 2
+        browser.submit(path, [ARXIV + "2401.81001", ARXIV + "2401.81002"])
         answered = []
 
         def answer(path, data):
@@ -203,6 +226,11 @@ def test_campaign_pauses_then_continues_and_audits_without_desktop(tmp_path, mon
         assert state["outcome"] == "development_improvement", state
         assert store.get("live_deadline") == deadline
         assert answered[0]["minimum"] == 30
+        assert writer_roles[:3] == ["outline", "literature_review", "section_writing"]
+        assert writer_roles.count("outline") == writer_roles.count("literature_review") == 1
+        plan = store.json(store.get("paperorchestra-literature/method/0/draft/0/manuscript"))
+        assert set(plan["papers"]) == {"arxiv:2401.81001", "arxiv:2401.81002"}
+        assert set(plan["papers"]) <= {s["id"] for s in resume.sources}
         assert len([r for r in roles if r.startswith("peer_")]) == 20
         assert store.json(store.get("paper/current_peer"))["search_provider"] == "browser"
         for path in root.iterdir():

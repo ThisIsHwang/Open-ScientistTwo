@@ -28,13 +28,15 @@ to, acceptance by, or affiliation with a conference.
 
 ## Bundled PaperOrchestra engine
 
-`src/scientisttwo/_vendor/paperorchestra/` contains the 17 unchanged files in
+`src/scientisttwo/_vendor/paperorchestra/` contains the 19 unchanged files in
 the adapter's hash-locked execution/template closure from the PaperOrchestra
 revision named above. Its Apache-2.0 `LICENSE`, copyright headers and provenance
 are included. The bundle excludes the upstream frontend, provider SDK clients,
 retrieval clients, plotting pipeline, examples, datasets and Git history. The
-Open-ScientistTwo adapter replaces model and PDF services and supplies frozen
-literature; these adaptations do not modify the vendored source files.
+Open-ScientistTwo adapter supplies model and PDF services. For new ScientistTwo
+drafts it runs the pinned HybridLiteratureAgent with the campaign's search
+provider and bibliography. Its model and search clients remain outside the
+bundle. All vendored source files retain their upstream bytes.
 
 The bundled `fancyhdr.sty` credits Piet van Oostrum and declares LPPL version 1
 or later. `natbib.sty` credits Patrick W. Daly and declares LPPL version 1 or

@@ -92,6 +92,8 @@ class ResearchPolicy(Record):
     # CLI manifests explicitly select PaperOrchestra; offline fixtures stay light.
     writer_backend: Literal["canonical", "paperorchestra"] = "canonical"
     paperorchestra_root: str | None = None
+    # Legacy and isolated exports have no controller search service.
+    paperorchestra_literature: Literal["frozen", "hybrid"] = "frozen"
     paperorchestra_reflections: int = Field(default=1, ge=1, le=3)
     paperorchestra_ensemble: int = Field(default=3, ge=1, le=3)
     paperorchestra_max_calls: int = Field(default=24, ge=1, le=120)
@@ -108,6 +110,8 @@ class ResearchPolicy(Record):
 
     @model_validator(mode="after")
     def pdf_contract(self):
+        if self.paperorchestra_literature == "hybrid" and self.profile != PAPER_PROFILE:
+            raise ValueError("Hybrid literature requires the ScientistTwo search profile")
         if self.writer_backend == "paperorchestra":
             if self.compiler_image is None:
                 raise ValueError("PaperOrchestra requires a pinned PDF image")
@@ -135,6 +139,7 @@ def profile_updates(name, *, problem: PaperProblem | None = None):
             "workflow": ResearchPolicy(
                 profile=name,
                 paper=problem,
+                paperorchestra_literature="hybrid",
                 seed_ideas=(problem.initial_count if problem else 2) + 4,
                 baseline_mode="reconstruct_from_sources",
                 max_ablation_plans=6,

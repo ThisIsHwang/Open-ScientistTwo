@@ -9,6 +9,9 @@ an interrupted Codex pilot after checking its saved work and remaining budget.
 The original project is [duyvuleo/Open-ScientistTwo](https://github.com/duyvuleo/Open-ScientistTwo).
 
 For a new research problem, use the [ScientistTwo Codex max profile](docs/scientisttwo.md).
+New drafts use PaperOrchestra's [HybridLiteratureAgent](docs/paperorchestra.md#literature-review-on-a-new-scientisttwo-draft)
+to search from the outline and write Introduction and Related Work before the
+remaining sections. The campaign controls discovery and model access.
 It separates initial evaluation from four evolutionary rounds, stops when no idea
 succeeds, tests component attribution and runs a search-grounded review cycle.
 The [2026 H100 shortlist](docs/h100-2026.ko.md) contains ten single-node research

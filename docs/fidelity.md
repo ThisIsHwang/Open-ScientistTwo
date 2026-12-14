@@ -37,11 +37,12 @@ unverified. See [validation status](validation.md).
 ## Pinned upstream dependencies
 
 - [PaperOrchestra](https://github.com/google-research/paper-orchestra/tree/ca1b3fa01c2970fc7cda32d16245db38d57b3f56),
-  revision `ca1b3fa01c2970fc7cda32d16245db38d57b3f56`: 17 hash-locked upstream
-  files are bundled for the adapted writing engine. Frozen literature, bounded
-  transport, and isolated PDF tools replace upstream services. The full frontend,
-  retrieval system, and plotting pipeline are not included; an external pinned
-  checkout is an optional override. See [third-party notices](../THIRD_PARTY_NOTICES.md).
+  revision `ca1b3fa01c2970fc7cda32d16245db38d57b3f56`: 19 hash-locked upstream
+  files include the literature agent and its prompt. Initial ScientistTwo drafts
+  use the controller's configured search provider and citation keys. Offline
+  exports keep their existing library. The adapter supplies model and PDF services.
+  The frontend, provider SDKs and plotting pipeline remain outside the bundle.
+  An external pinned checkout is an optional override. See [third-party notices](../THIRD_PARTY_NOTICES.md).
 - [MLAgentBench](https://github.com/snap-stanford/MLAgentBench/tree/5d71205cc20a8e95d43aa7cb7120e89ca3323e31),
   revision `5d71205cc20a8e95d43aa7cb7120e89ca3323e31`: benchmark references and
   adapted task preparation/evaluation. Task-specific changes are declared in the

@@ -102,7 +102,7 @@ def make(
     )
     workflow = changes.pop("workflow").model_dump()
     workflow.update(
-        writer_backend="paperorchestra", compiler_image=IMAGE, paperorchestra_max_calls=12
+        writer_backend="paperorchestra", compiler_image=IMAGE, paperorchestra_max_calls=13
     )
     values.update(
         **changes,
@@ -286,6 +286,7 @@ def test_cli_and_immutable_protocol(tmp_path, monkeypatch):
     cfg = LiveSpec.model_validate_json(output.read_text())
     assert cfg.provider.kind == "codex" and cfg.provider.reasoning_effort == "max"
     assert cfg.workflow.profile == PAPER_PROFILE and cfg.workflow.seed_ideas == 6
+    assert cfg.workflow.paperorchestra_literature == "hybrid"
     assert cfg.workflow.require_pdf and cfg.workflow.writer_backend == "paperorchestra"
     for name, value in [("search_rounds", 3), ("review_rounds", 0), ("mode", "smoke")]:
         with pytest.raises(ValidationError):
@@ -341,6 +342,20 @@ def test_scientisttwo_end_to_end(tmp_path):
     try:
         state = c.run()
         assert state["outcome"] == "development_improvement", state
+        attempt = next(store.root.glob("paperorchestra/*/attempt-0001"))
+        report = json.loads((attempt / "runtime-report.json").read_bytes())
+        assert report["stages"][:3] == [
+            "official_outline_agent", "official_hybrid_literature_agent", "official_section_writing_agent"
+        ]
+        assert report["completed_calls"] == 13
+        assert report["literature"]["cited"] == report["literature"]["registry"]
+        calls = [json.loads(p.read_bytes()) for p in sorted((attempt / "model_calls").glob("*.json"))]
+        assert [c["role"] for c in calls[:3]] == ["outline", "literature_review", "section_writing"]
+        assert "Verified fixture text" in calls[1]["prompt"]
+        assert "Scripted introduction" in calls[2]["prompt"]
+        assert "Scripted related work" in calls[2]["prompt"]
+        assert "No independently verified abstract" not in calls[2]["prompt"]
+        assert "Introduction here." not in calls[2]["prompt"]
         assert roles.count("peer_summary") == roles.count("peer_review") == 2
         assert roles.count("peer_novelty_answer") == 4 and roles.count("peer_other_answer") == 16
         assert roles.count("peer_expand") == 6
