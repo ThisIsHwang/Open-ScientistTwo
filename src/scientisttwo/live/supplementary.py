@@ -134,7 +134,9 @@ class SupplementaryPlans(Record):
 
 
 class PaperSupplementaryPlans(SupplementaryPlans):
-    plans: list[SupplementaryPlan | MultiFileSupplementaryPlan] = Field(max_length=3)
+    # Preserve the entire paper planner response when compiling executable tasks.
+    plans: list[SupplementaryPlan | MultiFileSupplementaryPlan]
+    unaddressed_concerns: list[ConcernDisposition]
 
 
 class SupplementaryDecision(Record):

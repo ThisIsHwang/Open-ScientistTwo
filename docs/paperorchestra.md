@@ -22,12 +22,14 @@ adds `booktabs` when necessary to support the table commands requested by the
 pinned section prompt. `template-compatibility.json` records the source and
 staged digests. The upstream template stays unchanged.
 
-The local campaign reserves an estimated 54 writer calls and one evidence
-binding call when deciding whether to start writing. A pass with many figures
-can exceed that estimate within the campaign's call, token and time budgets.
-For example, the nine-figure test uses 68 writer calls. Archived workflows with
-a fixed allowance retain it. New campaigns use three internal reviewers and
-allow up to three content refinements. PaperOrchestra's internal reviews guide editing. The independent
+The controller counts four known steps before starting a new draft (outline,
+literature synthesis, section writing and evidence binding). Revisions begin
+from the existing draft and count enhancement and binding. Figure generation,
+internal reviews and edits consume the shared budget as requested. This
+preflight estimate cannot guarantee completion. For example, the nine-figure
+test uses 68 writer calls. Archived workflows with a fixed allowance retain it.
+New campaigns use three internal reviewers and allow up to three content
+refinements. PaperOrchestra's internal reviews guide editing. The independent
 [ScholarPeer assessment](scientisttwo.md#review-evidence-and-stopping)
 provides the score that governs rebuttal. There is no additional editorial
 critic between writing and ScholarPeer.
@@ -103,7 +105,9 @@ manuscript correction uses the direct enhancer path below.
 
 ## Figures and revisions
 
-A live outline includes a nonempty `plotting_plan`. The pinned
+A live outline supplies a `plotting_plan` array. The outline agent decides
+which figures support the paper and may return an empty array. A revision may
+introduce the first figure or remove the last one. The pinned
 [plotting agent](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/agents/plotting_agent.py)
 uses the PaperBanana prompts for planning, styling, rendering, critique and
 captioning. The integration implements the service calls and allows up to
@@ -119,8 +123,10 @@ more revisions. Missing outputs block the manuscript handoff.
 
 - **Plots** use the [Codex workspace](scientisttwo.md#codex-workspace) to
   stage a Matplotlib program. The controller runs it in a network-disabled,
-  read-only worker with a temporary workspace. Each program must produce one
-  figure. The PDF image built below includes Matplotlib. An optional
+  read-only worker with a temporary workspace. Preview and execution take the
+  same first fenced Python block or the plain program. The worker saves the
+  current figure and fails if no figure exists. The PDF image built below
+  includes Matplotlib. An optional
   `--paperorchestra-plot-image` accepts a separate pinned image with `python`,
   Matplotlib and `timeout` installed. A failed rendering can return to the
   figure critic for a revised description and another attempt.

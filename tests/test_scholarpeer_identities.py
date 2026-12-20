@@ -43,7 +43,7 @@ def test_peer_collisions_keep_distinct_rebuttal_provenance(tmp_path, monkeypatch
         result = controller.run()
         assert result["outcome"] == "development_improvement", result
         assert controller.config.workflow.paperorchestra_max_calls is None
-        assert controller.writing_calls() == 55  # pre-outline estimate including binding
+        assert controller.writing_calls() == 4  # outline, literature, sections and binding
         assert controller.closing_calls() == controller.writing_calls() + 23
         assert {"writing_critic", "scientific_review", "meta"}.isdisjoint(roles)
         assert roles.count("paperorchestra_bindings") == 3

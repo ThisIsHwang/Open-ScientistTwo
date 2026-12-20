@@ -221,3 +221,19 @@ class SupplementaryDesigns(Record):
 
 class PaperSupplementaryDesigns(SupplementaryDesigns):
     plans: list[PaperSupplementaryDesign] = Field(max_length=3)
+
+
+class PaperSupplementaryTask(PaperSupplementaryDesign):
+    # Match the individual execution and diagnostic contracts before compilation.
+    concern_ids: list[str] = Field(min_length=1, max_length=32)
+    diagnostics: list[SupplementaryDiagnostic] = Field(min_length=1, max_length=8)
+
+
+class PaperSupplementaryBatch(PaperSupplementaryDesigns):
+    """§3.5 lets the planner choose N_t from the actual review."""
+
+    plans: list[PaperSupplementaryTask]
+
+
+def paper_supplementary_schema(workflow):
+    return PaperSupplementaryBatch if workflow.version == 2 else PaperSupplementaryDesigns

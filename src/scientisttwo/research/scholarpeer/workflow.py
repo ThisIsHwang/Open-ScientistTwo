@@ -552,10 +552,10 @@ def run_review(
     }
 
 
-def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal):
+def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal, workflow):
     """Bind each decision to the original report and the manuscript actually reviewed."""
     from ..audit import _agent, _observation
-    from ..contracts import PaperSupplementaryDesigns, RepeatHandoff
+    from ..contracts import PaperSupplementaryDesigns, RepeatHandoff, paper_supplementary_schema
     from ..paper import approved_screen, executed_proposal
     from ...live.supplementary import (
         PaperSupplementaryPlans,
@@ -592,7 +592,14 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
     ):
         raise IntegrityError("Rebuttal plan differs from the peer review")
     record = store.json(store.get("supplementary/" + key))
-    designs = PaperSupplementaryDesigns.model_validate(output)
+    schema = paper_supplementary_schema(workflow)
+    # Early v2 campaigns also used the three-task schema. Replay the exact
+    # contract in the hash-bound request, never a relaxed replacement.
+    if request["schema"] == PaperSupplementaryDesigns.model_json_schema():
+        schema = PaperSupplementaryDesigns
+    if request["schema"] != schema.model_json_schema():
+        raise IntegrityError("Rebuttal planner schema differs from the campaign protocol")
+    designs = schema.model_validate(output)
     plans = PaperSupplementaryPlans.model_validate(
         store.json(store.get("research-supplementary-plan/" + key))
     )
@@ -816,6 +823,7 @@ def verify_reviews(store, config):
             ref,
             bundle,
             rebuttal=review.score < 8 and round_id < config.review_rounds,
+            workflow=config.workflow,
         )
         previous[method, round_id] = review.score
     for (method, index), score in previous.items():

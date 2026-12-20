@@ -474,8 +474,10 @@ class ControllerTransport:
                     "Use only observed measurements. The controller runs the program in isolation.")
             if request.role == "outline" and getattr(self.controller.config.workflow, "paperorchestra_plotting", "supplied") == "paperbanana":
                 inputs["instruction"] += (
-                    " Include a non-empty plotting_plan of essential figures, using safe unique "
-                    "figure_id identifiers. Plan a diagram of the proposed method and plots of measured results where applicable.")
+                    " Determine which figures are essential to support the hypothesis using the "
+                    "method and experimental log. Return a plotting_plan array using unique "
+                    "figure_id identifiers starting with a letter and containing only letters, "
+                    "digits, underscores or hyphens.")
             if request.role == "literature_review":
                 inputs["instruction"] += (
                     " Fill only Introduction and Related Work, citing the supplied verified keys. "

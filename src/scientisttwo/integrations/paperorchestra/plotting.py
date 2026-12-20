@@ -15,6 +15,7 @@ from types import ModuleType
 
 from ...process import run_process
 from ...research import diagram
+from ...research.paper_tools import plot_source
 from ...store import IntegrityError, canonical, digest, file_digest
 from .runtime import SOURCE_HASHES, WriteupFailure, _Abort, _OutputAbort, _parse_json, _write_json
 
@@ -26,9 +27,11 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 with contextlib.redirect_stdout(sys.stderr):
+    plt.close('all')
+    plt.rcdefaults()
     exec(compile(sys.stdin.read(), '<plot>', 'exec'), {'__name__':'__main__'})
-    if len(plt.get_fignums()) != 1:
-        raise ValueError('Expected a single Matplotlib figure')
+    if not plt.get_fignums():
+        raise ValueError('Expected a Matplotlib figure')
     stream=io.BytesIO()
     plt.savefig(stream, format='png', bbox_inches='tight', dpi=300)
 sys.stdout.write(base64.b64encode(stream.getvalue()).decode())
@@ -38,9 +41,7 @@ sys.stdout.write(base64.b64encode(stream.getvalue()).decode())
 def render_plot(code, *, runtime, context, image, timeout, system_python=False, executor=run_process):
     if runtime not in ("docker", "podman") or not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
         raise ValueError("A pinned plotting image is required")
-    source = code.strip()
-    if source.startswith("\x60\x60\x60python") and source.endswith("\x60\x60\x60"):
-        source = source[9:-3].strip()
+    source = plot_source(code)
     if not 0 < len(source.encode()) <= 256_000:
         raise ValueError("Missing or oversized plot program")
     python = "/usr/bin/python3" if system_python else "python"
@@ -93,10 +94,10 @@ def prompts(root):
 
 
 def plans_for(outline, *, required=True):
-    plans = outline.get("plotting_plan")
-    if not plans and not required:
-        return []
-    if not isinstance(plans, list) or not plans:
+    # The outline prompt requests an array. The pinned PlottingAgent and
+    # SectionWritingAgent both support a paper with no essential figures.
+    plans = outline.get("plotting_plan", None if required else [])
+    if not isinstance(plans, list):
         raise WriteupFailure("Missing live PaperOrchestra plotting plan")
     identifiers = set()
     for plan in plans:
@@ -174,14 +175,14 @@ class Plotting:
         self.reference_sha256, self.previous = reference_sha256, previous
 
     def revision_instruction(self):
-        if not self.previous or not self.previous["plotting_plan"]:
+        if not self.previous:
             return ""
         return (
             "\n--- CURRENT FIGURE PLAN ---\n" + json.dumps(self.previous["plotting_plan"])
             + "\nPrevious captions: " + json.dumps({f["name"]: f["caption"] for f in self.previous["figures"]})
             + "\nThe figures will be rendered after your revision using the review and updated evidence. "
             "Omit plotting_plan from the JSON worklog to reuse the plan. To add, replace, modify or "
-            "remove figures, return a complete nonempty plotting_plan array in that worklog. Each "
+            "remove figures, return the complete plotting_plan array in that worklog. Each "
             "entry needs a unique safe figure_id beginning with a letter (letters, digits, underscore "
             "and hyphen only), title, objective, plot_type (plot or diagram), data_source (idea.md, "
             "experimental_log.md or both), and optional aspect_ratio. Specify the requested evidence "
@@ -271,13 +272,19 @@ class Plotting:
                          + "\n" + description + "\n" + raw_content + "\n" + figure_desc)
 
     def generate_figure_visuals(self, task_name, figure_description, aspect_ratio, **kwargs):
-        prompt = self.prompt(task_name, "VISUALIZER") + "\n" + figure_description
-        prompt += "\nAspect ratio " + aspect_ratio + ". Omit figure titles."
+        # The upstream visualizer passes aspect_ratio to the image service.
+        # Matplotlib uses the styled plot description's layout instead.
+        prompt = self.prompt(task_name, "VISUALIZER")
+        if task_name == "plot":
+            prompt += ("\nUse Python Matplotlib to generate a statistical plot based on the "
+                       "following detailed description: " + figure_description +
+                       "\nReturn only Python code. No show, savefig, shell, network or file access.")
+        else:
+            prompt += "\n" + figure_description + "\nAspect ratio " + aspect_ratio + ". Omit figure titles."
         info = {"kind": task_name, "description_sha256": digest(prompt.encode())}
         if task_name == "plot":
-            code = self.call("plot_code", prompt + "\nReturn only Python code creating exactly one "
-                             "Matplotlib figure. No show, savefig, shell, network or file access.")
-            info["program_sha256"] = digest(code.encode())
+            code = self.call("plot_code", prompt)
+            info["program_sha256"] = digest(plot_source(code).encode())
             try:
                 raw = self.render(code, self.runtime.remaining())
             except ValueError:

@@ -153,6 +153,13 @@ def extract_latex(text):
     return text.strip()
 
 
+def plot_source(text):
+    """Match PaperBanana's first fenced Python program or its plain-code fallback."""
+    _, opening, tail = text.partition("```python")
+    code, closing, _ = tail.partition("```")
+    return (code if opening and closing else text).strip()
+
+
 def public_source_documents(context):
     """Expose only adapter-declared public code. Never resolve names against a tree."""
     if not isinstance(context, dict):
@@ -322,8 +329,7 @@ class Workspace:
                     # Match the direct enhancer's compiler input byte for byte.
                     output += "\n"
             if self.inputs.get("upstream_role") == "plot_code":
-                output = output.partition("```python")[2].partition("```")[0] if "```python" in output else output
-                changes["plot.py"] = output.strip()
+                changes["plot.py"] = plot_source(output)
             else:
                 changes["@revision"] = output
         checks = []

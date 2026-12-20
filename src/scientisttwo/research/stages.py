@@ -85,18 +85,20 @@ class ResearchStages(PaperStages, DiagnosticStages):
                  "source_tree_ref": trial["result"].get("source_tree_ref")}
                 for trial in self.trials]
     def closing_calls(self):
-        # A manuscript pass (including its configured writing refinements), an
-        # independent scientific review, and meta-review. Conditional rebuttals
-        # and editorial loops remain bounded separately, never promised here.
+        # Include the fixed writing steps, independent review, integrity
+        # checks and meta-review. Optional work is charged on dispatch.
         return self.writing_calls() + (CALLS + 3 if self.paper_mode else 2)
 
-    def writing_calls(self):
+    def writing_calls(self, *, revision=False):
         if self.paper_mode:
-            # §3.5 routes one PaperOrchestra pass directly to ScholarPeer.
-            # The evidence binding is separate from the upstream writer calls.
-            # Keep the previous 54-call allowance as an admission estimate.
-            # The outline (and thus the number of figures) is not available yet.
-            return (self.config.workflow.paperorchestra_max_calls or 54) + 1
+            limit = self.config.workflow.paperorchestra_max_calls
+            if limit is not None:
+                return limit + 1  # Archived fixed allowance and evidence binding.
+            # Only reserve known work. An initial draft needs the outline,
+            # literature synthesis and section writer. A revision starts from
+            # the existing draft. Both bind their evidence once. Figures and
+            # inner edits draw on the campaign ledger as they are requested.
+            return (1 if revision else 3) + 1
         if self.config.workflow.writer_backend == "paperorchestra":
             # Every inner upstream call, binding response and independent writing
             # critic consumes the same campaign ledger and admission allowance.
@@ -614,14 +616,14 @@ class ResearchStages(PaperStages, DiagnosticStages):
         return decision.action == "ChangeMethod"
 
     def research_supplementary_plans(self, key, best, inputs, seeds, metrics):
-        from .contracts import PaperSupplementaryDesigns, RepeatHandoff, SupplementaryDesigns
+        from .contracts import RepeatHandoff, SupplementaryDesigns, paper_supplementary_schema
         from ..live.supplementary import (
             Concern, MultiFileSupplementaryPlan, PaperSupplementaryPlans,
             SupplementaryPlan, SupplementaryPlans, negotiate,
         )
         original = Candidate.model_validate(best["candidate"])
         concerns = [Concern.model_validate(c) for c in inputs["concerns"]]
-        design_type = PaperSupplementaryDesigns if self.paper_mode else SupplementaryDesigns
+        design_type = paper_supplementary_schema(self.config.workflow) if self.paper_mode else SupplementaryDesigns
         plans_type = PaperSupplementaryPlans if self.paper_mode else SupplementaryPlans
         if self.paper_mode:
             parent = self.parent_input(best)[3]
@@ -643,6 +645,12 @@ class ResearchStages(PaperStages, DiagnosticStages):
             inputs["action_contract"].update(
                 allow_multiple_files_per_component=True, editable_existing_files=sorted(editable)
             )
+            if self.config.workflow.version == 2:
+                inputs["instruction"] += (
+                    " Choose the number of tasks needed for this review. Split large groups "
+                    "across plans or dispositions to fit the per-item identifier and diagnostic "
+                    "limits. Reusing the same matched run does not add independent repetitions."
+                )
 
         def compile_plan(plan):
             paths = plan.change_plan.changed_files if plan.change_plan else []
@@ -733,8 +741,8 @@ class ResearchStages(PaperStages, DiagnosticStages):
         from .reviews import WritingCriticReview, validate_review_references
         from .compiler import IsolatedCompiler
         from .writer_comparisons import include_phase_baselines, register_writer_comparisons
-        self.admit_block(attempt_key + "/writing", model_calls=self.writing_calls(),
-                         closing=True)
+        self.admit_block(attempt_key + "/writing", model_calls=self.writing_calls(
+            revision=manuscript_revision is not None), closing=True)
         from .manuscript import paper_comparison_context
         # Older frozen writer campaigns omitted the publication when a local
         # full reference had also been executed for relative guardrails.

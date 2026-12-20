@@ -1,5 +1,6 @@
 """Exercise the pinned PaperOrchestra figure agent offline, including controller replay."""
 
+import base64
 import json
 from pathlib import Path
 import struct
@@ -12,6 +13,7 @@ from scientisttwo.integrations.paperorchestra.manuscript_binding import verify_b
 from scientisttwo.integrations.paperorchestra.runtime import (
     RuntimeConfig, ScriptedTransport, _Abort, _Runtime, bundled_upstream_root,
 )
+from scientisttwo.process import ProcessResult
 from scientisttwo.research import diagram, paper_tools
 from scientisttwo.store import IntegrityError, canonical, digest
 
@@ -81,7 +83,8 @@ def test_both_figure_types_receive_separate_evidence_and_approved_images(stage, 
     assert "method-sentinel" in requests[0].prompt and "measurement-sentinel" not in requests[0].prompt
     assert "measurement-sentinel" in requests[1].prompt and "method-sentinel" not in requests[1].prompt
     assert "Diagram style" in requests[4].prompt and "4:3" in requests[4].prompt
-    assert "Plot style" in requests[5].prompt and "16:9" in requests[5].prompt
+    assert "Plot style" in requests[5].prompt
+    assert "Aspect ratio" not in requests[5].prompt and "Omit figure titles" not in requests[5].prompt
     framework, results = report["figures"]
     assert framework["renders"][0]["tool"] == diagram.MODEL_TOOL
     assert results["renders"][0]["program_sha256"] == digest(b"program")
@@ -94,6 +97,37 @@ def test_both_figure_types_receive_separate_evidence_and_approved_images(stage, 
         for request in requests[6 + i::2]:
             assert [m.sha256 for m in request.media] == [digest(raw)]
     plotting.verify_figures(report, INCLUDES, writeup)
+
+
+def test_preview_and_isolated_plot_worker_use_same_first_python_block(stage, tmp_path):
+    program = "import matplotlib.pyplot as plt\nplt.figure()\nplt.figure()\nplt.plot([1, 2])"
+    answer = f"Explanation\n```python\n{program}\n```\nAlternative\n```python\nother()\n```"
+    inputs = {"upstream_role": "plot_code", "prompt": "Draw the recorded measurements."}
+    (tmp_path / "workspace.json").write_bytes(paper_tools.encode({
+        "inputs": inputs, "schema": bridge.PaperOrchestraResponse.model_json_schema(),
+    }))
+    workspace = paper_tools.Workspace(tmp_path)
+    workspace.call("read_file", {"path": "@prompt"})
+    workspace.call("stage_artifact", {"output": answer})
+    staged = workspace.call("read_file", {"path": "@staged/plot.py"})["text"]
+    assert staged == program
+
+    def executor(argv, timeout, *, stdin, **kwargs):
+        # Capture the isolated execution request. Do not run generated programs here.
+        assert stdin == staged and "--network=none" in argv and "--read-only" in argv
+        worker = argv[-1]
+        assert "if not plt.get_fignums()" in worker and worker.count("plt.savefig(") == 1
+        return ProcessResult(0, base64.b64encode(png(3)).decode(), "", 0.01)
+
+    def render(code, timeout):
+        return plotting.render_plot(code, runtime="docker", context=None, image=IMAGE,
+                                    timeout=timeout, executor=executor)
+
+    report, requests = stage([PLOT], ["layout", "style", answer, APPROVAL, "caption"], render=render)
+    item = report["figures"][0]["renders"][0]
+    assert item["sha256"] == digest(png(3))
+    assert item["program_sha256"] == digest(program.encode())
+    assert item["description_sha256"] == digest(requests[2].prompt.encode())
 
 
 def test_three_critiques_regenerate_three_times_then_caption_last_success(stage):
@@ -175,13 +209,21 @@ def test_figure_failures_do_not_publish_partial_artifacts(stage, tmp_path, failu
 
 
 @pytest.mark.parametrize("plan", [
-    [], [dict(PLOT, figure_id="../escape")], [dict(PLOT, figure_id="/etc/example")],
+    None, {}, [dict(PLOT, figure_id="../escape")], [dict(PLOT, figure_id="/etc/example")],
     [PLOT, dict(PLOT, figure_id="RESULTS")], [dict(PLOT, plot_type="custom")],
     [dict(PLOT, data_source="../experimental_log.md")],
 ])
 def test_bad_or_ambiguous_plans_are_rejected(plan):
     with pytest.raises(ValueError, match="plotting plan|figure plan"):
         plotting.plans_for({"plotting_plan": plan})
+
+
+def test_explicit_empty_plan_is_valid_for_live_outline(stage):
+    assert plotting.plans_for({"plotting_plan": []}, required=True) == []
+    with pytest.raises(ValueError, match="plotting plan"):
+        plotting.plans_for({}, required=True)
+    report, requests = stage([], [])
+    assert report["plotting_plan"] == report["figures"] == requests == []
 
 
 @pytest.mark.parametrize("problem", ["omitted", "comment", "traversal", "name", "changed", "missing", "symlink"])
@@ -374,6 +416,48 @@ def paper_writing(writing):
     workflow.profile, workflow.paper = PAPER_PROFILE, PROBLEM
     store.set("paper/current_attribution", store.put_json({}))
     return writing
+
+
+@pytest.mark.parametrize("add_first", [True, False])
+def test_outline_can_defer_first_figure_and_enhancer_can_remove_last(paper_writing, monkeypatch, add_first):
+    controller, write, calls, _ = paper_writing
+    store = controller.store
+    original = bridge.fixture_model_response
+    initial, revised = ([], [PLOT]) if add_first else ([PLOT], [])
+
+    def respond(request):
+        text = original(request)["output"]
+        role = request["upstream_role"]
+        if role == "outline":
+            assert "non-empty plotting_plan" not in request["instruction"]
+            assert "Plan a diagram" not in request["instruction"]
+            assert "which figures are essential" in request["prompt"]
+            text = json.dumps(dict(json.loads(text), plotting_plan=initial))
+        elif role in ("section_writing", "content_refinement"):
+            active = initial
+            if request.get("paper_draft_enhancement"):
+                assert "--- CURRENT FIGURE PLAN ---" in request["prompt"]
+                assert "nonempty plotting_plan" not in request["prompt"]
+                active = revised
+                text = text.replace('{"synthetic":true', '{"plotting_plan":' + json.dumps(active) + ',"synthetic":true')
+            include = "\\includegraphics{figures/results.png}\n"
+            text = text.replace(INCLUDES, "").replace(include, "")
+            if active:
+                text = text.replace(r"\end{document}", include + r"\end{document}")
+        return {"output": text}
+
+    monkeypatch.setattr(bridge, "fixture_model_response", respond)
+    draft = write()
+    updated = write(draft)
+    for result, plan in ((draft, initial), (updated, revised)):
+        report = store.json(result.evidence_ref)
+        assert report["plotting"]["plotting_plan"] == plan
+        assert sorted(result.rendered.figure_refs) == [p["figure_id"] for p in plan]
+        assert ("figures/results.png" in store.read(result.rendered.latex_ref).decode()) == bool(plan)
+        verify_bound_manifest(store, store.json(result.rendered.manifest_ref), expected_image_digest=IMAGE)
+    assert sum(c["upstream_role"] == "plot_code" for c in calls) == 1
+    assert not any(c["upstream_role"] == "diagram_render" for c in calls)
+    assert len(bridge.verify_writer_tool_routes(store)) == len(calls)
 
 
 def test_enhancer_workspace_matches_parent_compiler_and_worklog(paper_writing, monkeypatch, tmp_path):

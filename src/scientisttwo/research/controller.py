@@ -494,6 +494,15 @@ class ResearchController(ResearchStages):
                     "phase": observation.phase, "seeds": list(seeds)}
 
         subset = result.phase == "subset"
+        guardrail = {}
+        if (self.paper_mode and self.config.workflow.version == 2 and not subset
+                and purpose == "candidate_search" and reference is not None):
+            # Table 1 compares with the publication. A paired full execution
+            # only checks relative constraints and has a separate protocol.
+            guardrail["guardrail_reference"] = {
+                "observation_id": reference.id, "protocol": protocol(reference),
+            }
+            reference = None
         if reference is None:
             if not self.paper_mode or subset:
                 raise IntegrityError("Missing local critic reference")
@@ -508,6 +517,7 @@ class ResearchController(ResearchStages):
         return {
             "schema_version": "scientisttwo-critic-stage-v1", "current_phase": result.phase,
             "evaluation_purpose": purpose, "reference_role": reference_role,
+            **guardrail,
             "candidate_observation_id": result.id, "reference_observation_id": reference.id if reference else None,
             "candidate_protocol": protocol(result), "reference_protocol": protocol(reference) if reference else {
                 "status": "published_only", "source": self.config.workflow.paper.url,
@@ -520,6 +530,7 @@ class ResearchController(ResearchStages):
                 "certifies_mechanism": False, "certifies_final_test_performance": False},
             "required_current_evidence": ["valid_execution_and_trusted_metrics",
                 "matched_current_phase_protocol" if reference else "comparability_to_published_task_and_metric",
+                *(["matched_guardrail_protocol"] if guardrail else []),
                 "declared_current_stage_seeds", "hard_constraints_and_guardrails", "numerical_improvement",
                 "no_unsupported_assertions_presented_as_established_findings"],
             "deferred_evidence": deferred, "missing_deferred_evidence_alone_requires_rejection": False,
@@ -1002,8 +1013,13 @@ class ResearchController(ResearchStages):
                 * sum(item.kind in {"classification", "regression_residuals"} for item in decision.plan.diagnostics)
                 for _, decision in accepted
             )
-            screens = len(operation_keys) if self.paper_mode else 0
-            self.admit_block(key + "/execution", model_calls=6 + screens,
+            # The paper planner and coders have already run. At most one
+            # specification check remains per distinct arm, including shared
+            # matched runs. The next manuscript pass has its own admission.
+            calls = 6
+            if self.paper_mode:
+                calls = len(operation_keys) + (6 if self.config.workflow.version == 1 else 0)
+            self.admit_block(key + "/execution", model_calls=calls,
                              experiments=pending + scoring_operations, closing=True)
         if used + pending > self.config.max_experiments:
             raise LiveBudgetExhausted("Insufficient experiment operations for the exact supplementary block; no substitute dispatched")
@@ -1529,6 +1545,8 @@ class ResearchController(ResearchStages):
                     "ablation_reference": "selected_full_observation",
                     "engineering": "hypothesis_and_code",
                     "full_set_handoff": "scaling_only",
+                    **({"promotion_reference": "subset_local_full_published"}
+                       if self.config.workflow.version == 2 else {}),
                     "search_repair_scope": "implementation_and_full_handoff",
                     "full_set_refinement": "single_engineer_result_comparison",
                     "assumptions": ["Initial count is configurable", "k=0 precedes four evolution rounds",
@@ -1563,7 +1581,9 @@ class ResearchController(ResearchStages):
                         "sources": self.sources,
                         "previous": limitations.model_dump() if limitations else None,
                         **history,
-                        **({"objective": "Expand the cumulative set with missing actionable weaknesses "
+                        **({"instruction": "Extract actionable limitations of the original method. "
+                                           "Leave hypothesis generation to the subsequent seed stage.",
+                            "objective": "Expand the cumulative set with missing actionable weaknesses "
                             "of the original method. Retain supported prior findings and resolve verifier feedback."}
                             if self.paper_mode else {}),
                     },

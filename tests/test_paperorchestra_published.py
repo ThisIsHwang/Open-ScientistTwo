@@ -230,7 +230,16 @@ def test_full_guardrails_preserve_the_publication_through_writing_and_audit(tmp_
         assert ledger["entries"][target["selected_full_id"]]["observation_id"] == selected["id"]
         alignment = store.json(store.get("request/" + proof["alignment_key"]))["inputs"]
         assert alignment["published_target"] == target
-        comparison = store.json(store.get("request/" + selected["id"] + "/critic"))["inputs"]["comparison"]
+        critic = store.json(store.get("request/" + selected["id"] + "/critic"))["inputs"]
+        stage = critic["stage_contract"]
+        assert stage["reference_role"] == "published_full_set"
+        assert stage["reference_protocol"]["paired"] is False
+        assert stage["reference_observation_id"] is None
+        guard = stage["guardrail_reference"]
+        assert guard["observation_id"] == controller.baselines["full"].id
+        assert guard["protocol"]["hash"] == controller.baselines["full"].protocol_hash
+        assert "matched_guardrail_protocol" in stage["required_current_evidence"]
+        comparison = critic["comparison"]
         assert comparison["delta"] == pytest.approx(0.70 - selected["value"])
         assert comparison["reproduced_delta"] == pytest.approx(1.0 - selected["value"])
         report = verify_paper(store, controller.config)[0]

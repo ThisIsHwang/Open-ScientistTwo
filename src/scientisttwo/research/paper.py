@@ -384,8 +384,8 @@ class PaperStages:
         }
 
     def paper_ablation(self, key, best, controls):
-        """Only successful, matched, accepted removals can support attribution."""
-        measured = {}
+        """A compliant diagnostic can motivate refinement but cannot support attribution."""
+        measured, diagnostics = {}, {}
         matched = ablation_reference(self.store, self.config, best)
         if controls:
             if all(c.status != "success" for c in controls):
@@ -395,15 +395,19 @@ class PaperStages:
                 ref = self.store.get(f"ablation-design/{key}/{index}")
                 design = self.store.json(ref)
                 if (
-                    design["review"]["decision"] != "Accept"
-                    or design["review"].get("confounds")
-                    or design["plan"].get("known_confounds")
-                    or control.status != "success"
+                    control.status != "success"
                     or control.phase != "full"
                     or matched.protocol_hash != control.protocol_hash
                     or matched.protocol_ref != control.protocol_ref
                     or not approved_screen(self.store, control)
                 ):
+                    continue
+                review = design["review"]
+                if self.config.workflow.version == 2 and review["decision"] == "DiagnosticOnly":
+                    diagnostics[control.id] = review
+                    continue
+                if (review["decision"] != "Accept" or review.get("confounds")
+                        or design["plan"].get("known_confounds")):
                     continue
                 spec = self.config.development
                 reference, removed = (observation_metrics(spec, v) for v in (matched, control))
@@ -417,7 +421,7 @@ class PaperStages:
                     "removal_loss": losses[spec.metric],
                     "removal_loss_by_metric": losses,
                 }
-        if not measured:
+        if not measured and not diagnostics:
             raise UnsupportedContribution("No valid matched component removal was measured")
         valid = {k: v for k, v in measured.items() if v["removal_loss"] > 0}
 
@@ -439,6 +443,10 @@ class PaperStages:
                 "candidate": best,
                 "measured_controls": measured,
                 "eligible_controls": valid,
+                **({"diagnostic_controls": diagnostics,
+                    "diagnostic_policy": "Use these confounded comparisons only to identify weaknesses "
+                        "and guide Refine. Never cite them as supporting IDs or proof of a gain. "
+                        "Without eligible controls choose Refine or Reject."} if diagnostics else {}),
                 "interpretation": (
                     "Compare the control observations against candidate.result, the selected "
                     "full-set measurement reused under the same protocol and seeds. "
@@ -458,6 +466,7 @@ class PaperStages:
                 "critic_key": key + "/critique",
                 "measured_controls": measured,
                 "eligible_controls": valid,
+                **({"diagnostic_controls": diagnostics} if diagnostics else {}),
                 "judgment": critique.model_dump(),
             },
             "mechanism-attribution",

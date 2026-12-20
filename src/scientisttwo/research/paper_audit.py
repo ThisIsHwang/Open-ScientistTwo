@@ -335,6 +335,10 @@ def _verify_search(store, config):
     winners = set()
     protocol = store.json(store.get("paper/protocol"))
     distinct = protocol.get("idea_pool") == "distinct_hypotheses"
+    reference_policy = protocol.get("promotion_reference")
+    require(reference_policy in (None, "subset_local_full_published"), "unknown promotion reference")
+    if reference_policy:
+        measured = store.json(store.get("paper/baseline"))["reproduced"]
     if config.workflow.version == 2:
         require(distinct, "missing idea set policy")
     engineered = protocol.get("engineering") == "hypothesis_and_code"
@@ -372,6 +376,27 @@ def _verify_search(store, config):
         offered.append(key)
         request, critique = _agent(store, key + "/critic")
         inputs = request["inputs"]
+        if reference_policy:
+            stage = inputs["stage_contract"]
+            local = measured.get(phase)
+            guard = stage.get("guardrail_reference")
+            if phase == "subset":
+                require(local and stage["reference_role"] == "baseline"
+                        and stage["reference_observation_id"] == local["id"]
+                        and stage["reference_protocol"]["hash"] == local["protocol_hash"]
+                        and guard is None, "wrong subset reference: " + key)
+            else:
+                require(stage["reference_role"] == "published_full_set"
+                        and stage["reference_observation_id"] is None
+                        and stage["reference_protocol"] == {
+                            "status": "published_only", "source": problem.url,
+                            "table": problem.table, "paired": False,
+                        }, "wrong publication reference: " + key)
+                require((guard is None and local is None) or (
+                    guard and local and guard["observation_id"] == local["id"]
+                    and guard["protocol"]["hash"] == local["protocol_hash"]
+                    and "matched_guardrail_protocol" in stage["required_current_evidence"]
+                ), "wrong relative guardrail reference: " + key)
         expected = critique["decision"]
         if expected == "Good" and not inputs["comparison"]["improved"]:
             expected = "Bad"
@@ -679,7 +704,7 @@ def _verify_ablation_reference(store, config, stage, incumbent):
                 and block.get("required_model_calls") == calls and block.get("required_experiments") == runs,
                 "ablation admission differs from the executable plans",
             )
-    controls = []
+    controls, diagnostics = [], {}
     for index, plan in enumerate(plans):
         if plan.design_review.decision == "Reject":
             continue
@@ -697,7 +722,20 @@ def _verify_ablation_reference(store, config, stage, incumbent):
         )
         if record["review"]["decision"] != "Reject":
             controls.append(record["control"])
-    return controls
+        if (config.workflow.version == 2 and control.status == "success"
+                and record["review"]["decision"] == "DiagnosticOnly"):
+            screen = approved_screen(store, control)
+            check, finding = _agent(store, control.id + "/rules")
+            require(
+                screen and screen == record["execution_review_ref"]
+                and check["role"] == "paper_rules" and check["inputs"]["result"] == record["control"]
+                and store.json(screen)["decision"] == finding
+                and finding["control_review"]["decision"] != "Reject"
+                and store.json(store.get("ablation-design/" + key))["review"] == record["review"],
+                "diagnostic ablation lacks an approved execution",
+            )
+            diagnostics[control.id] = record["review"]
+    return controls, diagnostics
 
 
 def _verify_full_set_refinements(store, config, outcome):
@@ -713,10 +751,12 @@ def _verify_full_set_refinements(store, config, outcome):
         prefix = f"method/{method}"
         for cycle in range(config.ablation_refinements + 1):
             stage = f"{prefix}/ablation/{cycle}"
+            diagnostics = {}
             if reuse:
-                controls = _verify_ablation_reference(store, config, stage, incumbent)
+                controls, diagnostics = _verify_ablation_reference(store, config, stage, incumbent)
             ref = store.get("paper/attribution/" + stage)
             if not ref:
+                require(not diagnostics, "missing review of diagnostic ablations")
                 supported = False
                 break
             request, critique = _agent(store, stage + "/critique")
@@ -727,6 +767,17 @@ def _verify_full_set_refinements(store, config, outcome):
                 and (not reuse or request["inputs"]["observations"] == controls),
                 "ablation critique used a different incumbent",
             )
+            if config.workflow.version == 2:
+                inputs = request["inputs"]
+                require(
+                    inputs.get("diagnostic_controls", {}) == record.get("diagnostic_controls", {}) == diagnostics
+                    and inputs["measured_controls"] == record["measured_controls"]
+                    and inputs["eligible_controls"] == record["eligible_controls"]
+                    and not diagnostics.keys() & (inputs["measured_controls"].keys()
+                                                  | inputs["eligible_controls"].keys())
+                    and set(critique["supporting_control_ids"]) <= inputs["eligible_controls"].keys(),
+                    "diagnostic controls changed or were used for attribution",
+                )
             supported = critique["decision"] != "Reject" and bool(critique["supporting_control_ids"])
             if critique["decision"] != "Refine" or cycle == config.ablation_refinements:
                 break

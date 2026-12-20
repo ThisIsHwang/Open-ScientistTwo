@@ -193,6 +193,60 @@ def test_nonpositive_removal_can_trigger_one_refinement_but_never_supports_it(pa
     assert not store.get("research_manuscript") and not store.get("live_frozen")
 
 
+def test_diagnostic_control_can_motivate_refinement_but_only_clean_recheck_supports_it(paper):
+    controller, store, roles = paper
+    scripted = controller.backend.responder
+
+    def respond(role, inputs):
+        value = scripted(role, inputs)
+        if role == "selection_review":
+            value["selected_id"] = inputs["eligible_ids"][0]
+        if role == "paper_rules" and inputs["purpose"] == "ablation" and "paper_attribution" not in roles:
+            value["control_review"].update(
+                decision="DiagnosticOnly", reason="Training changed", confounds=["Extra compute"]
+            )
+        if role == "paper_attribution" and roles.count(role) == 1:
+            assert not inputs["eligible_controls"] and not inputs["measured_controls"]
+            diagnostic, = inputs["diagnostic_controls"].values()
+            assert diagnostic["confounds"] == ["Extra compute"]
+            value.update(decision="Refine", reason="Hold compute fixed")
+        return value
+
+    controller.backend.responder = respond
+    state = controller.run()
+    assert state["outcome"] == "development_improvement", state
+    assert roles.count("full_set_engineer") == roles.count("result_comparison") == 1
+    assert roles.count("paper_attribution") == 2
+    final = store.json(store.get("paper/current_attribution"))
+    assert final["judgment"]["supporting_control_ids"] == ["method/0/ablation/1/0/control"]
+    assert verify_paper(store, controller.config)
+    key = "paper/attribution/method/0/ablation/0"
+    first = store.json(store.get(key))
+    store.set(key, store.put_json(dict(first, diagnostic_controls={})))
+    with pytest.raises(IntegrityError, match="diagnostic controls"):
+        verify_paper(store, controller.config)
+
+
+def test_diagnostic_control_cannot_support_a_contribution(paper):
+    controller, store, roles = paper
+    scripted = controller.backend.responder
+
+    def respond(role, inputs):
+        value = scripted(role, inputs)
+        if role == "ablation_planner":
+            value["plans"][0]["known_confounds"] = ["Extra training"]
+        if role == "paper_attribution":
+            assert inputs["diagnostic_controls"] and not inputs["eligible_controls"]
+            value.update(decision="Good", supporting_control_ids=list(inputs["diagnostic_controls"]))
+        return value
+
+    controller.backend.responder = respond
+    state = controller.run()
+    assert state["outcome"] == "invalid_agent_output", state
+    assert "paper_attribution" in roles and "full_set_engineer" not in roles
+    assert not store.get("paper/current_attribution") and not store.get("research_manuscript")
+
+
 def test_invalid_ablation_cannot_trigger_refinement(paper):
     controller, _, roles = paper
     scripted = controller.backend.responder
