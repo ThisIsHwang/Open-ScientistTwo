@@ -442,6 +442,64 @@ def run_review(key, problem, manuscript, tex, search, ask, validate_review, bund
     }
 
 
+def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal):
+    """Bind each decision to the original report and the manuscript actually reviewed."""
+    from ..audit import _agent, _observation
+    from ..contracts import RepeatHandoff
+    from ...live.supplementary import SupplementaryNegotiation
+
+    if not rebuttal:
+        request, _ = _agent(store, f"method/{method}/meta")
+        sent = request["inputs"]
+        manuscript = sent.get("authoritative_manuscript", {})
+        if (
+            request["role"] != "paper_meta"
+            or sent.get("scholarpeer_ref") != ref
+            or sent.get("review") != trace["review"]
+            or sent.get("manuscript") != store.json(bundle["manuscript_ref"])
+            or manuscript.get("latex_ref") != bundle["latex_ref"]
+            or manuscript.get("latex") != store.read(bundle["latex_ref"]).decode()
+            or manuscript.get("pdf_ref") != bundle["pdf_ref"]
+        ):
+            raise IntegrityError("Meta-review differs from the reviewed paper and verdict")
+        return
+
+    key = f"method/{method}/rebuttal/{index}"
+    request, _ = _agent(store, key + "/plans")
+    feedback = request["inputs"]["feedback"]
+    if (
+        request["role"] != "rebuttal_planner"
+        or feedback.get("scholarpeer_ref") != ref
+        or feedback.get("scientific_review") != trace["review"]
+    ):
+        raise IntegrityError("Rebuttal plan differs from the peer review")
+    record = store.json(store.get("supplementary/" + key))
+    negotiation = SupplementaryNegotiation.model_validate(record["negotiation"])
+    for i, decision in enumerate(negotiation.decisions):
+        plan = decision.plan
+        if decision.status != "accepted" or plan.execution_kind != "repeat":
+            continue
+        request, output = _agent(store, f"{key}/{i}/code")
+        sent = request["inputs"]
+        handoff = RepeatHandoff.model_validate(output)
+        run = _observation(store, f"{key}/matched/{plan.seed_count}")
+        source = store.json(run.source_tree_ref)
+        parent = store.json(handoff.parent_source_ref)
+        if (
+            request["role"] != "rebuttal_coder"
+            or sent["supplementary_plan"]["id"] != plan.id
+            or sent["supplementary_plan"]["execution_kind"] != "repeat"
+            or sent["accepted_seeds"] != decision.accepted_seeds
+            or not handoff.matches(sent["parent"], decision.accepted_seeds)
+            or run.status != "success"
+            or run.phase != "rebuttal"
+            or store.json(run.protocol_ref)["seeds"] != handoff.seeds
+            or source["command"] != handoff.command
+            or source["bundle_ref"] != parent["bundle_ref"]
+        ):
+            raise IntegrityError("Rebuttal repeat differs from its coding handoff")
+
+
 def verify_reviews(store, config):
     """Replay prompt binding and all searches using committed receipts only."""
     from ..audit import _agent, _metadata
@@ -527,6 +585,10 @@ def verify_reviews(store, config):
         method, round_id = map(int, match.groups())
         if round_id and previous.get((method, round_id - 1), 10) >= 8:
             raise IntegrityError("Invalid ScholarPeer rebuttal order")
+        _verify_review_handoff(
+            store, method, round_id, trace, ref, bundle,
+            rebuttal=review.score < 8 and round_id < config.review_rounds,
+        )
         previous[method, round_id] = review.score
     for (method, index), score in previous.items():
         if score < 8 and index < config.review_rounds and (method, index + 1) not in previous:

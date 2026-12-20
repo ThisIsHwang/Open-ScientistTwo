@@ -772,13 +772,13 @@ class ResearchController(ResearchStages):
                  "executions": record["executions"], "coverage": record["coverage"]}
                 for key, record in self.supplementary_records.items()]
 
-    def paper_rebuttal_feedback(self, key, draft, review):
-        """Bind the complete structured ScholarPeer verdict to the draft being revised."""
+    def paper_peer_feedback(self, key, draft, review, *, purpose):
+        """Bind the complete structured ScholarPeer verdict to its reviewed draft."""
         from .scholarpeer.workflow import Review, _convert
 
         peer_ref = self.store.get("paper/peer/" + key)
         if not peer_ref or self.store.get("paper/current_peer") != peer_ref:
-            raise IntegrityError("Missing current ScholarPeer report for rebuttal")
+            raise IntegrityError(f"Missing current ScholarPeer report for {purpose}")
         report = self.store.json(peer_ref)
         full = Review.model_validate(report["review"])
         if (report["key"] != key
@@ -788,17 +788,18 @@ class ResearchController(ResearchStages):
                 or self.store.get("research_review/" + key) != review.review_ref
                 or _convert(full).model_dump() != self.store.json(review.review_ref)
                 or full.score != review.score):
-            raise IntegrityError("ScholarPeer rebuttal feedback differs from the reviewed draft")
+            raise IntegrityError(f"ScholarPeer {purpose} feedback differs from the reviewed draft")
         return {"scholarpeer_ref": peer_ref, "scientific_review": full.model_dump()}
 
     def supplementary_controls(self, key, best, feedback):
         original = Candidate.model_validate(best["candidate"])
-        concerns = normalize_concerns(key, feedback["concerns"])
         if self.research_enabled and feedback.get("review_ref"):
             from ..live.supplementary import Concern
             review = self.store.json(feedback["review_ref"])
             concerns = [Concern(id=c["id"], review_key=key, text=c["text"])
                         for c in review["concerns"] if c["resolution"] != "resolved"]
+        else:
+            concerns = normalize_concerns(key, feedback["concerns"])
         seeds = self.fresh_supplementary_seeds(key)
         metrics = list(metric_specs(self.config.development))
         negotiation_options = ({"supported_diagnostics": self.research_diagnostic_capabilities()}
@@ -1007,12 +1008,14 @@ class ResearchController(ResearchStages):
         self.store.set("live_review", self.store.put_json(review, "live-review"))
         return review
 
-    def meta_review(self, key, draft, review, evidence):
+    def meta_review(self, key, draft, review, evidence, *, peer_key=None):
         self.transition(key, "meta", "Meta-review the method and manuscript")
         if self.paper_mode:
+            peer = self.paper_peer_feedback(peer_key, draft, review, purpose="meta-review")
             verdict = self.ask(key, "paper_meta", {
                 "manuscript": self.store.json(draft.manuscript_ref),
-                "review": self.store.json(review.review_ref),
+                "review": peer["scientific_review"],
+                "scholarpeer_ref": peer["scholarpeer_ref"],
                 **self.authoritative_writer_context(self.store.json(self.store.get("research_manuscript_bundle"))),
                 "evidence": [e.model_dump() for e in evidence],
             }, MetaVerdict)
@@ -1202,7 +1205,7 @@ class ResearchController(ResearchStages):
             feedback = review.model_dump()
             previous_feedback = {"review": feedback}
             if self.paper_mode:
-                peer = self.paper_rebuttal_feedback(f"{prefix}/review/{cycle}", draft, review)
+                peer = self.paper_peer_feedback(f"{prefix}/review/{cycle}", draft, review, purpose="rebuttal")
                 feedback = {**feedback, **peer}
                 previous_feedback.update(peer)
             rebuttal_key = f"{prefix}/rebuttal/{cycle}"
@@ -1213,7 +1216,8 @@ class ResearchController(ResearchStages):
                 previous_feedback["supplementary_coverage"] = self.supplementary_records[rebuttal_key]["coverage"]
             evidence += supplemental
         if meta is None:
-            meta = self.meta_review(prefix + "/meta", draft, review, evidence)
+            meta = self.meta_review(prefix + "/meta", draft, review, evidence,
+                                    peer_key=f"{prefix}/review/{cycle}")
         revision_index = 0
         while (meta.decision == "ReviseManuscript"
                and self.manuscript_revisions_used < self.config.manuscript_revisions):

@@ -240,6 +240,10 @@ class PaperStages:
         measured = {}
         if controls:
             matched = controls[0]
+            if matched.status != "success" or (
+                len(controls) > 1 and all(c.status != "success" for c in controls[1:])
+            ):
+                raise EvidenceUnavailable("Ablation execution did not produce a matched comparison")
             for control in controls[1:]:
                 index = control.id.split("/")[-2]
                 ref = self.store.get(f"ablation-design/{key}/{index}")
@@ -505,6 +509,7 @@ class PaperStages:
                 "previous_draft": draft.model_dump(),
                 "kind": "integrity_correction",
                 "feedback": {
+                    **(revision or {}).get("feedback", {}),
                     "alignment": judgment.model_dump(),
                     "citations": citations,
                     "mechanical_checks": checks,

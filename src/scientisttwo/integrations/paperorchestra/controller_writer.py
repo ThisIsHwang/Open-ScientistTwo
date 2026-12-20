@@ -414,12 +414,18 @@ class ControllerTransport:
                     "attribution": store.json(store.get("paper/current_attribution")),
                     "format": "ICLR 2025",
                 }
-                inputs["instruction"] += (
-                    " Include a main comparison table with the full reproduced baseline and selected "
-                    "method in evaluator units with sufficient precision. Cite verified scholarly papers "
-                    "using the supplied keys. Give self-contained reproduction instructions. "
-                    "Distinguish published results from measured values."
-                )
+                if request.role in {"section_writing", "content_refinement"}:
+                    inputs["instruction"] += (
+                        " Include a main comparison table with the full reproduced baseline and selected "
+                        "method in evaluator units with sufficient precision. Cite verified scholarly papers "
+                        "using the supplied keys. Give self-contained reproduction instructions. "
+                        "Distinguish published results from measured values."
+                    )
+                elif request.role == "format_revision":
+                    inputs["instruction"] += (
+                        " Change only formatting and layout. Preserve the text, tables, measurements, "
+                        "citations and reproduction instructions."
+                    )
             if request.role == "outline" and getattr(self.controller.config.workflow, "paperorchestra_literature", None) == "hybrid":
                 inputs["instruction"] += (
                     " Give short public topical terms in search_directions and limitation_search_queries. "

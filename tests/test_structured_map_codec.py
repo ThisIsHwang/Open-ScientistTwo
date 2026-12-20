@@ -20,7 +20,7 @@ from scientisttwo.live.supplementary import SupplementaryPlans
 from scientisttwo.models import CriticDecision, Record, Refinement
 from scientisttwo.research.contracts import (
     AblationDesigns, BaselinePlan, ControlReview, FullSetHandoff, MethodDisposition,
-    SelectionReview, SupplementaryDesigns,
+    SelectionReview, SupplementaryDesigns, PaperSupplementaryDesigns, RepeatHandoff,
 )
 from scientisttwo.research.controller import PROMPTS
 from scientisttwo.research.literature import NoveltyAssessment, SeedNoveltyAssessment
@@ -54,7 +54,7 @@ ROLE_SCHEMAS = {
     "control_reviewer": [ControlReview], "method_disposition": [MethodDisposition],
     "initial_drafter": [ManuscriptRecord], "writing_critic": [WritingCriticReview],
     "draft_enhancer": [ManuscriptRecord], "scientific_review": [ScientificReview],
-    "rebuttal_coder": [ParentPatch], "rebuttal_planner": [SupplementaryDesigns],
+    "rebuttal_coder": [ParentPatch, RepeatHandoff], "rebuttal_planner": [SupplementaryDesigns, PaperSupplementaryDesigns],
     "paperorchestra_model": [PaperOrchestraResponse],
     "paperorchestra_bindings": [PaperOrchestraBindings],
 }

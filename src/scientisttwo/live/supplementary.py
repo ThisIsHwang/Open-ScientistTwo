@@ -18,13 +18,19 @@ from .models import Candidate, SourceFile
 Identifier = Annotated[
     str, StringConstraints(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
 ]
+# Retain legacy IDs and accept the dotted IDs produced by ReviewConcern.
+# These are references passed through the review pipeline, not plan names.
+ConcernIdentifier = Annotated[
+    str, StringConstraints(min_length=1, max_length=128,
+                           pattern=r"^(?:[A-Za-z0-9_-]+|[A-Za-z0-9][A-Za-z0-9_.-]{0,95})$")
+]
 Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 
 
 class Concern(Record):
-    id: Identifier
+    id: ConcernIdentifier
     review_key: Nonempty
-    text: Nonempty
+    text: str = Field(min_length=1, max_length=10000, pattern=r"\S")
 
 
 def normalize_concerns(review_key: str, texts: list[str]) -> list[Concern]:
@@ -60,7 +66,7 @@ class SupplementaryDiagnostic(Record):
 
 class SupplementaryPlan(Record):
     id: Identifier
-    concern_ids: list[Identifier] = Field(min_length=1, max_length=32)
+    concern_ids: list[ConcernIdentifier] = Field(min_length=1, max_length=32)
     purpose: Nonempty = Field(
         description="Explanation only; all executable requirements must be in structured fields."
     )
@@ -103,7 +109,7 @@ class MultiFileSupplementaryPlan(SupplementaryPlan):
 
 
 class ConcernDisposition(Record):
-    concern_ids: list[Identifier] = Field(min_length=1, max_length=32)
+    concern_ids: list[ConcernIdentifier] = Field(min_length=1, max_length=32)
     reason: Nonempty
 
     @model_validator(mode="after")
@@ -169,7 +175,7 @@ class SupplementaryExecution(Record):
 
 
 class ConcernCoverage(Record):
-    concern_id: Identifier
+    concern_id: ConcernIdentifier
     review_key: Nonempty
     status: Literal["executed", "partial", "unfulfilled"]
     plan_ids: list[Identifier]

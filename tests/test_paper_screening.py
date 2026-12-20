@@ -159,3 +159,30 @@ def test_snapshot_screen_reads_editable_sources_and_replay_uses_the_overlay(
     monkeypatch.setattr(controller, "ask", inspect)
     assert executed_proposal(store, result) == proposal
     assert controller.paper_screen(key, proposal, result, "reproduction")
+
+
+@pytest.mark.parametrize("failed_arm", ["matched", "0/control"])
+def test_ablation_execution_failure_is_incomplete_evidence(paper, monkeypatch, failed_arm):
+    controller, store, roles = paper
+    execute = controller.runner.execute
+
+    def fail(key, *args, **kwargs):
+        result = execute(key, *args, **kwargs)
+        if key == "method/0/ablation/0/" + failed_arm:
+            return result.model_copy(
+                update={
+                    "status": "execution_failed",
+                    "value": None,
+                    "values": [],
+                    "metrics": {},
+                    "metric_values": {},
+                    "prediction_refs": [],
+                }
+            )
+        return result
+
+    monkeypatch.setattr(controller.runner, "execute", fail)
+    state = controller.run()
+    assert state["status"] == "blocked" and state["outcome"] == "paper_evidence_incomplete"
+    assert "paper_attribution" not in roles and "paperorchestra_model" not in roles
+    assert verify_paper(store, controller.config) == []

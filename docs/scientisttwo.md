@@ -86,7 +86,9 @@ planning, criticism, selection, initial prose and peer review use structured
 responses. Standalone ScholarPeer performs no coding experiments.
 
 Each specialist inspects a supplied file (`read_file` or `search_text`) and
-submits a complete artifact with `stage_artifact`. The other tools list the
+submits a complete artifact with `stage_artifact`. For a rebuttal repeat, the
+coder confirms the selected snapshot, unchanged command and exact fresh seeds.
+The controller verifies all three before dispatch. The other tools list the
 workspace and show diffs. Staged edits operate on a temporary copy of the
 frozen inputs. The service checks the returned SHA-256 receipt and tool events
 before accepting the proposal. Missing tool evidence stops the call. The
@@ -106,7 +108,7 @@ Resume earlier studies with their pinned source and settings.
 | Selection and ablation | The selector sees every eligible full-set success. Test component removals with matched execution. Only successful, accepted controls that lose performance on removal can support attribution. The critic must cite their IDs and exclude gains explained by generic tuning. Re-plan after a strictly better refinement. Allow one improvement attempt. |
 | Draft and integrity | Use the pinned PaperOrchestra integration with its ICLR 2025 template. Re-execute all successful measurements in the manuscript ledger, including historical trials, with matching seeds, source, protocol and tolerances. Check cited scholarly records, task compliance and method/code alignment. Allow one correction for unresolved manuscript issues. |
 | Peer review | Run [ScholarPeer v2](scholarpeer.md) with its Appendix G templates. Use 30–50 initial sources, three expansion passes, a domain history, a three-year baseline search and ten Q&A pairs. Each primary claim gets a separate novelty search. Technical questions use the submitted paper. The raw 1–10 score controls stopping. Below 8, pass the complete structured review to the planner and enhancer. Run screened supplementary experiments and revise before a new review. Allow up to two rebuttal cycles after the initial review. |
-| Meta-review | Accept or refine the underlying method. One attempt. A strict gain satisfying the original guardrails triggers new ablations, drafting and review. Preserve the prior method and manuscript on a failed improvement. |
+| Meta-review | Accept or refine the underlying method. The final reviewer receives the exact submission and last structured ScholarPeer report. Allow one improvement attempt. A strict gain satisfying the original guardrails triggers new ablations, drafting and review. Preserve the prior method and manuscript on a failed improvement. |
 | Results | Parse the main comparison ten times, checking the quoted table against the measured values. Record the mean signed relative gain over the reproduced baseline. Freeze before protected grading. The internal 8-point threshold is not an acceptance decision. |
 | Held-out review | Only after a successful freeze, evaluate the exact submission PDF separately through the authorized Stanford route. |
 
@@ -139,7 +141,11 @@ uv run --frozen python scripts/watch_live_pilot.py runs/study \
 Inspect `summary.json` and the content-addressed records referenced by its
 `scientisttwo` section. A single run can end in `no_successful_idea`,
 `unsupported_contribution`, or `development_improvement`. Blocked, interrupted
-and budget-limited runs remain incomplete for the study.
+and budget-limited runs remain incomplete for the study. Failed executions that
+leave no matched ablation evidence also remain incomplete. Offline audit
+reconstructs the search schedule from committed trials and critic decisions,
+checks the selector pool and verifies the paper and review supplied to each
+meta-review.
 
 ## Single-node H100 study
 

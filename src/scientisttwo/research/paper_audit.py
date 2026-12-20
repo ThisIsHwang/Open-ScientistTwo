@@ -80,6 +80,120 @@ def _verify_tool_calls(store, config):
     return count
 
 
+def _verify_search(store, config):
+    """Replay the phase transitions and derive search successes from committed trials."""
+    from .audit import _agent, _observation
+
+    problem = config.workflow.paper
+    sign = 1 if problem.direction == "maximize" else -1
+    history, successes = [], []
+
+    def trial(key, phase, *, title=None, can_engineer=False):
+        saved = store.cached("live-trial/" + key, {"key": key})
+        require(saved and saved["id"] == key, "missing search trial " + key)
+        result = _observation(store, key)
+        require(
+            result.id == key
+            and result.phase == phase
+            and canonical(saved["result"]) == canonical(result)
+            and (title is None or saved["idea"]["title"] == title),
+            "search trial differs from its proposal or execution: " + key,
+        )
+        history.append(key)
+        decision = saved["decision"]["decision"]
+        if result.status == "success" and not approved_screen(store, result):
+            require(
+                store.get("paper/rules/" + key) and decision == "Bad", "unscreened trial " + key
+            )
+            return decision
+        request, critique = _agent(store, key + "/critic")
+        inputs = request["inputs"]
+        expected = critique["decision"]
+        if expected == "Good" and not inputs["comparison"]["improved"]:
+            expected = "Bad"
+        if expected == "Engineer" and not can_engineer:
+            expected = "Bad"
+        require(
+            request["role"] == "critic"
+            and decision == expected
+            and inputs["can_engineer"] is can_engineer
+            and canonical(inputs["evidence"]["observation"]) == canonical(result),
+            "search decision differs from the reviewed execution: " + key,
+        )
+        if decision == "Good":
+            require(result.status == "success", "promotion after execution failure")
+            if phase == "full":
+                require(sign * (result.value - problem.reported_value) > 0, "invalid full-set gain")
+                successes.append(key)
+        return decision
+
+    def evaluate(prefix, phase, title=None):
+        for attempt in range(config.engineering_retries + 1):
+            key = f"{prefix}/{phase}/{attempt}"
+            decision = trial(
+                key, phase, title=title, can_engineer=attempt < config.engineering_retries
+            )
+            if decision != "Engineer":
+                return decision == "Good"
+
+    plans = {
+        row[0]
+        for row in store.db.execute("SELECT key FROM metadata WHERE key LIKE 'paper/round/%'")
+    }
+    for k in range(config.search_rounds + 1):
+        key = f"paper/round/{k}"
+        require(key in plans, "missing search round " + key)
+        plans.remove(key)
+        plan = store.json(store.get(key))
+        kinds = ["seed"] * problem.initial_count if k == 0 else ["seed", "evolved"]
+        require(
+            plan["k"] == k
+            and plan["previous_trials"] == history
+            and [p["kind"] for p in plan["proposals"]] == kinds,
+            "round schedule changed: " + key,
+        )
+        for j, proposal in enumerate(plan["proposals"]):
+            prefix = f"search/{k}/{j}"
+            if not evaluate(prefix, "subset", proposal["title"]):
+                continue
+            handoff = prefix + "/full-handoff"
+            request, change = _agent(store, handoff)
+            require(
+                request["role"] == "full_set_coder"
+                and request["inputs"]["subset_result"]["id"] == history[-1],
+                "full-set handoff differs from the screened trial",
+            )
+            if (
+                change["action"] == "ScientificChange"
+                and trial(handoff + "/rescreen", "subset") != "Good"
+            ):
+                continue
+            evaluate(prefix, "full")
+            # A planned evolved proposal need not run if the seed just met the target.
+            if len(successes) == config.success_target:
+                break
+        if len(successes) == config.success_target:
+            break
+    require(not plans, "unexpected search round after termination")
+    for prefix in ("live-trial/", "development/"):
+        keys = store.db.execute("SELECT key FROM calls WHERE key LIKE ?", (prefix + "search/%",))
+        require(
+            {row[0].removeprefix(prefix) for row in keys} == set(history),
+            "unexpected search execution",
+        )
+    require(store.get("paper/successes") == successes, "invalid full-set successes")
+    if successes:
+        request, selection = _agent(store, "selection/review")
+        require(
+            request["role"] == "selection_review"
+            and request["inputs"]["eligible_ids"] == successes
+            and [t["id"] for t in request["inputs"]["candidates"]] == successes
+            and selection["selected_id"] in successes,
+            "selector did not receive all full-set successes",
+        )
+    return successes
+
+
 def verify_paper(store, config):
     """Reconcile committed calls, data, comparisons and review evidence without networking."""
     from .audit import _agent, _observation
@@ -110,13 +224,7 @@ def verify_paper(store, config):
         and protocol["scholarpeer"]["review_cutoff"] == problem.review_cutoff,
         "protocol or model changed",
     )
-    successes = store.get("paper/successes")
-    require(
-        isinstance(successes, list)
-        and len(successes) <= 4
-        and len(successes) == len(set(successes)),
-        "invalid full-set successes",
-    )
+    successes = _verify_search(store, config)
     report = {
         "outcome": outcome,
         "full_good": len(successes),
@@ -125,11 +233,6 @@ def verify_paper(store, config):
         "input_id": problem.benchmark_id,
         "search_provider": problem.search_provider,
     }
-    if len(successes) < 4:
-        for k in range(5):
-            plan = store.json(store.get(f"paper/round/{k}"))
-            expected = ["seed"] * problem.initial_count if not k else ["seed", "evolved"]
-            require([p["kind"] for p in plan["proposals"]] == expected, "round schedule changed")
     if outcome == "no_successful_idea":
         require(
             not successes

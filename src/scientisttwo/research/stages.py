@@ -502,7 +502,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
         return decision.action == "ChangeMethod"
 
     def research_supplementary_plans(self, key, best, inputs, seeds, metrics):
-        from .contracts import PaperSupplementaryDesigns, SupplementaryDesigns
+        from .contracts import PaperSupplementaryDesigns, RepeatHandoff, SupplementaryDesigns
         from ..live.supplementary import (
             Concern, MultiFileSupplementaryPlan, PaperSupplementaryPlans,
             SupplementaryPlan, SupplementaryPlans, negotiate,
@@ -557,6 +557,23 @@ class ResearchStages(PaperStages, DiagnosticStages):
                 candidate = self.implement_change(f"{key}/{index}/code", "rebuttal_coder",
                     Hypothesis.model_validate(best["idea"]), best, design.change_plan,
                     supplementary_plan=design.model_dump())
+            elif self.paper_mode and resolved.status == "accepted" and design.execution_kind == "repeat":
+                # Repeat tasks still require a coding handoff. No edits are authorized.
+                code_key = f"{key}/{index}/code"
+                self.admit_block(code_key, model_calls=1, experiments=1, closing=True)
+
+                def check_repeat(handoff, seeds=resolved.accepted_seeds):
+                    if not handoff.matches(parent, seeds):
+                        raise AgentOutputError("Rebuttal repeat must reuse the exact parent, command and seeds")
+
+                self.ask(code_key, "rebuttal_coder", {
+                    "instruction": "Inspect the selected source for the approved repetition. "
+                                   "Return ReuseSnapshot with the exact parent_source_ref, command and "
+                                   "accepted seeds. Describe how to reproduce the requested measurements "
+                                   "under the supplied contract. No edits are authorized.",
+                    "parent": parent, "accepted_seeds": resolved.accepted_seeds,
+                    "supplementary_plan": design.model_dump(), "contract": self.adapter.context(),
+                }, RepeatHandoff, validator=check_repeat)
             plans.append(initial.plans[index].model_copy(update={"candidate": candidate}))
         output = plans_type(plans=plans, unaddressed_concerns=designs.unaddressed_concerns)
         self.store.set("research-supplementary-plan/" + key, self.store.put_json(output, "compiled-supplementary-plan"))

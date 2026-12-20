@@ -170,13 +170,13 @@ source nor compacted history is substituted for this verified parent.
         "files": [targets[path] for path in allowed if targets[path] is not None],
         "new_files": [path for path in allowed if targets[path] is None],
         "edit_contract": (
-            "Plan changed_files before implementation. Return ParentPatch bound to parent_source_ref. "
-            "Each before anchor must occur exactly once in files[*].content of the original parent; "
-            "anchors in one file must not overlap. Use before=null only for a listed new_file. "
-            "Only planned files may change. The controller preserves all other bytes, the base "
-            "snapshot and command. materialized_content is complete read-only adapter output, "
-            "not the edit target. No source text is truncated. Source fidelity is not a "
-            "certification of scientific intent or mechanism attribution."
+            "Follow the requested role and output schema. Planning, review and ReuseSnapshot "
+            "require no edits. Only when submitting a ParentPatch, bind it to parent_source_ref "
+            "and edit within the declared changed_files. Each before anchor must occur exactly "
+            "once in the original files[*].content. Anchors must not overlap. Use before=null "
+            "only for a path in new_files. The controller preserves all other bytes, the base "
+            "snapshot and command. materialized_content is read-only adapter output. "
+            "Complete source alone cannot establish scientific intent or mechanism attribution."
         ),
     }
     if max_context_bytes < 1 or len(canonical(context)) > max_context_bytes:

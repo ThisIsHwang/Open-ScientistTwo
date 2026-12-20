@@ -105,6 +105,10 @@ class ResearchFixtures(FixtureBackend):
                 "invariants": ["Preserve all other source bytes, data, seeds and execution protocol"],
                 "known_confounds": ["Scripted design; causal interpretation is not certified"]}
                 for i, p in enumerate(old["plans"]) if p["changed_file"] is not None]}
+        if role == "rebuttal_coder" and inputs.get("supplementary_plan", {}).get("execution_kind") == "repeat":
+            return {"action": "ReuseSnapshot", "parent_source_ref": inputs["parent"]["parent_source_ref"],
+                    "command": inputs["parent"]["command"], "seeds": inputs["accepted_seeds"],
+                    "description": "Repeat the same command on the declared fresh training seeds."}
         if role in {"ablation_coder", "rebuttal_coder"}:
             target = Candidate.model_validate(self._control(inputs))
             before = {v["path"]: v["content"] for v in inputs["parent"]["files"]}

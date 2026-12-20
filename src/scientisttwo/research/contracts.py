@@ -1,6 +1,6 @@
 """Structured scientific actions; descriptive prose does not authorize execution."""
 from typing import Literal
-from pydantic import Field, model_validator
+from pydantic import Field, StrictInt, model_validator
 from ..models import Record
 from ..live.parent_edits import ParentChangePlan, ParentPatch
 from ..live.models import Hypothesis
@@ -11,6 +11,20 @@ class BaselinePlan(Record):
     mode: Literal["prepared_reference", "reconstruct_from_sources"]
     reason: str = Field(min_length=1)
     source_ids: list[str] = Field(default_factory=list)
+
+
+class RepeatHandoff(Record):
+    """A rebuttal repeat must use the selected code with the negotiated fresh seeds."""
+
+    action: Literal["ReuseSnapshot"]
+    parent_source_ref: str = Field(pattern=r"^artifacts/[a-f0-9]{64}\.json$")
+    command: list[str] = Field(min_length=1)
+    seeds: list[StrictInt] = Field(min_length=1, max_length=32)
+    description: str = Field(min_length=1, max_length=4000)
+
+    def matches(self, parent, seeds):
+        return (self.parent_source_ref == parent["parent_source_ref"]
+                and self.command == parent["command"] and self.seeds == seeds)
 
 
 class FullSetHandoff(Record):

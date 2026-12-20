@@ -195,7 +195,17 @@ def test_second_rebuttal_preserves_both_rounds_for_a_recurring_concern(campaign)
     state = controller.run()
     assert state["outcome"] == "development_improvement", state
     assert questions == [["More tests?"], ["Repeat again on fresh seeds?"]]
-    assert roles.count("peer_review") == 3 and "rebuttal_coder" not in roles
+    assert roles.count("peer_review") == 3 and roles.count("rebuttal_coder") == 2
+    for index in range(2):
+        key = f"method/0/rebuttal/{index}"
+        request = store.json(store.get(f"request/{key}/0/code"))
+        assert request["role"] == "rebuttal_coder"
+        decision = store.json(store.get("supplementary/" + key))["negotiation"]["decisions"][0]
+        assert request["inputs"]["accepted_seeds"] == decision["accepted_seeds"]
+        assert request["inputs"]["parent"]["command"] == decision["plan"]["candidate"]["command"]
+    meta = store.json(store.get("request/method/0/meta"))["inputs"]
+    assert meta["scholarpeer_ref"] == store.get("paper/peer/method/0/review/2")
+    assert meta["review"] == store.json(meta["scholarpeer_ref"])["review"]
     history = controller.supplementary_context()
     assert len(history) == 2
     first, second = (entry["coverage"][0] for entry in history)
@@ -206,3 +216,53 @@ def test_second_rebuttal_preserves_both_rounds_for_a_recurring_concern(campaign)
     responses = store.json(store.get("research_manuscript"))["concern_responses"]
     assert len(responses) == 1 and responses[0]["experiment_ids"] == second["observation_ids"]
     assert verify_paper(store, controller.config)[0]["verified_reviews"] == 3
+
+
+def test_integrity_repair_preserves_reviewer_questions_and_rebuttal_evidence(campaign):
+    controller, store, roles = campaign
+    scripted = controller.backend.responder
+    repairs = []
+
+    def respond(role, inputs):
+        output = scripted(role, inputs)
+        if role == "paper_alignment" and roles.count(role) == 2:
+            output.update(supported=False, corrections=["Clarify how the control was run."])
+        if role == "paperorchestra_model" and inputs.get("paper_draft_enhancement"):
+            marker = "--- FROZEN SCIENTISTTWO MANUSCRIPT REVISION REQUEST ---\n"
+            if marker in inputs["prompt"]:
+                payload = json.JSONDecoder().raw_decode(inputs["prompt"].split(marker)[1])[0]
+                revision = payload.get("manuscript_revision", {})
+                if revision.get("kind") == "integrity_correction":
+                    repairs.append(revision["feedback"])
+        return output
+
+    controller.backend.responder = respond
+    state = controller.run()
+    assert state["outcome"] == "development_improvement", state
+    assert repairs
+    for feedback in repairs:
+        assert feedback["scientific_review"]["questions"] == ["More tests?"]
+        assert feedback["scholarpeer_ref"] == store.get("paper/peer/method/0/review/0")
+        assert feedback["supplementary_coverage"][0]["observation_ids"]
+        assert not feedback["alignment"]["supported"]
+    assert roles.count("peer_review") == 2 and roles.count("rebuttal_coder") == 1
+    assert verify_paper(store, controller.config)[0]["verified_reviews"] == 2
+
+
+def test_rebuttal_repeat_rejects_a_changed_command(campaign):
+    controller, store, roles = campaign
+    scripted = controller.backend.responder
+
+    def respond(role, inputs):
+        output = scripted(role, inputs)
+        if role == "rebuttal_planner":
+            output["plans"][0].update(execution_kind="repeat", change_plan=None)
+        if role == "rebuttal_coder":
+            output["command"] = ["python", "other.py"]
+        return output
+
+    controller.backend.responder = respond
+    state = controller.run()
+    assert state["outcome"] == "invalid_agent_output"
+    assert roles.count("rebuttal_coder") and roles.count("peer_review") == 1
+    assert not store.get("supplementary/method/0/rebuttal/0")
