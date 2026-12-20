@@ -12,11 +12,11 @@ a run. The setting, submission date and other inputs are frozen. Each setting fi
 
 | Value | Search sources | What you need |
 | --- | --- | --- |
-| `browser` (default) | Papers found in the Codex Desktop browser. The worker retrieves metadata only for the exact arXiv IDs and DOIs supplied. | Active Codex Desktop skill and an exchange folder. No search key. |
+| `browser` | Papers found in the Codex Desktop browser. The worker retrieves metadata only for the exact arXiv IDs and DOIs supplied. | Active Codex Desktop skill and an exchange folder. No search key. |
 | `vertex_google` | [Vertex Google Search](https://docs.cloud.google.com/gemini/platform/models/tools/grounding/grounding-with-google-search) as in [ScholarPeer Appendix C](https://arxiv.org/pdf/2601.22638v2#page=15). The tool supplies candidate links. arXiv and official proceedings provide the text. | `VERTEX_API_KEY` for express mode, or `GOOGLE_CLOUD_PROJECT` with OAuth. |
 | `google_scholar` | Google Scholar via the dedicated [Serper](https://serper.dev/) `/scholar` endpoint. Scholar result order, arXiv abstracts where resolvable and dated scholarly snippets. | `SERPER_API_KEY` in the controller environment. Searches can consume credits. |
 | `google` | General Google Search via Serper `/search`, arXiv metadata and selected conference proceedings. Serper ranks the results. | `SERPER_API_KEY` |
-| `openalex_s2` | [OpenAlex](https://help.openalex.org/api/) and [Semantic Scholar](https://api.semanticscholar.org/api-docs/graph) first. Uses arXiv and Crossref only for a shortfall. | `OPENALEX_API_KEY` and `SEMANTIC_SCHOLAR_API_KEY` |
+| `openalex_s2` (default) | [OpenAlex](https://help.openalex.org/api/) and [Semantic Scholar](https://api.semanticscholar.org/api-docs/graph) first. Uses arXiv and Crossref only for a shortfall. | `OPENALEX_API_KEY` and `SEMANTIC_SCHOLAR_API_KEY` |
 | `public` | [arXiv](https://info.arxiv.org/help/api/tou.html) and [Crossref](https://www.crossref.org/documentation/retrieve-metadata/rest-api/access-and-authentication/) directly | No search key. Public rate limits apply. No calls to Google or Serper. |
 
 The optional `vertex_google` provider uses the Vertex `googleSearch` REST tool with `gemini-3.1-pro-preview`
@@ -38,8 +38,7 @@ can reveal topics from a manuscript. Standalone ScholarPeer does not submit a PD
 
 ## OpenAlex and Semantic Scholar
 
-Choose `"search_provider": "openalex_s2"` in the paper problem or standalone
-review input. Set both keys in the controller environment through your secret
+New paper problems and standalone reviews default to `openalex_s2`. Set both keys in the controller environment through your secret
 manager. Keep them out of the input JSON and source tree. The usual opt-in for
 literature networking still applies. A live run can use API quota. Offline
 replay reads recorded responses without credentials.
@@ -66,7 +65,7 @@ Semantic Scholar receives its key in a header. Stored request URLs omit both.
 
 ## Codex Desktop browser
 
-Open this checkout in Codex Desktop. Use the bundled
+Choose `browser` in the input, then open this checkout in Codex Desktop. Use the bundled
 [`$scientisttwo-browser` skill](../.agents/skills/scientisttwo-browser/SKILL.md)
 and give it the exchange folder for your run. The worker cannot launch the
 desktop session. A skill must be working on the requests while the worker runs.
@@ -115,7 +114,7 @@ folder. Existing frozen runs keep their provider and require their pinned code.
 
 Copy [this JSON template](../examples/scholarpeer-review.example.json). Supply
 the anonymous title, abstract, complete manuscript text or LaTeX and actual
-submission date. Use an ISO date for `cutoff_date`. The template uses `browser`.
+submission date. Use an ISO date for `cutoff_date`. The template uses `openalex_s2`.
 Specify venue guidance and examples if available.
 
 ```sh

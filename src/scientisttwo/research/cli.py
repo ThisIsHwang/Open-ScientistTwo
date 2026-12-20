@@ -112,7 +112,9 @@ def profiles_command(
                 **values[PAPER_PROFILE]["workflow"].model_dump(),
                 "writer_backend": "paperorchestra", "require_pdf": True,
             }
+        from .paper_tools import VERSION
         _emit({"schema_version": 1, "profiles": values, "live_model_calls": 0,
+               "coding_harness": {PAPER_PROFILE: VERSION} if PAPER_PROFILE in values else {},
                "execution_authorized": False,
                "note": "Workflow iteration limits are not resource estimates or permission to launch."})
     except (ValueError, OSError) as error:

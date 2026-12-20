@@ -19,14 +19,17 @@ topics from five EMNLP and five NeurIPS oral papers. Inspect the frozen sources,
 training choices and budgets with `scientisttwo workflow h100`. Choose one with
 `live create --h100-topic ID` on a prepared workspace. The original 107-paper
 evaluation and existing pilot settings stay separate.
-New paper campaigns and ScholarPeer reviews default to **Codex Desktop browser
-links**. The [scientisttwo-browser skill](.agents/skills/scientisttwo-browser/SKILL.md)
-finds the papers. The worker looks up only submitted arXiv IDs and DOIs.
-This path needs an active desktop session and no Vertex or Serper key.
-To search [OpenAlex and Semantic Scholar first](docs/scholarpeer.md#openalex-and-semantic-scholar),
-set `search_provider` to `openalex_s2` in the paper or review input.
-See [desktop setup and remote workers](docs/scholarpeer.md#codex-desktop-browser)
-and [other search providers](docs/scholarpeer.md#choose-a-search-provider).
+
+In new paper campaigns, coding, implementation checks and manuscript revisions use
+a [Codex workspace with tools](docs/scientisttwo.md#codex-workspace). The controller
+runs the experiments and keeps private evaluation data separate from model calls.
+
+New paper campaigns and ScholarPeer reviews default to
+[OpenAlex and Semantic Scholar](docs/scholarpeer.md#openalex-and-semantic-scholar).
+Set `OPENALEX_API_KEY` and `SEMANTIC_SCHOLAR_API_KEY` in the controller environment.
+Select `search_provider` explicitly to use the
+[desktop browser](docs/scholarpeer.md#codex-desktop-browser) or
+[another provider](docs/scholarpeer.md#choose-a-search-provider).
 
 [Held-out Stanford evaluation](docs/stanford.md) starts after the submission
 PDF is frozen and protected grading succeeds. Authorize the Stanford website

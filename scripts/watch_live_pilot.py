@@ -90,7 +90,7 @@ def diagnose(root, db, *, paper=False):
     policy = relay.RelayPolicy.from_mapping(relay.read_json(root / "model-ledger/policy.json", 4096))
     if policy.expires_at != deadline or policy.model != backend.get("model"):
         return Decision("hold", "policy_mismatch")
-    totals = _validated_dispatches(receipts(root), policy)
+    totals = _validated_dispatches(receipts(root), policy, paper_harness=paper)
     calls, tokens = db.execute(
         "SELECT count(*), coalesce(sum(tokens),0) FROM live_operations WHERE kind='model'"
     ).fetchone()

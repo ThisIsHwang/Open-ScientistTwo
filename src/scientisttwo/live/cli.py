@@ -229,10 +229,13 @@ def check(manifest: Path):
     if config.workflow.profile == PAPER_PROFILE:
         from ..research.literature import search_readiness
         from ..research.stanford.jobs import readiness
+        from ..research.paper_tools import VERSION
+        checks["coding_harness"] = VERSION
         checks["stanford"] = readiness()
         checks["search_provider"] = config.workflow.paper.search_provider
         checks.update(search_readiness(checks["search_provider"]))
         checks["ready"] &= checks.get("google_search_configured", True)
+        checks["ready"] &= checks.get("openalex_s2_configured", True)
     checks["writer_ready"] = True
     if config.workflow.writer_backend == "paperorchestra":
         from ..integrations.paperorchestra.runtime import verify_upstream

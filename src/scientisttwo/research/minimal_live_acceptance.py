@@ -18,6 +18,7 @@ from ..store import IntegrityError, canonical, digest, file_digest
 from ..studies import media_relay as relay
 from ..tasks import load_task_adapter
 from .pilot_bridge import _aggregate
+from .policy import PAPER_PROFILE
 
 
 MANDATORY_ROLES = frozenset({
@@ -189,7 +190,8 @@ def _model_accounting(store, config):
         claim = relay.read_json(entry / "claim.json", relay.REQUEST_LIMIT + 4096)
         receipt = relay.read_json(entry / "dispatch.json", 16384)
         response = relay.read_json(entry / "response.json", relay.RESPONSE_LIMIT)
-        identity = relay.validate_request(claim["request"], policy)
+        identity = relay.validate_request(claim["request"], policy,
+                                          paper_harness=config.workflow.profile == PAPER_PROFILE)
         relay.validate_response(response, claim["request"])
         if (entry.name != claim["request"]["request_id"] or claim["request_sha256"] != identity
                 or receipt["request_sha256"] != identity or receipt.get("status") != "completed"
@@ -242,7 +244,7 @@ def _composite_model_accounting(store, config):
             raise IntegrityError("Current model claim directory differs from its request identity")
         items.append((claim, relay.read_json(entry / "dispatch.json", 16384),
                       relay.read_json(entry / "response.json", relay.RESPONSE_LIMIT)))
-    current = _validated_dispatches(items, policy)
+    current = _validated_dispatches(items, policy, paper_harness=config.workflow.profile == PAPER_PROFILE)
     if set(current["request_ids"]) & set(inherited["request_ids"]):
         raise IntegrityError("A model dispatch identity was counted in both source epochs")
     calls, tokens = inherited["calls"] + current["calls"], inherited["tokens"] + current["tokens"]

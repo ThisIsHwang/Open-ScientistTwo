@@ -81,11 +81,11 @@ def test_desktop_only_cli_exact_ids_dates_and_offline_replay(tmp_path, monkeypat
 
     with closing(Store(tmp_path / "review")) as store:
         with pytest.raises(lit.NetworkDisabledError):
-            ScholarSearch(store, CUTOFF)
+            ScholarSearch(store, CUTOFF, provider="browser")
         with pytest.raises(ValueError, match="Missing frozen"):
-            ScholarSearch(store, CUTOFF, replay=True).find(["topic"])
+            ScholarSearch(store, CUTOFF, provider="browser", replay=True).find(["topic"])
         assert not root.exists()
-        search = ScholarSearch(store, CUTOFF, allow_network=True, transport=exact)
+        search = ScholarSearch(store, CUTOFF, provider="browser", allow_network=True, transport=exact)
         opts = dict(minimum=3, recent=True, exclude=["Private Title"])
         queries = ["a public topic", "other topic"]
         with pytest.raises(browser.BrowserPending):
@@ -117,7 +117,7 @@ def test_desktop_only_cli_exact_ids_dates_and_offline_replay(tmp_path, monkeypat
         assert search.log[0]["desktop_selections"][0]["links"] == links
         for path in root.iterdir():
             path.unlink()
-        replay = ScholarSearch(store, CUTOFF, replay=True)
+        replay = ScholarSearch(store, CUTOFF, provider="browser", replay=True)
         assert replay.find(queries, **opts) == papers
         assert replay.log == search.log
         assert not list(root.iterdir())
@@ -125,7 +125,7 @@ def test_desktop_only_cli_exact_ids_dates_and_offline_replay(tmp_path, monkeypat
 
 def test_no_substitution_even_for_optional_or_untrusted_links(tmp_path):
     with closing(Store(tmp_path)) as store:
-        search = ScholarSearch(store, CUTOFF, allow_network=True, transport=metadata)
+        search = ScholarSearch(store, CUTOFF, provider="browser", allow_network=True, transport=metadata)
         with pytest.raises(browser.BrowserPending):
             search.find(["public task"], minimum=0)
         path = pending(browser.directory(store))
@@ -154,7 +154,7 @@ def test_interrupted_metadata_does_not_trigger_rediscovery(tmp_path):
         raise KeyboardInterrupt
 
     with closing(Store(tmp_path)) as store:
-        search = ScholarSearch(store, CUTOFF, allow_network=True, transport=interrupted)
+        search = ScholarSearch(store, CUTOFF, provider="browser", allow_network=True, transport=interrupted)
         with pytest.raises(browser.BrowserPending):
             search.find(["public task"])
         path = pending(browser.directory(store))
@@ -247,7 +247,7 @@ def test_shared_directory_isolates_jobs_and_live_wait(tmp_path, monkeypatch):
     root = tmp_path / "shared"
     monkeypatch.setenv("SCIENTISTTWO_BROWSER_DIR", str(root))
     monkeypatch.setenv("SCIENTISTTWO_BROWSER_WAIT_SECONDS", "120")
-    shared = dict(allow_network=True, transport=metadata)
+    shared = dict(provider="browser", allow_network=True, transport=metadata)
     with closing(Store(tmp_path / "one")) as a, closing(Store(tmp_path / "two")) as b:
 
         def deliver(wait):

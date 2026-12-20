@@ -1,4 +1,7 @@
-"""Bounded, response-only Codex relay; transport is supplied by the operator.
+"""Bounded Codex relay. Queue jobs stay response-only.
+
+Only the local ScientistTwo paper profile can enable its fixed stdio workspace.
+No remote request can select an executable, a server, or a host file.
 
 The remote controller injects QueueExecutor into the unchanged CodexBackend.
 Only prompt/schema JSON and admitted PNG/JPEG bytes cross the queue. LocalService reconstructs the fixed
@@ -263,14 +266,21 @@ def cli_argv(executable, directory, model, *, images=()):
     return argv + ["-"]
 
 
-def validate_prompt_schema(prompt, schema):
+def validate_prompt_schema(prompt, schema, *, paper_harness=False):
     if not isinstance(prompt, str) or len(prompt.encode()) > PROMPT_LIMIT:
         raise RelayError("Prompt exceeds the relay bound")
     value = strict_json_loads(prompt)
-    if (set(value) != {"role", "prompt_version", "instructions", "inputs"}
+    if (not isinstance(value, dict) or set(value) != {"role", "prompt_version", "instructions", "inputs"}
             or value["role"] not in allowed_roles() or value["prompt_version"] != "scientisttwo-v1"
-            or value["instructions"] != INSTRUCTIONS or not isinstance(value["inputs"], dict)):
+            or not isinstance(value["inputs"], dict)):
         raise RelayError("Only the fixed response-only research prompt is allowed")
+    expected = INSTRUCTIONS
+    if paper_harness:
+        from ..research import paper_tools
+        if paper_tools.enabled(value["role"], value["inputs"]):
+            expected = paper_tools.INSTRUCTIONS
+    if value["instructions"] != expected:
+        raise RelayError("Prompt differs from the fixed response-only or local paper role policy")
     if not isinstance(schema, dict) or len(canonical(schema)) > SCHEMA_LIMIT:
         raise RelayError("Schema exceeds the relay bound")
     # Structured-output schemas may have local definitions but never external references.
@@ -289,7 +299,7 @@ def validate_prompt_schema(prompt, schema):
     return value["role"]
 
 
-def validate_request(request, policy, *, now=None):
+def validate_request(request, policy, *, now=None, paper_harness=False):
     now = time.time() if now is None else now
     if (not isinstance(request, dict) or set(request) != REQUEST_KEYS
             or request["schema_version"] != 2
@@ -302,7 +312,7 @@ def validate_request(request, policy, *, now=None):
             or created > now + 5 or deadline <= created
             or deadline > created + timeout + 1e-6 or deadline > policy.expires_at + 1e-6):
         raise RelayError("Request deadline is invalid or exceeds the approved policy")
-    if request["role"] != validate_prompt_schema(request["prompt"], request["schema"]):
+    if request["role"] != validate_prompt_schema(request["prompt"], request["schema"], paper_harness=paper_harness):
         raise RelayError("Request role differs from its actual prompt")
     validate_media(request["media"], request["role"])
     if request["media"]:
@@ -430,7 +440,9 @@ class LocalService:
     Re-serving a completed request returns the exact cached response. If a claim
     has no completion, all further dispatch fails closed pending manual review.
     """
-    def __init__(self, state, policy, *, executable, executor=None, allow_live=False, synthetic=False):
+    def __init__(self, state, policy, *, executable, executor=None, allow_live=False, synthetic=False,
+                 paper_harness=False):
+        self.paper_harness = paper_harness
         from scientisttwo.process import run_process
         if not allow_live and not synthetic:
             raise RelayError("Live relay dispatch requires explicit allow_live=True")
@@ -461,7 +473,7 @@ class LocalService:
 
     def serve(self, request):
         self.policy.verify_relay_source()
-        request_hash = validate_request(request, self.policy)
+        request_hash = validate_request(request, self.policy, paper_harness=self.paper_harness)
         lock = self._lock()
         try:
             return self._serve_locked(request, request_hash)
@@ -525,8 +537,15 @@ class LocalService:
                 result = _result(124, timed_out=True, stderr="Insufficient response transfer time")
                 output = None
             else:
-                raw = self.executor(cli_argv(self.executable, directory, self.policy.model, images=images), remaining,
-                                    stdin=request["prompt"], max_output_bytes=OUTPUT_LIMIT)
+                argv = cli_argv(self.executable, directory, self.policy.model, images=images)
+                use_tools = False
+                if self.paper_harness:
+                    from ..research import paper_tools
+                    prompt = strict_json_loads(request["prompt"])
+                    use_tools = paper_tools.enabled(request["role"], prompt["inputs"])
+                    if use_tools:
+                        argv = paper_tools.prepare(directory, argv, prompt["inputs"], request["schema"])
+                raw = self.executor(argv, remaining, stdin=request["prompt"], max_output_bytes=OUTPUT_LIMIT)
                 observed_tokens, jsonl_diagnostic = usage_diagnostic(raw.stdout)
                 cli_diagnostics = {
                     "schema_version": "codex-dispatch-diagnostic-v1",
@@ -560,7 +579,13 @@ class LocalService:
                 if raw.code or raw.timed_out or raw.limit_exceeded or raw.stdout_truncated or raw.stderr_truncated:
                     result["stdout"] = ""
                 else:
-                    result["stdout"], event_error = safe_events(raw.stdout)
+                    result["stdout"], event_error = safe_events(raw.stdout, paper_tools_enabled=use_tools)
+                    if use_tools and not event_error:
+                        try:
+                            output, trace = paper_tools.resolve(directory, output, result["stdout"])
+                            cli_diagnostics["paper_harness"] = trace
+                        except (OSError, ValueError, TypeError):
+                            event_error = "Missing or invalid ScientistTwo tool receipt"
                     if event_error:
                         result.update(code=125, limit_exceeded=event_error)
                         output = None
@@ -707,7 +732,7 @@ def usage_diagnostic(stdout):
     return (total if report["usage_error"] is None else None), report
 
 
-def safe_events(stdout):
+def safe_events(stdout, *, paper_tools_enabled=False):
     """Keep actual success events; never persist raw CLI account-error text."""
     from scientisttwo.backends import failure_diagnostic
     output = []
@@ -722,10 +747,20 @@ def safe_events(stdout):
         kind = event.get("type", "")
         item = event.get("item", {})
         item_type = item.get("type") if isinstance(item, dict) else None
-        if kind in {"item.started", "item.updated", "item.completed"}:
+        if (kind in {"item.started", "item.updated", "item.completed"}
+                or (kind == "item.error" and item_type == "error" and event.get("redacted") is True)):
+            # A resumed dispatch already contains redacted SDK bookkeeping.
+            # Sanitize again instead of trusting any diagnostic text on disk.
             if item_type == "error":
                 event = {"type": "item.error", "item": {"type": "error", "diagnostic":
                          json.loads(failure_diagnostic(json.dumps(event), ""))}, "redacted": True}
+            elif paper_tools_enabled and item_type == "mcp_tool_call":
+                from ..research import paper_tools
+                if not paper_tools.admitted(item):
+                    return "", "Unexpected tool outside the ScientistTwo workspace"
+                event = {"type": kind, "item": {"type": item_type, "server": item["server"],
+                         "tool": item["tool"], "status": "completed" if item.get("status") == "completed"
+                         else "in_progress" if kind == "item.started" else "failed"}}
             elif (not isinstance(item_type, (str, type(None)))
                   or item_type not in {"agent_message", "reasoning", "todo_list", None}):
                 return "", "Unexpected tool activity in response-only research role"

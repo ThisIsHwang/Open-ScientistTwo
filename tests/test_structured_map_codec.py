@@ -23,7 +23,7 @@ from scientisttwo.research.contracts import (
     SelectionReview, SupplementaryDesigns,
 )
 from scientisttwo.research.controller import PROMPTS
-from scientisttwo.research.literature import NoveltyAssessment
+from scientisttwo.research.literature import NoveltyAssessment, SeedNoveltyAssessment
 from scientisttwo.research.manuscript import ManuscriptRecord
 from scientisttwo.research.reviews import ScientificReview, WritingCriticReview
 from scientisttwo.integrations.paperorchestra.controller_writer import PaperOrchestraResponse
@@ -47,7 +47,7 @@ ROLE_SCHEMAS = {
     "ablations": [ControlPlans], "ablation_critic": [Refinement], "draft": [Draft],
     "review": [LiveReview], "rebuttal": [SupplementaryPlans], "meta": [LiveMetaReview],
     "initial_idea": [Hypothesis], "additional_idea": [Hypothesis],
-    "novelty_checker": [NoveltyAssessment], "baseline_plan": [BaselinePlan],
+    "novelty_checker": [NoveltyAssessment, SeedNoveltyAssessment], "baseline_plan": [BaselinePlan],
     "baseline_coder": [Candidate], "baseline_engineer": [Candidate],
     "full_set_coder": [FullSetHandoff], "selection_review": [SelectionReview],
     "ablation_planner": [AblationDesigns], "ablation_coder": [ParentPatch],

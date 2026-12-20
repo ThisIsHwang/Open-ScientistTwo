@@ -3,7 +3,7 @@
 This profile reuses the research-v2 controller and [PaperOrchestra](paperorchestra.md).
 Use it for **one research problem** or evaluate a collection of prepared inputs.
 All internal agents use the same Codex model with `model_reasoning_effort="max"`.
-Google handles literature discovery. The separate [Stanford evaluator](stanford.md)
+OpenAlex and Semantic Scholar provide the default literature search. The separate [Stanford evaluator](stanford.md)
 requires explicit permission before sending a PDF to a third party.
 
 [ScientistTwo v1](https://arxiv.org/abs/2609.19644v1) supplies the algorithm.
@@ -29,13 +29,17 @@ search snapshots remain unavailable. The scores here are independent results.
 3. Install and authenticate a Codex CLI/model supporting max effort. Prepare
    the [pinned PDF compiler image](paperorchestra.md#prepare-the-pdf-container).
    Choose a [search provider](scholarpeer.md#choose-a-search-provider).
-   The default `browser` setting uses [Codex Desktop](scholarpeer.md#codex-desktop-browser).
-   Keep the desktop session active and give it access to the exchange directory.
-   The worker checks exact identifiers with arXiv and Crossref. It never switches
-   to another search service on its own. Only use public topic keywords.
+   Set `OPENALEX_API_KEY` and `SEMANTIC_SCHOLAR_API_KEY` in the controller
+   environment for the default `openalex_s2`. It queries arXiv and Crossref
+   only when too few admissible papers are found. Select `browser` explicitly
+   for [Codex Desktop](scholarpeer.md#codex-desktop-browser). Only use public
+   topic keywords.
 4. Set `CODEX_MODEL` and `SCIENTISTTWO_PDF_IMAGE` locally. The following example
    uses illustrative spending limits. Checking a manifest does not make a
    model call. Live execution consumes model quota, search quota and compute.
+   Include successful history replays and matched controls in the budget.
+   The general 30-experiment default can run out before drafting. The example
+   reserves a higher ceiling explicitly.
 
 ```sh
 uv run --frozen scientisttwo workflow profiles scientisttwo-codex-max
@@ -70,17 +74,39 @@ writer. With browser discovery, respond to the writing queries before the later
 ScholarPeer survey. To retain the earlier behavior, pass
 `--paperorchestra-literature frozen` when creating the campaign.
 
+## Codex workspace
+
+[Appendix A.2](https://arxiv.org/pdf/2609.19644v1#page=30) separates the coding
+harness from general judgments. In this fork both use Codex max. The local
+ScientistTwo profile starts a fresh stdio MCP server for baseline reconstruction,
+subset and full-set implementation and engineering, ablation and rebuttal coding,
+specification and method checks, and draft enhancement. This includes
+PaperOrchestra content and format revisions on an existing draft. General
+planning, criticism, selection, initial prose and peer review use structured
+responses. Standalone ScholarPeer performs no coding experiments.
+
+Each specialist inspects a supplied file (`read_file` or `search_text`) and
+submits a complete artifact with `stage_artifact`. The other tools list the
+workspace and show diffs. Staged edits operate on a temporary copy of the
+frozen inputs. The service checks the returned SHA-256 receipt and tool events
+before accepting the proposal. Missing tool evidence stops the call. The
+controller validates the typed response, applies edits and sends experiments
+to the isolated runner. Models have no shell or direct access to the evaluator.
+Use `live check` to inspect the configured harness and `summary.json` to
+identify the campaign protocol. Synthetic tests are labeled separately.
+Resume earlier studies with their pinned source and settings.
+
 ## Scientific decisions
 
 | Stage | Controller behavior |
 | --- | --- |
-| Limitations and novelty | Up to 16 rounds. The browser skill supplies candidate links by default. The controller checks the publication window, deduplicates titles and retrieves verified abstracts. Each novelty assessment must cite two distinct accessible papers. Missing evidence blocks the run. |
+| Limitations and novelty | Up to 16 rounds. Seed generation retries duplicates and insufficiently novel proposals with feedback. The controller checks the publication window, deduplicates titles and retrieves verified abstracts. Each novelty assessment must cite two distinct accessible papers. Missing evidence blocks the run. |
 | Initial and evolutionary search | Figure 9 shows an initial batch and four later rounds. The initial count defaults to two and can be set from one to four. Reserve four additional unused seeds. Each subsequent round takes the next seed and a hypothesis informed by previous successes and failures. Stop after four full-set successes. Zero successes terminate before drafting. |
-| Evaluation | Reconstruct the baseline. Compare the subset to the measured reference. Compare the full set to the published value under the declared guardrails. Keep the reproduced full result separately. Allow up to two engineering refinements per stage. Reject candidates that violate the task. |
+| Evaluation | Reconstruct the baseline. Compare the subset to the measured reference. Compare the full set to the published value under the declared guardrails. Keep the reproduced full result separately. Allow up to two engineering refinements per stage. Screen successful measurements for compliance, including both baseline phases. Exhausted engineering attempts end as Bad. |
 | Selection and ablation | The selector sees every eligible full-set success. Test component removals with matched execution. Only successful, accepted controls that lose performance on removal can support attribution. The critic must cite their IDs and exclude gains explained by generic tuning. Re-plan after a strictly better refinement. Allow one improvement attempt. |
-| Draft and integrity | Use the pinned PaperOrchestra integration with its ICLR 2025 template. Re-execute the development evidence used by the draft with matching seeds, source, protocol and tolerances. Check cited scholarly records, task compliance and method/code alignment. Allow one correction for unresolved manuscript issues. |
-| Peer review | Run [ScholarPeer v2](scholarpeer.md) with its Appendix G templates. Use 30–50 initial sources, three expansion passes, a domain history, a three-year baseline search and ten Q&A pairs. Each primary claim gets a separate novelty search. Technical questions use the submitted paper. The raw 1–10 score controls stopping. Below 8, execute supplementary experiments and revise before a new review, up to two rounds. |
-| Meta-review | Accept or refine the underlying method. One attempt. A strict gain triggers new ablations, drafting and review. Preserve the prior method and manuscript on a failed improvement. |
+| Draft and integrity | Use the pinned PaperOrchestra integration with its ICLR 2025 template. Re-execute all successful measurements in the manuscript ledger, including historical trials, with matching seeds, source, protocol and tolerances. Check cited scholarly records, task compliance and method/code alignment. Allow one correction for unresolved manuscript issues. |
+| Peer review | Run [ScholarPeer v2](scholarpeer.md) with its Appendix G templates. Use 30–50 initial sources, three expansion passes, a domain history, a three-year baseline search and ten Q&A pairs. Each primary claim gets a separate novelty search. Technical questions use the submitted paper. The raw 1–10 score controls stopping. Below 8, pass the complete structured review to the planner and enhancer. Run screened supplementary experiments and revise before a new review. Allow up to two rebuttal cycles after the initial review. |
+| Meta-review | Accept or refine the underlying method. One attempt. A strict gain satisfying the original guardrails triggers new ablations, drafting and review. Preserve the prior method and manuscript on a failed improvement. |
 | Results | Parse the main comparison ten times, checking the quoted table against the measured values. Record the mean signed relative gain over the reproduced baseline. Freeze before protected grading. The internal 8-point threshold is not an acceptance decision. |
 | Held-out review | Only after a successful freeze, evaluate the exact submission PDF separately through the authorized Stanford route. |
 
@@ -174,7 +200,7 @@ observations, not independently authenticated service responses.
 ## Offline tests
 
 ```sh
-uv run --frozen pytest -q tests/test_scientisttwo_v1.py tests/test_scholarpeer.py tests/test_browser_search.py tests/test_vertex_search.py tests/test_stanford.py tests/test_watch_live_pilot.py
+uv run --frozen pytest -q tests/test_scientisttwo_v1.py tests/test_paper_*.py tests/test_openalex_s2.py tests/test_scholarpeer.py tests/test_browser_search.py tests/test_vertex_search.py tests/test_stanford.py tests/test_watch_live_pilot.py
 ```
 
 These tests exercise controller logic and the bundled writing pipeline. The

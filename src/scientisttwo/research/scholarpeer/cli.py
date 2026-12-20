@@ -13,7 +13,7 @@ from ...live.output_contracts import AgentOutputError
 from ...live.runtime import Budget, LiveBudgetExhausted
 from ..review_dispatch import dispatcher
 from ...store import IntegrityError, canonical, digest
-from ..literature import require_search_credentials
+from ..literature import require_search_credentials, search_readiness
 from ..reviews import validate_live_review_scale
 from .evaluation import TASK, Gains, Submission, judge
 from .prompts import BUNDLE_SHA256, SOURCE, templates
@@ -43,6 +43,7 @@ def check(task: Path):
                 "reasoning_effort": "max",
                 "needs_search": not isinstance(job, Gains),
                 "search_provider": getattr(job, "search_provider", None),
+                **(search_readiness(job.search_provider) if not isinstance(job, Gains) else {}),
                 "max_calls": _limit(job),
                 "live_model_calls": 0,
             }

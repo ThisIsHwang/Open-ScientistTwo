@@ -68,7 +68,7 @@ class MethodDisposition(Record):
     reason: str = Field(min_length=1)
 
 
-class SupplementaryDesign(Record):
+class PaperSupplementaryDesign(Record):
     id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
     concern_ids: list[str] = Field(min_length=1)
     purpose: str
@@ -82,9 +82,15 @@ class SupplementaryDesign(Record):
     def scoped(self):
         if self.execution_kind == "repeat" and self.change_plan is not None:
             raise ValueError("A repetition must reuse the frozen method")
-        if self.execution_kind == "paired_control" and (
-            self.change_plan is None or len(self.change_plan.changed_files) != 1
-        ):
+        if self.execution_kind == "paired_control" and self.change_plan is None:
+            raise ValueError("Supplementary controls require a declared change plan")
+        return self
+
+
+class SupplementaryDesign(PaperSupplementaryDesign):
+    @model_validator(mode="after")
+    def single_file(self):
+        if self.change_plan is not None and len(self.change_plan.changed_files) != 1:
             raise ValueError("Supplementary controls require one declared component file")
         return self
 
@@ -92,3 +98,7 @@ class SupplementaryDesign(Record):
 class SupplementaryDesigns(Record):
     plans: list[SupplementaryDesign] = Field(max_length=3)
     unaddressed_concerns: list[ConcernDisposition] = Field(default_factory=list)
+
+
+class PaperSupplementaryDesigns(SupplementaryDesigns):
+    plans: list[PaperSupplementaryDesign] = Field(max_length=3)

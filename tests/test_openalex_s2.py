@@ -3,10 +3,13 @@
 from contextlib import closing
 import io
 import json
+from pathlib import Path
 from time import monotonic
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from typer.testing import CliRunner
 
 from scientisttwo.research import index_transport as transport, literature as lit
 from scientisttwo.research.scholarpeer.search import ScholarSearch
@@ -81,7 +84,8 @@ def test_priority_dates_canonical_ids_and_network_free_replay(store):
             ]
         )
 
-    live = search(store, send)
+    live = ScholarSearch(store, "2025-06-03", allow_network=True, transport=send)
+    assert live.provider == "openalex_s2"
     rows = live.find(["model routing"], minimum=2, recent=True)
     assert seen == ["api.openalex.org", "api.semanticscholar.org"]
     assert [r["id"] for r in rows] == ["doi:10.1234/example", "arxiv:2401.00001"]
@@ -201,7 +205,8 @@ def test_openalex_s2_paper_workflow_and_audit(tmp_path, monkeypatch):
     import hashlib
     from scientisttwo.research.audit import _ReplayStore, _literature
     from scientisttwo.research.paper_audit import verify_paper
-    from test_scientisttwo_v1 import make
+    from test_paperorchestra_research_workflow import metadata
+    from test_scientisttwo_v1 import PROBLEM, make
 
     monkeypatch.setattr(lit.time, "sleep", lambda _: None)
 
@@ -217,12 +222,63 @@ def test_openalex_s2_paper_workflow_and_audit(tmp_path, monkeypatch):
         assert url.startswith(transport.SEMANTIC_SCHOLAR)
         return response(data=[dict(S2, externalIds={"ArXiv": "2301.01234"})])
 
-    ctrl, store, roles = make(tmp_path, provider="openalex_s2")
+    ctrl, store, roles = make(tmp_path, provider=PROBLEM.search_provider)
     ctrl.literature_transport = send
     with closing(store):
         result = ctrl.run()
         assert result["outcome"] == "development_improvement", result
+        novelty = store.json(store.get("request/seed/0/0/novelty"))["inputs"]["literature"]
+        assert [row["provider"] for row in novelty["sources"]] == ["openalex", "semantic_scholar"]
+        plans = metadata(store, "paperorchestra-literature/")
+        assert plans and all(store.json(ref)["provider"] == "openalex_s2" for _, ref in plans)
+        assert store.json(store.get("paper/current_peer"))["search_provider"] == "openalex_s2"
         assert len([r for r in roles if r.startswith("peer_")]) == 20
         assert verify_paper(store, ctrl.config)[0]["verified_reviews"] == 1
         with closing(_ReplayStore(tmp_path / "audit", store)) as replay:
             assert _literature(store, replay)
+
+
+def test_indexed_defaults_and_offline_preflight_require_both_keys(tmp_path, monkeypatch):
+    from scientisttwo import process
+    from scientisttwo.live import adapters, cli, suite, workspace_task
+    from scientisttwo.live.models import LiveSpec
+    from scientisttwo.research.cli import app as workflow
+    from scientisttwo.research.policy import PAPER_PROFILE, PaperProblem
+    from test_paperorchestra_pdf import IMAGE
+    from test_paperorchestra_research_workflow import cli_creation
+
+    example = Path(__file__).parents[1] / "examples" / "scientisttwo-problem.example.json"
+    assert PaperProblem.model_validate_json(example.read_bytes()).search_provider == "openalex_s2"
+    runner = CliRunner()
+    profiles = runner.invoke(workflow, ["profiles", PAPER_PROFILE])
+    profile = json.loads(profiles.output)["profiles"][PAPER_PROFILE]
+    assert profile["workflow"]["literature"]["providers"] == ["openalex_s2"]
+
+    app, args, output, _ = cli_creation(tmp_path, monkeypatch)
+    created = runner.invoke(app, args + ["--paper-problem", str(example), "--compiler-image", IMAGE,
+                                        "--token-stop-threshold", "9000000"])
+    assert created.exit_code == 0, created.output
+    saved = output.read_bytes()
+    config = LiveSpec.model_validate_json(saved)
+    assert config.workflow.paper.search_provider == "openalex_s2"
+    assert config.workflow.literature["providers"] == ["openalex_s2"]
+
+    def fake_process(*args, **kwargs):
+        return SimpleNamespace(code=0, stdout="synthetic", timed_out=False)
+
+    monkeypatch.setattr(cli, "run_process", fake_process)
+    monkeypatch.setattr(process, "run_process", fake_process)
+    monkeypatch.setattr(suite.shutil, "which", lambda _: "fixture")
+    monkeypatch.setattr(workspace_task, "preflight", cli.preflight)
+    monkeypatch.setattr(adapters, "load_development", cli.load_development)
+    monkeypatch.setenv("OPENALEX_API_KEY", "test-only")
+    monkeypatch.delenv("SEMANTIC_SCHOLAR_API_KEY", raising=False)
+    for ready in (False, True):
+        if ready:
+            monkeypatch.setenv("SEMANTIC_SCHOLAR_API_KEY", "test-only")
+        result = runner.invoke(app, ["check", str(output)])
+        assert result.exit_code == (0 if ready else 2), (result.output, result.exception)
+        for checks in (json.loads(result.output), suite.check_assignment(config)):
+            assert checks["ready"] is checks["openalex_s2_configured"] is ready
+            assert "test-only" not in json.dumps(checks)
+    assert output.read_bytes() == saved

@@ -14,7 +14,7 @@ from typing import Literal
 from pydantic import Field
 
 from ..live.evaluation import metric_specs, observation_metrics
-from ..live.models import Candidate
+from ..live.models import Candidate, Observation
 from ..live.output_contracts import AgentOutputError
 from ..models import Record
 from ..store import IntegrityError, canonical, digest
@@ -62,7 +62,7 @@ class TableReading(Record):
 PAPER_PROMPTS = {
     "paper_query": "Generate short public scholarly search keywords for this hypothesis. Use only topical terms. Never include paths, private data, instructions, URLs or identifiers of unpublished work.",
     "paper_rules": "Audit the submitted candidate against the task, immutable data splits, scoring protocol and constraints. Reject violations, leakage, benchmark gaming or unsupported results. Distinguish a legitimate baseline reproduction from a new idea.",
-    "paper_attribution": "Use matched ablations to establish what caused the improvement. Require evidence for a novel mechanism, ruling out capacity, regularization, compute, tuning and evaluator changes. Return the exact supporting control observation IDs. Reject a generic training gain. Refine a fixable mechanism if warranted. Good requires attributable gains.",
+    "paper_attribution": "Use matched ablations to establish what caused the improvement. Require evidence for a novel mechanism, ruling out capacity, regularization, compute, tuning and evaluator changes. Cite only eligible_controls as supporting control observation IDs. A flat or beneficial removal in measured_controls can motivate Refine with no supporting IDs. Reject a generic training gain. Good requires attributable gains.",
     "paper_alignment": "Independently compare all claims, algorithm steps, numerical statements and the submitted LaTeX against the actual selected code, experiments, and attribution evidence. Identify precise corrections. Unsupported claims or unverified citations require correction.",
     "paper_meta": "Assess the revised submission and reviews against top-tier venue standards. Accept or Refine. Refine requests a substantive executable scientific change. Give an actionable strategy. The peer stopping threshold is not a publication rule.",
     "paper_tables": "Independently read the main table of the submitted LaTeX. Return comparable reproduced baseline and proposed values on the declared primary metric and a literal supporting table excerpt. Copy displayed numbers without changing their scale.",
@@ -100,6 +100,41 @@ def _public_query(value):
     return " ".join(terms[:24])[:220]
 
 
+def executed_proposal(store, observation):
+    """Recover the original adapter input, including for snapshot-backed workspaces."""
+    row = store.db.execute(
+        "SELECT output_ref FROM calls WHERE key=?",
+        ("materialization/development/" + observation.id,),
+    ).fetchone()
+    if not row:
+        raise IntegrityError("Missing source materialization for " + observation.id)
+    receipt = store.json(row[0])
+    if (
+        receipt["code_ref"] != observation.code_ref
+        or receipt["source_tree_ref"] != observation.source_tree_ref
+    ):
+        raise IntegrityError("Source materialization changed for " + observation.id)
+    proposal = Candidate.model_validate(store.json(receipt["proposal_ref"]))
+    request = {"candidate": proposal.model_dump(), "protocol": observation.protocol_hash}
+    if canonical(store.cached("development/" + observation.id, request)) != canonical(observation):
+        raise IntegrityError("Observation differs from committed proposal execution")
+    return proposal
+
+
+def approved_screen(store, observation):
+    ref = store.get("paper/rules/" + observation.id)
+    if not ref:
+        return None
+    proof = store.json(ref)
+    if (
+        proof["observation_id"] != observation.id
+        or proof["code_ref"] != observation.code_ref
+        or proof["protocol_hash"] != observation.protocol_hash
+    ):
+        raise IntegrityError("Specification check changed for " + observation.id)
+    return ref if proof["decision"]["supported"] is True else None
+
+
 class PaperStages:
     @property
     def paper_mode(self):
@@ -133,6 +168,26 @@ class PaperStages:
     def paper_screen(self, key, candidate, result, purpose):
         if result.status != "success":
             return False
+        if key != result.id or candidate != executed_proposal(self.store, result):
+            raise IntegrityError("Specification check must use the executed proposal")
+        # A workspace overlay can be empty, and a method body can be expanded
+        # by its adapter. Make those executed bytes visible to the rule checker.
+        extra = {}
+        if (
+            candidate.base_snapshot_ref
+            or self.store.json(result.code_ref) != candidate.model_dump()
+        ):
+            trial = {"id": key, "candidate": candidate.model_dump(), "result": result.model_dump()}
+            context = self.parent_input(trial)[3]
+            supplied = {f.path: f.content for f in candidate.files}
+            extra["implementation"] = {
+                "source_tree_ref": result.source_tree_ref,
+                "files": [
+                    item
+                    for item in context["files"]
+                    if "materialized_content" in item or item["path"] not in supplied
+                ],
+            }
         judgment = self.ask(
             key + "/rules",
             "paper_rules",
@@ -141,6 +196,7 @@ class PaperStages:
                 "task": self.adapter.context(),
                 "problem": self.config.workflow.paper.model_dump(),
                 "candidate": candidate.model_dump(),
+                **extra,
                 "result": result.model_dump(),
                 "protocol": {
                     "hash": result.protocol_hash,
@@ -156,6 +212,7 @@ class PaperStages:
                 {
                     "observation_id": result.id,
                     "code_ref": result.code_ref,
+                    "protocol_hash": result.protocol_hash,
                     "decision": judgment.model_dump(),
                 },
                 "specification-check",
@@ -163,9 +220,24 @@ class PaperStages:
         )
         return judgment.supported
 
+    def paper_baselines(self):
+        for result in self.baselines.values():
+            proposal = executed_proposal(self.store, result)
+            if not self.paper_screen(result.id, proposal, result, "reproduction"):
+                raise EvidenceUnavailable("Baseline failed the specification check: " + result.id)
+
+    def paper_history(self):
+        """Keep failed runs as diagnostics, but withhold noncompliant measurements."""
+        return [
+            trial
+            for trial in self.trials
+            if trial["result"]["status"] != "success"
+            or approved_screen(self.store, Observation.model_validate(trial["result"]))
+        ]
+
     def paper_ablation(self, key, best, controls):
         """Only successful, matched, accepted removals can support attribution."""
-        valid = {}
+        measured = {}
         if controls:
             matched = controls[0]
             for control in controls[1:]:
@@ -174,17 +246,14 @@ class PaperStages:
                 design = self.store.json(ref)
                 if (
                     design["review"]["decision"] != "Accept"
+                    or design["review"].get("confounds")
+                    or design["plan"].get("known_confounds")
                     or matched.status != "success"
                     or control.status != "success"
                     or matched.protocol_hash != control.protocol_hash
                     or matched.code_ref != best["result"]["code_ref"]
-                ):
-                    continue
-                if not self.paper_screen(
-                    control.id,
-                    Candidate.model_validate(self.store.json(control.code_ref)),
-                    control,
-                    "ablation",
+                    or not approved_screen(self.store, matched)
+                    or not approved_screen(self.store, control)
                 ):
                     continue
                 spec = self.config.development
@@ -195,14 +264,18 @@ class PaperStages:
                 )
                 if metric_specs(spec)[metric].direction == "minimize":
                     delta = -delta
-                if delta > 0:
-                    valid[control.id] = {"design": design, "removal_loss": delta}
-        if not valid:
-            raise UnsupportedContribution("No successful matched component removal supports a gain")
+                measured[control.id] = {"design": design, "removal_loss": delta}
+        if not measured:
+            raise UnsupportedContribution("No valid matched component removal was measured")
+        valid = {k: v for k, v in measured.items() if v["removal_loss"] > 0}
 
         def validate(judgment):
             ids = judgment.supporting_control_ids
-            if not set(ids) <= set(valid) or (judgment.decision == "Good" and not ids):
+            if (
+                not set(ids) <= set(valid)
+                or (judgment.decision == "Good" and not ids)
+                or len(ids) != len(set(ids))
+            ):
                 raise AgentOutputError("Attribution requires IDs of supported matched removals")
 
         critique = self.ask(
@@ -210,6 +283,7 @@ class PaperStages:
             "paper_attribution",
             {
                 "candidate": best,
+                "measured_controls": measured,
                 "eligible_controls": valid,
                 "observations": [c.model_dump() for c in controls],
                 "evidence_package": self.evidence_package(controls, trials=self.trials),
@@ -220,6 +294,7 @@ class PaperStages:
         ref = self.store.put_json(
             {
                 "candidate_id": best["id"],
+                "measured_controls": measured,
                 "eligible_controls": valid,
                 "judgment": critique.model_dump(),
             },
@@ -231,21 +306,32 @@ class PaperStages:
             raise UnsupportedContribution(critique.reason)
         return critique
 
-    def paper_reexecute(self, evidence):
+    def paper_reexecute(self, key, evidence):
         """Re-execute each distinct evidence observation, with its original protocol."""
         refs = {}
-        for obs in evidence:
-            if obs.status != "success" or obs.id in refs:
-                continue
+        distinct = {o.id: o for o in evidence if o.status == "success"}
+        replay_keys = {k: "paper-recheck/" + digest(canonical(v)) for k, v in distinct.items()}
+        pending = sum(
+            not self.store.db.execute(
+                "SELECT 1 FROM live_operations WHERE key=?", ("experiment/" + replay_key,)
+            ).fetchone()
+            for replay_key in replay_keys.values()
+        )
+        self.admit_block(key + "/rechecks", model_calls=0, experiments=pending, closing=True)
+        for obs in distinct.values():
             if obs.phase == "final":
                 raise IntegrityError("Protected evaluation cannot enter paper verification")
+            if not approved_screen(self.store, obs):
+                raise EvidenceUnavailable("Missing passing specification check for " + obs.id)
             protocol = self.store.json(obs.protocol_ref)
-            source = Candidate.model_validate(self.store.json(obs.code_ref))
-            replay_key = "paper-recheck/" + digest(canonical(obs))
-            repeat = self.runner.execute(replay_key, source, obs.phase, seeds=protocol["seeds"])
+            source = executed_proposal(self.store, obs)
+            repeat = self.runner.execute(
+                replay_keys[obs.id], source, obs.phase, seeds=protocol["seeds"]
+            )
             passed = (
                 repeat.status == "success"
                 and repeat.code_ref == obs.code_ref
+                and repeat.source_tree_ref == obs.source_tree_ref
                 and repeat.protocol_hash == obs.protocol_hash
                 and repeat.id != obs.id
             )
@@ -357,13 +443,18 @@ class PaperStages:
 
     def paper_draft(self, key, best, evidence, revision):
         material = [*self.baselines.values(), *evidence]
-        rechecks = self.paper_reexecute(material)
+        history = [Observation.model_validate(t["result"]) for t in self.paper_history()]
+        rechecks = self.paper_reexecute(key, [*material, *history])
         # One bounded correction pass for citation/method mismatches. Do not silently
         # count these edits as scientific rebuttals or modify the frozen method.
         for attempt in range(2):
             stage = key if not attempt else key + "/integrity-correction"
             draft = self.draft(stage, best, evidence, manuscript_revision=revision)
             rendered = self.store.json(self.store.get("research_manuscript_bundle"))
+            ledger = self.store.json(rendered["ledger_ref"])
+            measured = {k for k, v in ledger["observations"].items() if v["status"] == "success"}
+            if measured != rechecks.keys():
+                raise IntegrityError("Manuscript measurements differ from verified observations")
             authoritative = self.authoritative_writer_context(rendered)
             citations = self.paper_citations(authoritative["authoritative_manuscript"]["latex"])
             judgment = self.ask(
@@ -375,6 +466,11 @@ class PaperStages:
                     "manuscript": self.store.json(draft.manuscript_ref),
                     "implementation": self.parent_input(best)[3],
                     "evidence": [o.model_dump() for o in material],
+                    "historical_measurements": {
+                        o.id: observation_metrics(self.config, o)
+                        for o in history
+                        if o.status == "success"
+                    },
                     "attribution": self.store.json(self.store.get("paper/current_attribution")),
                 },
                 Finding,
@@ -382,6 +478,8 @@ class PaperStages:
             checks = self.store.json(self.store.get("research_manuscript_validation"))
             report = {
                 "reexecuted": rechecks,
+                "screens": {k: self.store.get("paper/rules/" + k) for k in rechecks},
+                "ledger_ref": rendered["ledger_ref"],
                 "candidate_id": best["id"],
                 "specification": self.store.get("paper/rules/" + best["id"]),
                 "attribution": self.store.get("paper/current_attribution"),

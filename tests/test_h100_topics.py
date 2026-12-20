@@ -92,8 +92,8 @@ def test_h100_preset_reaches_live_manifest(tmp_path, monkeypatch, identifier):
     topic = get_topic(identifier)
     assert (native.read_bytes(), dev.read_bytes()) == before
     assert cfg.workflow.paper.benchmark_id == identifier
-    assert cfg.workflow.paper.search_provider == "browser"
-    assert cfg.workflow.literature["providers"] == ["browser"]
+    assert cfg.workflow.paper.search_provider == "openalex_s2"
+    assert cfg.workflow.literature["providers"] == ["openalex_s2"]
     assert cfg.search_rounds == 4 and cfg.success_target == 4
     assert cfg.provider.kind == "codex" and cfg.provider.reasoning_effort == "max"
     assert cfg.native.resources.gpus == "device=3"

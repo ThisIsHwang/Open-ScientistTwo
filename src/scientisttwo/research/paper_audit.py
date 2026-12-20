@@ -13,8 +13,10 @@ from pydantic import Field, StrictBool
 from ..live.evaluation import metric_specs, observation_metrics
 from ..live.models import LiveSpec
 from ..models import Record
-from ..store import IntegrityError, Store, canonical
-from .paper import TableReading
+from ..store import IntegrityError, Store, canonical, digest
+from . import paper_tools
+from .manuscript import verify_evidence_ledger
+from .paper import TableReading, approved_screen, executed_proposal
 from .policy import PAPER_PROFILE, benchmark_titles
 from .scholarpeer.prompts import BUNDLE_SHA256
 from .scholarpeer.workflow import verify_reviews
@@ -33,6 +35,51 @@ def require(condition, message):
         raise IntegrityError("Paper evidence: " + message)
 
 
+def _verify_tool_calls(store, config):
+    """Check every live specialist response, including rejected and corrected attempts."""
+    from .live_pilot import paper_dispatches
+
+    bindings = paper_dispatches(store, config, completed=True)
+    count = 0
+    for row in store.db.execute("SELECT * FROM calls WHERE key LIKE 'live-agent/%'"):
+        key = row["key"].removeprefix("live-agent/")
+        ref = store.get("request/" + key)
+        require(ref, "missing specialist request")
+        request = store.json(ref)
+        require(row["input_hash"] == digest(canonical(request)), "request hash mismatch")
+        if not paper_tools.enabled(request["role"], request["inputs"]):
+            continue
+        ref = store.get("events/model/" + key + "/0")
+        require(ref, "missing tool events")
+        events = store.json(ref)
+        response = store.json(row["output_ref"])
+        require(
+            response.get("synthetic") is False
+            and isinstance(events, list)
+            and events
+            and all(isinstance(e, dict) and isinstance(e.get("item", {}), dict) for e in events)
+            and paper_tools.completed(events)
+            and events[-1].get("type") == "scientisttwo.structured_output_codec"
+            and events[-1].get("origin") == "local_backend"
+            and events[-1].get("validated_payload_sha256")
+            == digest(canonical(response["payload"])),
+            "invalid tool evidence or response binding",
+        )
+        codec = events[-1]
+        binding = (
+            request["role"],
+            digest(canonical(request["inputs"])),
+            codec.get("prompt_sha256"),
+            codec.get("wire_output_sha256"),
+            tuple(paper_tools.successful_tools(events)[:64]),
+        )
+        require(bindings[binding] > 0, "missing matching dispatch receipt")
+        bindings[binding] -= 1
+        count += 1
+    require(count, "missing specialist calls")
+    return count
+
+
 def verify_paper(store, config):
     """Reconcile committed calls, data, comparisons and review evidence without networking."""
     from .audit import _agent, _observation
@@ -49,6 +96,12 @@ def verify_paper(store, config):
         return []
     protocol = store.json(store.get("paper/protocol"))
     problem = config.workflow.paper
+    synthetic = store.get("live_backend", {}).get("synthetic") is True
+    require(
+        protocol.get("synthetic") is synthetic
+        and protocol.get("coding_harness") == ("synthetic" if synthetic else paper_tools.VERSION),
+        "wrong coding harness",
+    )
     require(
         protocol["problem"] == problem.model_dump()
         and protocol["model"] == config.model
@@ -67,6 +120,8 @@ def verify_paper(store, config):
     report = {
         "outcome": outcome,
         "full_good": len(successes),
+        "coding_harness": protocol["coding_harness"],
+        "verified_tool_calls": 0 if synthetic else _verify_tool_calls(store, config),
         "input_id": problem.benchmark_id,
         "search_provider": problem.search_provider,
     }
@@ -102,6 +157,19 @@ def verify_paper(store, config):
         "full-set comparison changed",
     )
     integrity = store.json(store.get("paper/current_integrity"))
+    bundle = store.json(store.get("research_manuscript_bundle"))
+    require(
+        bundle["ledger_ref"] == integrity.get("ledger_ref")
+        and store.json(bundle["manifest_ref"])["ledger_ref"] == bundle["ledger_ref"],
+        "paper evidence ledger changed",
+    )
+    ledger = store.json(bundle["ledger_ref"])
+    verify_evidence_ledger(store, ledger)
+    measured = {k for k, v in ledger["observations"].items() if v["status"] == "success"}
+    require(
+        measured == integrity["reexecuted"].keys() == integrity.get("screens", {}).keys(),
+        "incomplete measurement screening or replay",
+    )
     attribution = store.json(integrity["attribution"])
     require(
         integrity["candidate_id"] == attribution["candidate_id"] == selected_id,
@@ -116,8 +184,20 @@ def verify_paper(store, config):
         group, _, _ = identifier.rsplit("/", 2)
         matched = _observation(store, group + "/matched")
         control = _observation(store, identifier)
+        context = next(
+            (
+                c
+                for c in ledger["control_context"]
+                if c["control_id"] == identifier and c["matched_id"] == matched.id
+            ),
+            None,
+        )
         require(
-            matched.code_ref == selected.code_ref
+            context is not None
+            and context["attribution_restriction"]["isolated_component"] == "eligible_for_review"
+            and matched.id in measured
+            and identifier in measured
+            and matched.code_ref == selected.code_ref
             and control.protocol_hash == matched.protocol_hash
             and sign * (matched.value - control.value) > 0,
             "control comparison changed",
@@ -147,11 +227,30 @@ def verify_paper(store, config):
     for obs_id, ref in integrity["reexecuted"].items():
         check = store.json(ref)
         original = _observation(store, obs_id)
+        screen = approved_screen(store, original)
+        require(
+            bool(screen)
+            and screen == integrity["screens"][obs_id]
+            and (obs_id != selected_id or screen == integrity["specification"]),
+            "missing approved specification check for " + obs_id,
+        )
+        request, decision = _agent(store, obs_id + "/rules")
+        require(
+            request["role"] == "paper_rules"
+            and decision == store.json(screen)["decision"]
+            and canonical(request["inputs"]["result"]) == canonical(original)
+            and canonical(request["inputs"]["candidate"])
+            == canonical(executed_proposal(store, original)),
+            "specification check differs from the reviewed execution",
+        )
         rerun = _observation(store, store.json(check["repeat"])["id"])
         require(
-            original.id != rerun.id
+            rerun.id == "paper-recheck/" + digest(canonical(original))
+            and original.status == rerun.status == "success"
+            and original.phase == rerun.phase != "final"
             and original.protocol_hash == rerun.protocol_hash
             and original.code_ref == rerun.code_ref
+            and original.source_tree_ref == rerun.source_tree_ref
             and check["passed"]
             and canonical(store.json(check["original"])) == canonical(original)
             and canonical(store.json(check["repeat"])) == canonical(rerun),
@@ -163,7 +262,6 @@ def verify_paper(store, config):
             "re-execution metrics changed",
         )
     table = store.json(store.get("paper/table_summary"))
-    bundle = store.json(store.get("research_manuscript_bundle"))
     require(
         table["candidate_id"] == selected_id
         and len(table["readings"]) == 10
@@ -199,6 +297,7 @@ def verify_paper(store, config):
         checked_sources=citations["cited_count"],
     )
     from .stanford.jobs import check_attached
+
     if status := check_attached(store, report["pdf_sha256"]):
         report["stanford"] = status
     return [report]
@@ -268,7 +367,8 @@ def summarize(rows, reviews=()):
     for item in reviews:
         identifier = item.benchmark_id
         if (
-            identifier in external or identifier in decisions
+            identifier in external
+            or identifier in decisions
             or identifier not in successes
             or item.pdf_sha256 != successes[identifier]["pdf_sha256"]
         ):
@@ -280,8 +380,11 @@ def summarize(rows, reviews=()):
     complete = not missing and not incomplete
     gains = [v["gain_percent"] for v in successes.values()]
     return {
-        "study": ("H100 oral papers 2026 with Codex max" if h100 else
-                  "ScientistTwo v1 with Codex max and independently implemented reviews"),
+        "study": (
+            "H100 oral papers 2026 with Codex max"
+            if h100
+            else "ScientistTwo v1 with Codex max and independently implemented reviews"
+        ),
         "search_provider": next(iter(providers), None),
         "n_planned": len(roster),
         "n_supplied": len(runs),

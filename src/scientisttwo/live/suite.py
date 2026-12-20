@@ -287,6 +287,7 @@ def check_assignment(config):
         checks["search_provider"] = config.workflow.paper.search_provider
         checks.update(search_readiness(checks["search_provider"]))
         checks["ready"] &= checks.get("google_search_configured", True)
+        checks["ready"] &= checks.get("openalex_s2_configured", True)
     checks["writer_ready"] = True
     if config.workflow.writer_backend == "paperorchestra":
         from ..integrations.paperorchestra.runtime import verify_upstream

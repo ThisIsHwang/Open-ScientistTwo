@@ -119,6 +119,10 @@ def make(
 
     def scripted(role, inputs):
         roles.append(role)
+        if role in ("initial_idea", "additional_idea"):
+            seed = fallback(role, inputs)
+            seed["hypothesis"] = f"Synthetic offset mechanism {inputs['index']}"
+            return seed
         if role == "evolve":
             return {
                 "idea": {
@@ -134,7 +138,17 @@ def make(
             return {"query": "synthetic offset tests"}
         if role == "novelty_checker":
             assert len(inputs["literature"]["sources"]) == 2
-            return {**fallback(role, inputs), "status": "verified_scope"}
+            result = {**fallback(role, inputs), "status": "verified_scope"}
+            if "other_seeds" in inputs:
+                result.update(score=5, seed_decision="Accept", feedback="Synthetic distinct seed")
+            return result
+        if role == "ablation_planner":
+            # This fixture models a clean, matched offset removal. The generic
+            # fixture deliberately returns a confounded design for other tests.
+            result = fallback(role, inputs)
+            for plan in result["plans"]:
+                plan["known_confounds"] = []
+            return result
         if role in ("paper_rules", "paper_alignment"):
             return {"supported": True, "reason": "Synthetic check", "corrections": []}
         if role == "control_reviewer" and not reject_controls:
@@ -464,8 +478,19 @@ def test_interrupt_at_round_boundary_does_not_repeat_work(tmp_path, monkeypatch)
         store.close()
 
 
-def test_substantive_revision_repeats_ablation_and_review(tmp_path):
+@pytest.mark.parametrize("violates_original_guardrails", [False, True])
+def test_substantive_revision_repeats_ablation_and_review(tmp_path, violates_original_guardrails):
     c, store, roles = make(tmp_path)
+    compare = c.comparison
+
+    def check_original(result, reference):
+        outcome = compare(result, reference)
+        if (violates_original_guardrails and result.id == "meta/0"
+                and reference.id == c.baselines["full"].id):
+            outcome.update(valid=False, improved=False)
+        return outcome
+
+    c.comparison = check_original
     previous = c.backend.responder
 
     def revise(role, inputs):
@@ -481,6 +506,11 @@ def test_substantive_revision_repeats_ablation_and_review(tmp_path):
     try:
         state = c.run()
         assert state["outcome"] == "development_improvement", state
+        if violates_original_guardrails:
+            assert store.get("live_frozen")["best"]["id"] != "meta/0"
+            assert roles.count("ablation_planner") == 1
+            assert verify_paper(store, c.config)[0]["gain_percent"] == 93.75
+            return
         assert roles.count("paper_meta") == roles.count("ablation_planner") == 2
         assert roles.count("peer_summary") == 2
         assert store.get("live_frozen")["best"]["id"] == "meta/0"

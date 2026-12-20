@@ -1,0 +1,288 @@
+"""Exercise the actual stdio server through the local relay, with inference replaced."""
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from scientisttwo.backends import BackendError, CodexBackend, structured_schema
+from scientisttwo.live.models import Candidate
+from scientisttwo.live.parent_edits import ParentPatch
+from scientisttwo.process import ProcessResult
+from scientisttwo.research import paper_tools as tools
+from scientisttwo.research.live_pilot import DirectPilotExecutor, _validated_dispatches
+from scientisttwo.research.policy import PAPER_PROFILE
+from scientisttwo.research.paper_audit import _verify_tool_calls
+from scientisttwo.store import IntegrityError, Store, file_digest
+from scientisttwo.studies import media_relay as relay
+
+
+def candidate(x):
+    return {
+        "files": [{"path": "train.py", "content": f"x = {x}\n"}],
+        "base_snapshot_ref": None,
+        "command": ["python", "train.py"],
+        "description": "Offset",
+    }
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        "baseline_coder",
+        "baseline_engineer",
+        "implement",
+        "engineer",
+        "full_set_coder",
+        "ablation_coder",
+        "rebuttal_coder",
+        "paper_rules",
+        "paper_alignment",
+        "draft_enhancer",
+    ],
+)
+def test_specialist_routing(role):
+    assert tools.enabled(role, {})
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        "initial_idea",
+        "evolve",
+        "critic",
+        "ablation_planner",
+        "rebuttal_planner",
+        "peer_review",
+        "paper_meta",
+        "paperorchestra_model",
+        "paperorchestra_bindings",
+    ],
+)
+def test_general_roles_stay_response_only(role):
+    assert not tools.enabled(role, {"paper_draft_enhancement": True})
+    for event in ["mcp_tool_call", "file_change", "command_execution"]:
+        stdout = json.dumps(
+            {
+                "type": "item.completed",
+                "item": {"type": event, "server": "scientisttwo", "tool": "read_file"},
+            }
+        )
+        assert relay.safe_events(stdout)[1]
+        assert bool(relay.safe_events(stdout, paper_tools_enabled=True)[1]) == (
+            event != "mcp_tool_call"
+        )
+
+
+def test_real_mcp_server_and_local_dispatch(tmp_path):
+    def executor(argv, timeout, *, stdin, max_output_bytes):
+        assert 'model_reasoning_effort="max"' in argv
+        assert argv[argv.index("--sandbox") + 1] == "read-only"
+        assert argv[argv.index("shell_tool") - 1] == "--disable"
+        assert json.loads(stdin)["instructions"] == tools.INSTRUCTIONS
+        config = {
+            x.split("=", 1)[0].split(".")[-1]: json.loads(x.split("=", 1)[1])
+            for x in argv
+            if x.startswith("mcp_servers.scientisttwo.")
+        }
+        assert config["required"] and config["enabled_tools"] == list(tools.TOOLS)
+        assert config["command"] == sys.executable and config["args"][:2] == ["-I", "-S"]
+        assert (
+            json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+            == tools.RECEIPT_SCHEMA
+        )
+        calls = [("initialize", {"protocolVersion": "2025-06-18"}), ("tools/list", {})]
+        work = [
+            ("read_file", {"path": "train.py"}),
+            ("stage_artifact", candidate(2)),
+            ("show_diff", {"path": "train.py"}),
+        ]
+        calls += [("tools/call", {"name": name, "arguments": args}) for name, args in work]
+        data = "".join(
+            json.dumps({"id": index, "jsonrpc": "2.0", "method": method, "params": params}) + "\n"
+            for index, (method, params) in enumerate(calls)
+        )
+        replies = subprocess.run(
+            [config["command"], *config["args"]],
+            input=data,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        results = [json.loads(line)["result"] for line in replies.stdout.splitlines()]
+        assert results[0]["serverInfo"]["name"] == "scientisttwo"
+        assert results[1]["tools"][3]["inputSchema"] == structured_schema(
+            Candidate.model_json_schema()
+        )
+        values = [json.loads(r["content"][0]["text"]) for r in results[2:]]
+        assert values[0]["text"] == "x = 1\n" and values[1]["python_parsed"] == ["train.py"]
+        assert "+x = 2" in values[2]
+        proof = {"artifact_sha256": values[1]["artifact_sha256"]}
+        if fault == "corrupt":
+            proof["artifact_sha256"] = "0" * 64
+        Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(proof))
+        events = [
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "mcp_tool_call",
+                    "server": "untrusted" if fault == "wrong-server" else tools.SERVER,
+                    "tool": name,
+                    "status": "completed",
+                    "arguments": {"data": "omitted"},
+                },
+            }
+            for name, _ in work
+            if not (name == "read_file" and fault == "bypass")
+        ]
+        events.insert(
+            0, {"type": "item.completed", "item": {"type": "error", "message": "omitted"}}
+        )
+        events.append(
+            {"type": "turn.completed", "usage": {"input_tokens": 22, "output_tokens": 12}}
+        )
+        return ProcessResult(0, "\n".join(json.dumps(e) for e in events), "", 0.1)
+
+    config = SimpleNamespace(
+        workflow=SimpleNamespace(profile=PAPER_PROFILE),
+        model="local-test",
+        max_calls=10,
+        token_stop_threshold=10000,
+        call_seconds=30,
+        implementation={"research/paper_tools.py": file_digest(Path(tools.__file__))},
+    )
+    direct = DirectPilotExecutor(
+        tmp_path / "model-ledger",
+        config,
+        time.time() + 120,
+        allow_live=True,
+        executable=sys.executable,
+        executor=executor,
+    )
+    backend = CodexBackend(
+        tmp_path, config.model, allow_live=True, executor=direct, paper_harness=True, timeout=20
+    )
+    fault = ""
+    request = {"role": "implement", "inputs": {"baseline": candidate(1)}}
+    result = backend.invoke("implement", request["inputs"], Candidate)
+    assert result.payload == candidate(2)
+    assert "omitted" not in json.dumps(backend.events)
+    folder = next(direct.service.claims.iterdir())
+    records = [
+        relay.read_json(folder / (name + ".json"), 100000)
+        for name in ("claim", "dispatch", "response")
+    ]
+    assert records[1]["cli_diagnostics"]["paper_harness"]["tools"] == [
+        "read_file",
+        "stage_artifact",
+        "show_diff",
+    ]
+    assert _validated_dispatches([records], direct.policy, paper_harness=True)["tokens"] == 34
+    store = Store(tmp_path)
+    try:
+        store.set("live_deadline", direct.policy.expires_at)
+        store.set("live_pilot_model_accounting", store.put_json(direct.accounting()))
+        store.set("request/test", store.put_json(request))
+        store.cache("live-agent/test", request, result)
+        store.set("events/model/test/0", store.put_json(backend.events))
+        assert _verify_tool_calls(store, config) == 1
+        altered = deepcopy(backend.events)
+        altered[-1]["wire_output_sha256"] = "0" * 64
+        store.set("events/model/test/0", store.put_json(altered))
+        with pytest.raises(IntegrityError, match="matching dispatch"):
+            _verify_tool_calls(store, config)
+        store.set("events/model/test/0", store.put_json(backend.events))
+        saved = (folder / "dispatch.json").read_bytes()
+        (folder / "dispatch.json").unlink()
+        with pytest.raises(IntegrityError, match="ledger"):
+            _verify_tool_calls(store, config)
+        (folder / "dispatch.json").write_bytes(saved)
+        (folder / "dispatch.json").chmod(0o600)
+    finally:
+        store.close()
+    with pytest.raises(relay.RelayError):
+        _validated_dispatches([records], direct.policy)
+    records[1]["cli_diagnostics"]["paper_harness"]["artifact_sha256"] = "0" * 64
+    with pytest.raises(IntegrityError, match="receipt"):
+        _validated_dispatches([records], direct.policy, paper_harness=True)
+    for fault in ["corrupt", "wrong-server", "bypass"]:
+        with pytest.raises(BackendError, match="tool"):
+            backend.invoke("implement", {"baseline": candidate(1)}, Candidate)
+    assert direct.accounting()["known_observed_tokens"] == 4 * 34
+    config.implementation["research/paper_tools.py"] = "0" * 64
+    with pytest.raises(IntegrityError, match="frozen implementation"):
+        backend.invoke("implement", {"baseline": candidate(1)}, Candidate)
+    assert direct.accounting()["claimed_calls"] == 4
+
+
+def test_virtual_patch_checks_and_isolation(tmp_path):
+    parent = {
+        **candidate(1),
+        "editable_paths": ["train.py"],
+        "new_files": [],
+        "parent_source_ref": "artifacts/" + "a" * 64 + ".json",
+    }
+    parent["files"][0]["content"] = "x = 1\n# aaa\n"
+    inputs = {
+        "parent": parent,
+        "change_plan": {"changed_files": ["train.py"]},
+        "task": {"name": "task"},
+    }
+    (tmp_path / "workspace.json").write_bytes(
+        tools.encode(
+            {"inputs": inputs, "schema": structured_schema(ParentPatch.model_json_schema())}
+        )
+    )
+    workspace = tools.Workspace(tmp_path)
+    patch = {
+        "parent_source_ref": parent["parent_source_ref"],
+        "description": "change",
+        "edits": [{"path": "train.py", "before": "x = 1", "after": "x = 2", "reason": "change"}],
+    }
+    with pytest.raises(KeyError):
+        workspace.call("read_file", {"path": "../../private"})
+    workspace.call("read_file", {"path": "@task"})
+    with pytest.raises(ValueError, match="Inspect"):
+        workspace.stage(patch)
+    assert workspace.call("search_text", {"query": "x = 1"})
+    for invalid, exception in [
+        ({"path": "other.py"}, ValueError),
+        ({"before": "aa"}, ValueError),
+        ({"after": "x ="}, SyntaxError),
+    ]:
+        bad = deepcopy(patch)
+        bad["edits"][0].update(invalid)
+        with pytest.raises(exception):
+            workspace.stage(bad)
+        assert not (tmp_path / "staged.json").exists()
+    assert workspace.stage(patch)["changed"] == ["train.py"]
+    assert workspace.call("read_file", {"path": "@staged/train.py"})["text"].startswith("x = 2")
+    assert workspace.call("read_file", {"path": "train.py"})["text"].startswith("x = 1")
+    assert not (tmp_path / "train.py").exists()
+
+
+@pytest.mark.parametrize("phase", ["content_refinement", "format_revision"])
+def test_draft_edit_preserves_raw_upstream_response(tmp_path, phase):
+    inputs = {
+        "upstream_role": phase,
+        "paper_draft_enhancement": True,
+        "prompt": "--- CURRENT LATEX SOURCE ---\nTitle A\n\nINSTRUCTION: edit",
+    }
+    assert tools.enabled("paperorchestra_model", inputs)
+    assert not tools.enabled("paperorchestra_model", {**inputs, "paper_draft_enhancement": False})
+    (tmp_path / "workspace.json").write_bytes(
+        tools.encode({"inputs": inputs, "schema": {"properties": {"output": {}}}})
+    )
+    workspace = tools.Workspace(tmp_path)
+    workspace.call("read_file", {"path": "@revision"})
+    answer = {"output": "worklog\n```latex\nTitle B\n```"}
+    workspace.stage(answer)
+    delta = workspace.call("show_diff", {"path": "@revision"})
+    assert "-Title A" in delta and "+Title B" in delta and "worklog" not in delta
+    assert json.loads((tmp_path / "staged.json").read_text()) == answer

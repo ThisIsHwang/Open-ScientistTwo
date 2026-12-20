@@ -4,6 +4,7 @@ The legacy Profile remains an experiment-resource contract. Only this separate
 entrypoint authorizes live agents. Its direct local executor reuses the durable
 model ledger without a filesystem queue, SSH, or a shared-filesystem handoff.
 """
+from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 import json
@@ -23,20 +24,40 @@ from ..process import ProcessResult, run_process
 from ..store import IntegrityError, canonical, digest, file_digest
 from ..studies import media_relay as relay
 from .literature import LiteratureConfig, SourceRecord
-from .policy import ResearchPolicy
+from .policy import PAPER_PROFILE, ResearchPolicy
+from . import paper_tools
 from ..providers.config import ModelProvider
 
 
 INHERITED_ACCOUNTING_VERSION = "scientisttwo-inherited-model-accounting-v1"
 
 
-def _validated_dispatches(items, policy):
+def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=None):
     """Validate immutable dispatch triplets under their actual source epoch."""
     records, identifiers = [], set()
     for claim, receipt, response in items:
         request = claim["request"]
-        identity = relay.validate_request(request, policy)
-        process, _ = relay.validate_response(response, request)
+        identity = relay.validate_request(request, policy, paper_harness=paper_harness)
+        process, output = relay.validate_response(response, request)
+        if paper_harness and process["code"] == 0:
+            enabled = paper_tools.enabled(request["role"], json.loads(request["prompt"])["inputs"])
+            sanitized, error = relay.safe_events(process["stdout"], paper_tools_enabled=enabled)
+            if error:
+                raise IntegrityError("Unexpected tool activity in the paper ledger")
+            if enabled:
+                events = [json.loads(line) for line in sanitized.splitlines()]
+                proof = (receipt.get("cli_diagnostics") or {}).get("paper_harness")
+                if (not output or not paper_tools.completed(events)
+                        or proof != paper_tools.trace(output.encode(), events)):
+                    raise IntegrityError("Invalid paper tool receipt or staged output")
+                if tool_bindings is not None:
+                    from ..backends import STRUCTURED_WIRE_CONTRACT_KEY
+                    inputs = json.loads(request["prompt"])["inputs"]
+                    inputs.pop(STRUCTURED_WIRE_CONTRACT_KEY, None)
+                    binding = (request["role"], digest(canonical(inputs)),
+                               digest(request["prompt"].encode()), proof["artifact_sha256"],
+                               tuple(proof["tools"]))
+                    tool_bindings[binding] += 1
         identifier = request["request_id"]
         if identifier in identifiers:
             raise IntegrityError("Duplicate inherited/current model dispatch identity")
@@ -67,6 +88,42 @@ def _validated_dispatches(items, policy):
     if len(records) > policy.max_calls:
         raise IntegrityError("Model dispatch count exceeds its source epoch policy")
     return {"calls": len(records), "tokens": tokens, "request_ids": sorted(identifiers)}
+
+
+def paper_dispatches(store, config, *, completed=False):
+    """Validate local paper dispatches without starting a model or retaining large prompts."""
+    root = store.root / "model-ledger"
+    bindings = Counter()
+
+    def records():
+        for folder in (root / "claims").iterdir():
+            if folder.is_symlink() or not folder.is_dir():
+                raise IntegrityError("Invalid paper dispatch directory")
+            claim = relay.read_json(folder / "claim.json", relay.REQUEST_LIMIT + 4096)
+            if folder.name != claim["request"]["request_id"]:
+                raise IntegrityError("Changed paper dispatch identity")
+            yield (claim, relay.read_json(folder / "dispatch.json", 16384),
+                   relay.read_json(folder / "response.json", relay.RESPONSE_LIMIT))
+
+    try:
+        policy = relay.RelayPolicy.from_mapping(relay.read_json(root / "policy.json", 4096))
+        if (policy.model != config.model or policy.source_sha256 != digest(canonical(config.implementation))
+                or policy.expires_at != store.get("live_deadline") or policy.max_calls != config.max_calls
+                or policy.call_seconds != config.call_seconds
+                or policy.token_stop_threshold != config.token_stop_threshold):
+            raise IntegrityError("Paper ledger does not match the frozen policy")
+        totals = _validated_dispatches(records(), policy, paper_harness=True, tool_bindings=bindings)
+        if completed:
+            summary = store.json(store.get("live_pilot_model_accounting"))
+            if (canonical(summary["policy"]) != canonical(asdict(policy))
+                    or summary["usage_complete"] is not True or summary["unknown_calls"]
+                    or summary["claimed_calls"] != totals["calls"]
+                    or summary["completed_receipts"] != totals["calls"]
+                    or summary["known_observed_tokens"] != totals["tokens"]):
+                raise IntegrityError("Paper ledger does not match the completed accounting report")
+    except (relay.RelayError, OSError, ValueError, KeyError, TypeError) as exc:
+        raise IntegrityError("Invalid or incomplete paper model ledger") from exc
+    return bindings
 
 
 def validate_inherited_model_accounting(store, config, deadline=None):
@@ -107,7 +164,8 @@ def validate_inherited_model_accounting(store, config, deadline=None):
             raise IntegrityError("Incomplete inherited dispatch artifact triplet")
         artifact_refs.update(entry.values())
         items.append(tuple(store.json(entry[key]) for key in ("claim_ref", "dispatch_ref", "response_ref")))
-    totals = _validated_dispatches(items, policy)
+    totals = _validated_dispatches(items, policy, paper_harness=(
+        parent.workflow.profile == PAPER_PROFILE and "research/paper_tools.py" in parent.implementation))
     summary = store.json(manifest["parent_summary_ref"])
     if (summary.get("ledger") != str(Path(manifest["parent_root"]) / "model-ledger")
             or summary.get("transport") != "direct_local_no_queue"
@@ -253,8 +311,10 @@ class DirectPilotExecutor:
             source_sha256=digest(canonical(config.implementation)),
             relay_sha256=file_digest(Path(relay.__file__)), max_calls=calls,
             token_stop_threshold=tokens, call_seconds=config.call_seconds)
+        self.paper_harness = config.workflow.profile == PAPER_PROFILE
         self.service = relay.LocalService(Path(root), self.policy, executable=command,
-                                          executor=executor, allow_live=True)
+                                          executor=executor, allow_live=True,
+                                          paper_harness=self.paper_harness)
 
     def __call__(self, argv, timeout, *, stdin=None):
         if self.accounting_store is not None:
@@ -268,10 +328,14 @@ class DirectPilotExecutor:
         directory = Path(argv[argv.index("--cd") + 1])
         images = [argv[index + 1] for index, value in enumerate(argv[:-1]) if value == "--image"]
         if argv != relay.cli_argv("codex", directory, self.policy.model, images=images):
-            raise relay.RelayError("Direct pilot argv differs from the fixed response-only backend")
+            raise relay.RelayError("Direct pilot argv differs from the fixed local transport")
         relay.private_directory(directory)
         schema = relay.read_json(directory / "response-schema.json", relay.SCHEMA_LIMIT, private=False)
-        role = relay.validate_prompt_schema(stdin, schema)
+        role = relay.validate_prompt_schema(stdin, schema, paper_harness=self.paper_harness)
+        if self.paper_harness and file_digest(Path(paper_tools.__file__)) != self.config.implementation.get(
+            "research/paper_tools.py"
+        ):
+            raise IntegrityError("The paper tool server differs from the frozen implementation")
         media = relay._stage_request_media(images, directory)
         now = time.time()
         if not relay._finite(timeout) or not 0 < timeout <= self.policy.call_seconds:
@@ -358,6 +422,10 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
     if state.get("status") == "complete":
         # Even the backend/executor constructor is skipped on completed resume.
         return state
+    if config.workflow.profile == PAPER_PROFILE and (
+        (store.root / "model-ledger").exists() or store.get("live_pilot_model_accounting")
+    ):
+        paper_dispatches(store, config)
     if config.provider.kind != "codex":
         if executable != "codex":
             raise ValueError("Selecting a CLI executable applies only to the Codex provider")
@@ -382,7 +450,8 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
                                    executable=executable, executor=process_executor, allow_live=True,
                                    accounting_store=store)
     backend = CodexBackend(store.root / "agent", config.model, allow_live=True,
-                           timeout=config.call_seconds, executor=executor)
+                           timeout=config.call_seconds, executor=executor,
+                           paper_harness=config.workflow.profile == PAPER_PROFILE)
     from .controller import ResearchController
     controller = ResearchController(store, config, adapter, backend, runner, budget=runner.budget,
                                     allow_network_literature=allow_network_literature)

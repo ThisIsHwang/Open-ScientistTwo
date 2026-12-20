@@ -9,7 +9,7 @@ is not part of this interface.
 
 | `provider.kind` | Transport | Authentication configuration |
 | --- | --- | --- |
-| `codex` | Existing response-only Codex CLI | Configure CLI authentication outside the repository |
+| `codex` | Codex CLI with [workspace tools](scientisttwo.md#codex-workspace) for ScientistTwo coding and enhancement roles | Configure CLI authentication outside the repository |
 | `openai` | Responses API, default `https://api.openai.com/v1` | Environment name, default `OPENAI_API_KEY` |
 | `anthropic` | Messages API, default `https://api.anthropic.com/v1` | Environment name, default `ANTHROPIC_API_KEY` |
 | `openai_compatible` | Chat Completions at an explicitly supplied base URL | Optional explicitly selected environment name |

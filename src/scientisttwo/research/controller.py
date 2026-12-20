@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import time
 
+from . import paper_tools
 from .browser_search import BrowserPending
 from ..backends import BackendError
 from ..runner import PrerequisiteError
@@ -220,6 +221,21 @@ class ResearchController(ResearchStages):
         if self.store.get("live_frozen"):
             raise IntegrityError("No agent invocation after final candidate freeze")
         raw_inputs = {"instruction": PROMPTS[role], **inputs}
+        if self.paper_mode and paper_tools.enabled(role, inputs):
+            if not self.backend.synthetic and not getattr(self.backend, "paper_harness", False):
+                raise BackendError("Live ScientistTwo coding requires the isolated Codex tool harness")
+            if role in {"baseline_coder", "baseline_engineer", "implement", "engineer"} and "parent" not in inputs:
+                # Snapshot overlays often contain no files at all. Expose the exact
+                # editable source, never the private evaluator or held-out inputs.
+                proposal = inputs.get("candidate") or inputs.get("baseline") or inputs.get("reference")
+                if proposal and proposal.get("base_snapshot_ref"):
+                    context = self.parent_input({"id": key, "candidate": proposal})[3]
+                    supplied = {item["path"] for item in proposal["files"]}
+                    raw_inputs["implementation"] = {
+                        "editable_paths": context["editable_paths"], "new_files": context["new_files"],
+                        "files": [item for item in context["files"] if "materialized_content" in item
+                                  or item["path"] not in supplied],
+                    }
         raw_request = {
             "role": role,
             "inputs": raw_inputs,
@@ -306,12 +322,14 @@ class ResearchController(ResearchStages):
                     and not isinstance(v, bool)
                     and v >= 0
                 )
-                self.budget.finish(operation, "success", result, time.monotonic() - started, tokens)
-                self.store.cache("live-agent/" + key, request, result)
+                # A recovered success must have its tool evidence even if the process
+                # stops before the memoized response is written.
                 self.store.set(
                     "events/" + operation,
                     self.store.put_json(getattr(self.backend, "events", []), "model-events"),
                 )
+                self.budget.finish(operation, "success", result, time.monotonic() - started, tokens)
+                self.store.cache("live-agent/" + key, request, result)
                 return parsed
             except (BackendError, ValueError, OSError) as error:
                 # API completions retain usage even if JSON/domain validation
@@ -514,8 +532,14 @@ class ResearchController(ResearchStages):
                 candidate, revised_idea = self.research_handoff(key + "/full-handoff", trial)
                 if revised_idea is not None:
                     idea, _ = self.research_novelty(key + "/full-handoff/novelty", revised_idea)
-                    self.admit_block(key + "/full-handoff/rescreen", model_calls=2, experiments=2)
+                    self.admit_block(key + "/full-handoff/rescreen",
+                                     model_calls=3 if self.paper_mode else 2, experiments=2)
                     recheck = self.runner.execute(key + "/full-handoff/rescreen", candidate, "subset")
+                    if (self.paper_mode and recheck.status == "success"
+                            and not self.paper_screen(recheck.id, candidate, recheck, "full_handoff_rescreen")):
+                        rejected = CriticDecision(decision="Bad", reason="Specification violation on rescreen")
+                        self.record(recheck.id, idea, candidate, recheck, rejected, (trial["id"],))
+                        return None
                     comparison = self.comparison(recheck, self.baselines["subset"])
                     critique = self.ask(key + "/full-handoff/rescreen/critic", "critic", {
                         "idea": idea.model_dump(), "candidate": candidate.model_dump(),
@@ -527,6 +551,8 @@ class ResearchController(ResearchStages):
                     }, CriticDecision)
                     if not comparison["improved"]:
                         critique = CriticDecision(decision="Bad", reason="Scientific full-stage change failed renewed screening")
+                    elif self.paper_mode and critique.decision == "Engineer":
+                        critique = CriticDecision(decision="Bad", reason="No rescreen repairs allowed. " + critique.reason)
                     trial = self.record(recheck.id, idea, candidate, recheck, critique, (trial["id"],))
                     if critique.decision != "Good":
                         return None
@@ -561,6 +587,11 @@ class ResearchController(ResearchStages):
                 if decision.decision == "Good" and not comparison["improved"]:
                     decision = CriticDecision(
                         decision="Bad", reason="Controller veto: invalid or non-improving evidence"
+                    )
+                elif (self.paper_mode and decision.decision == "Engineer"
+                      and attempt == self.config.engineering_retries):
+                    decision = CriticDecision(
+                        decision="Bad", reason="Engineering budget exhausted. " + decision.reason
                     )
                 trial = self.record(step, idea, candidate, result, decision, parents)
                 if decision.decision == "Good":
@@ -635,7 +666,12 @@ class ResearchController(ResearchStages):
                 self.record(key, revision.idea, candidate, result,
                             CriticDecision(decision="Bad", reason="Invalid or noncompliant refinement"), (best["id"],))
                 return best, False
-            comparison["improved"] = comparison["valid"] and comparison.get("delta", 0) > 0
+            # Each revision must also satisfy the original full-set guardrails.
+            # Otherwise small successive degradations can exceed the total allowance.
+            frozen_comparison = self.comparison(result, self.baselines["full"])
+            comparison["baseline_guardrails"] = frozen_comparison
+            comparison["improved"] = (comparison["valid"] and frozen_comparison["valid"]
+                                      and comparison.get("delta", 0) > 0)
         decision = self.ask(
             key + "/critic",
             "critic",
@@ -670,15 +706,20 @@ class ResearchController(ResearchStages):
         after = load_bundle(self.store, after_tree.bundle_ref).files
         changes = set(compare_source_trees(self.store, self.store.put_json(before_tree),
                                            self.store.put_json(after_tree)))
+        multiple = getattr(plan, "changed_files", None)
+        if multiple and not (allow_repeat and self.paper_mode):
+            raise AgentOutputError("Multi-file controls require a paper rebuttal")
+        declared = set(multiple) if multiple else ({plan.changed_file} if plan.changed_file else set())
         if (before.keys() != after.keys()
-                or changes != ({plan.changed_file} if plan.changed_file else set())
+                or changes != declared
                 or plan.candidate.command != original.command):
-            raise AgentOutputError("Control must change exactly its declared existing file and preserve argv")
+            raise AgentOutputError("Control must change exactly its declared existing files and preserve argv")
         if plan.changed_file is None and not allow_repeat:
             raise AgentOutputError("Component-removal ablations require a declared changed file")
         return {"before_source_ref": self.store.put_json(before_tree),
                 "after_source_ref": self.store.put_json(after_tree),
-                "changed_file": plan.changed_file, "method_isolation": "unverified",
+                **({"changed_files": multiple} if multiple else {"changed_file": plan.changed_file}),
+                "method_isolation": "unverified",
                 "file_isolation": "pass"}
 
     def fresh_supplementary_seeds(self, key):
@@ -706,7 +747,12 @@ class ResearchController(ResearchStages):
                 "scientific_resolution": "Execution coverage is verified; adequacy for the concern remains a review judgment"}
 
     def supplementary_coverage(self):
-        return [item for record in self.supplementary_records.values() for item in record["coverage"]]
+        rows = [item for record in self.supplementary_records.values() for item in record["coverage"]]
+        if self.paper_mode:
+            # The manuscript must answer each concern exactly once, even if it
+            # was raised again. supplementary_context keeps every round intact.
+            return list({row["concern_id"]: row for row in rows}.values())
+        return rows
 
     def restore_supplementary_records(self):
         import json
@@ -725,6 +771,25 @@ class ResearchController(ResearchStages):
                  "unaddressed_concerns": record["negotiation"]["unaddressed_concerns"],
                  "executions": record["executions"], "coverage": record["coverage"]}
                 for key, record in self.supplementary_records.items()]
+
+    def paper_rebuttal_feedback(self, key, draft, review):
+        """Bind the complete structured ScholarPeer verdict to the draft being revised."""
+        from .scholarpeer.workflow import Review, _convert
+
+        peer_ref = self.store.get("paper/peer/" + key)
+        if not peer_ref or self.store.get("paper/current_peer") != peer_ref:
+            raise IntegrityError("Missing current ScholarPeer report for rebuttal")
+        report = self.store.json(peer_ref)
+        full = Review.model_validate(report["review"])
+        if (report["key"] != key
+                or report["bundle_ref"] != self.store.get("research_manuscript_bundle")
+                or self.store.json(report["bundle_ref"])["manuscript_ref"] != draft.manuscript_ref
+                or not report["calls"] or report["calls"][-1]["output_sha256"] != digest(canonical(full))
+                or self.store.get("research_review/" + key) != review.review_ref
+                or _convert(full).model_dump() != self.store.json(review.review_ref)
+                or full.score != review.score):
+            raise IntegrityError("ScholarPeer rebuttal feedback differs from the reviewed draft")
+        return {"scholarpeer_ref": peer_ref, "scientific_review": full.model_dump()}
 
     def supplementary_controls(self, key, best, feedback):
         original = Candidate.model_validate(best["candidate"])
@@ -794,20 +859,31 @@ class ResearchController(ResearchStages):
                 * sum(item.kind in {"classification", "regression_residuals"} for item in decision.plan.diagnostics)
                 for _, decision in accepted
             )
-            self.admit_block(key + "/execution", model_calls=6,
+            screens = len(operation_keys) if self.paper_mode else 0
+            self.admit_block(key + "/execution", model_calls=6 + screens,
                              experiments=pending + scoring_operations, closing=True)
         if used + pending > self.config.max_experiments:
             raise LiveBudgetExhausted("Insufficient experiment operations for the exact supplementary block; no substitute dispatched")
+
+        def screen(result, candidate):
+            # The same matched run may serve several plans. Check it only once
+            # before recording any paired evidence or dispatching diagnostics.
+            if (self.paper_mode and result.status == "success" and result.id not in evidence
+                    and not self.paper_screen(result.id, candidate, result, "rebuttal")):
+                raise EvidenceUnavailable("Rebuttal experiment failed specification review: " + result.id)
+
         try:
             for i, decision in accepted:
                 plan = decision.plan
                 isolation = self.validate_control(original, plan, allow_repeat=True)
                 matched = self.runner.execute(f"{key}/matched/{plan.seed_count}", original,
                                               "rebuttal", seeds=decision.accepted_seeds)
+                screen(matched, original)
                 observed = [matched]
                 if plan.execution_kind == "paired_control":
                     result = self.runner.execute(f"{key}/{i}/control", plan.candidate,
                                                  "rebuttal", seeds=decision.accepted_seeds)
+                    screen(result, plan.candidate)
                     observed.append(result)
                     self.store.cache(f"control/{key}/{i}", {"plan": plan.model_dump()}, {
                         "matched": matched.model_dump(), "control": result.model_dump(), **isolation,
@@ -1067,7 +1143,7 @@ class ResearchController(ResearchStages):
         return self.write_review_pipeline(prefix, best, evidence)
 
     def write_review_pipeline(self, prefix, best, evidence):
-        previous_draft = previous_review = None
+        previous_draft = previous_feedback = None
         meta = None
         for cycle in range(self.config.review_rounds + 1):
             self.transition(
@@ -1076,7 +1152,7 @@ class ResearchController(ResearchStages):
             revision = None
             if self.research_enabled and previous_draft is not None:
                 revision = {"previous_draft": previous_draft.model_dump(),
-                    "feedback": {"review": previous_review.model_dump()},
+                    "feedback": previous_feedback,
                     "kind": "peer_rebuttal",
                     "instruction": "Enhance the reviewed manuscript using the actual supplementary results and unresolved concern coverage; preserve unaffected content."}
             if self.paper_mode:
@@ -1122,12 +1198,19 @@ class ResearchController(ResearchStages):
                         "new_experiments": False,
                     }, "score-only-review-routing"))
                     break
-            previous_draft, previous_review = draft, review
-            supplemental = self.controls(
-                f"{prefix}/rebuttal/{cycle}", best, "rebuttal", review.model_dump()
-            )
+            previous_draft = draft
+            feedback = review.model_dump()
+            previous_feedback = {"review": feedback}
+            if self.paper_mode:
+                peer = self.paper_rebuttal_feedback(f"{prefix}/review/{cycle}", draft, review)
+                feedback = {**feedback, **peer}
+                previous_feedback.update(peer)
+            rebuttal_key = f"{prefix}/rebuttal/{cycle}"
+            supplemental = self.controls(rebuttal_key, best, "rebuttal", feedback)
             if self.paper_mode and (not supplemental or any(o.status != "success" for o in supplemental)):
                 raise EvidenceUnavailable("Required rebuttal experiments were not completed")
+            if self.paper_mode:
+                previous_feedback["supplementary_coverage"] = self.supplementary_records[rebuttal_key]["coverage"]
             evidence += supplemental
         if meta is None:
             meta = self.meta_review(prefix + "/meta", draft, review, evidence)
@@ -1264,6 +1347,7 @@ class ResearchController(ResearchStages):
                         raise EvidenceUnavailable(str(error)) from error
                 self.store.set("paper/protocol", self.store.put_json({
                     "paper": "arXiv:2609.19644v1", "mode": self.config.workflow.profile,
+                    "coding_harness": "synthetic" if self.backend.synthetic else paper_tools.VERSION,
                     "model": self.config.model, "effort": self.config.provider.reasoning_effort,
                     "problem": self.config.workflow.paper.model_dump(), "synthetic": self.backend.synthetic,
                     "scholarpeer": {"source": "arXiv:2601.22638v2", "templates_sha256": BUNDLE_SHA256,
@@ -1288,7 +1372,9 @@ class ResearchController(ResearchStages):
                 "limitations", "limitations", "Extract and independently verify limitations"
             )
             limitations = None
+            previous_findings = []
             for i in range(self.config.limitation_rounds):
+                history = {"prior_findings": list(previous_findings)} if self.paper_mode else {}
                 limitations = self.ask(
                     f"limitations/{i}",
                     "limitations",
@@ -1296,15 +1382,27 @@ class ResearchController(ResearchStages):
                         "task": self.adapter.context(),
                         "sources": self.sources,
                         "previous": limitations.model_dump() if limitations else None,
+                        **history,
+                        **({"objective": "Expand the cumulative set with missing actionable weaknesses "
+                            "of the original method. Retain supported prior findings and resolve verifier feedback."}
+                            if self.paper_mode else {}),
                     },
                     LimitationAssessment,
                 )
+                extracted = limitations.model_dump()
+                verification = {"task": self.adapter.context(), "assessment": extracted}
+                if self.paper_mode:
+                    verification.update(history, sources=self.sources, objective=(
+                        "Verify all current and prior findings against the original paper and task. "
+                        "Return the cumulative supported limitations, merging duplicates and rejecting "
+                        "unsupported claims. Set relevant=true only when this set is sufficiently complete "
+                        "to guide novel improvements. Otherwise describe the missing limitations in reason."
+                    ))
                 limitations = self.ask(
-                    f"verify/{i}",
-                    "verify_limitations",
-                    {"task": self.adapter.context(), "assessment": limitations.model_dump()},
-                    LimitationAssessment,
+                    f"verify/{i}", "verify_limitations", verification, LimitationAssessment,
                 )
+                if self.paper_mode:
+                    previous_findings.append({"extraction": extracted, "verification": limitations.model_dump()})
                 if limitations.relevant:
                     break
             if not limitations.relevant:
@@ -1314,7 +1412,7 @@ class ResearchController(ResearchStages):
             count = 1 if self.config.mode == "smoke" else (
                 self.config.workflow.seed_ideas if self.research_enabled else self.config.search_rounds + 1)
             if self.research_enabled:
-                self.admit_block("seed-generation", model_calls=count * 2)
+                self.admit_block("seed-generation", model_calls=count * (3 if self.paper_mode else 2))
                 ideas = self.research_seeds(limitations, count)
             else:
                 seeds = self.ask("seeds", "seeds", {
@@ -1345,8 +1443,7 @@ class ResearchController(ResearchStages):
                 )
             self.baseline_candidate = base
             if self.paper_mode:
-                if not self.paper_screen("baseline", base, self.baselines["full"], "reproduction"):
-                    raise EvidenceUnavailable("Baseline failed the specification check")
+                self.paper_baselines()
                 self.store.set("paper/baseline", self.store.put_json({
                     "published": self.config.workflow.paper.model_dump(),
                     "reproduced": {k: v.model_dump() for k, v in self.baselines.items()},
@@ -1384,6 +1481,7 @@ class ResearchController(ResearchStages):
                         "evolve",
                         {
                             "attempts": self.trials,
+                            **({"diagnostics": self.search_diagnostics(self.trials)} if self.paper_mode else {}),
                             "sources": self.sources,
                             "contract": self.adapter.context(),
                             "parent": parent,

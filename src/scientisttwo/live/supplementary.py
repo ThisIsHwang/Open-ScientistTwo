@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StringConstraints, model_validator
 
 from ..models import Record
-from .models import Candidate
+from .models import Candidate, SourceFile
 
 
 Identifier = Annotated[
@@ -86,6 +86,22 @@ class SupplementaryPlan(Record):
         return self
 
 
+class MultiFileSupplementaryPlan(SupplementaryPlan):
+    """Compiled parent edit for one component spanning several existing files."""
+
+    execution_kind: Literal["paired_control"]
+    changed_file: None = None
+    changed_files: list[str] = Field(min_length=2, max_length=24)
+
+    @model_validator(mode="after")
+    def distinct_paths(self):
+        if len(set(self.changed_files)) != len(self.changed_files):
+            raise ValueError("Supplementary paths must be unique")
+        for path in self.changed_files:
+            SourceFile(path=path, content="")
+        return self
+
+
 class ConcernDisposition(Record):
     concern_ids: list[Identifier] = Field(min_length=1, max_length=32)
     reason: Nonempty
@@ -111,8 +127,12 @@ class SupplementaryPlans(Record):
         return self
 
 
+class PaperSupplementaryPlans(SupplementaryPlans):
+    plans: list[SupplementaryPlan | MultiFileSupplementaryPlan] = Field(max_length=3)
+
+
 class SupplementaryDecision(Record):
-    plan: SupplementaryPlan
+    plan: SupplementaryPlan | MultiFileSupplementaryPlan
     status: Literal["accepted", "unfulfilled"]
     reasons: list[str]
     accepted_seeds: list[int]
@@ -321,7 +341,10 @@ def negotiate(
             )
         if plan.execution_kind == "repeat" and plan.changed_file is not None:
             reasons.append("An unchanged repeat cannot declare a changed file")
-        if plan.execution_kind == "paired_control" and not plan.changed_file:
+        if isinstance(plan, MultiFileSupplementaryPlan):
+            if not isinstance(request, PaperSupplementaryPlans):
+                reasons.append("Multi-file paired controls require the paper profile")
+        elif plan.execution_kind == "paired_control" and not plan.changed_file:
             reasons.append("A paired control must declare one existing changed file")
         for diagnostic in plan.diagnostics:
             if diagnostic.metric is not None and diagnostic.metric not in declared_metrics:

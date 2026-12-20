@@ -6,7 +6,8 @@ lifecycle for inspection and experimentation. It is not the authors' release or
 an empirical reproduction of their reported results.
 
 The [scientisttwo-codex-max profile](scientisttwo.md) adds paper-specific
-decision rules, Google-ranked literature, independent review agents, evidence
+decision rules, a Codex tool workspace, OpenAlex and Semantic Scholar discovery,
+independent review agents, evidence
 re-execution and optional benchmark aggregation. The following table describes
 the older general-purpose profiles and the default pilot.
 

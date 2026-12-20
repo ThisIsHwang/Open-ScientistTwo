@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import xml.etree.ElementTree as ET
 
-from pydantic import Field, model_validator
+from pydantic import Field, TypeAdapter, model_validator
 
 from . import browser_search, index_transport, vertex
 from ..models import Record
@@ -120,8 +120,18 @@ class NoveltyAssessment(Record):
     status: Literal["verified_scope", "unverified"] = "unverified"
 
 
+class SeedNoveltyAssessment(NoveltyAssessment):
+    """Only the paper seed loop can act on a request to regenerate."""
+
+    seed_decision: Literal["Accept", "Regenerate"]
+    feedback: str = Field(min_length=1)
+
+
+_ASSESSMENT = TypeAdapter(SeedNoveltyAssessment | NoveltyAssessment)
+
+
 class NoveltyValidation(Record):
-    assessment: NoveltyAssessment
+    assessment: SeedNoveltyAssessment | NoveltyAssessment
     effective_status: Literal["verified_scope", "unverified"]
     evidence_sufficient: bool
     usable_reference_count: int
@@ -900,7 +910,7 @@ class FrozenLiteratureProvider:
 
 def validate_novelty(assessment: NoveltyAssessment | dict, bundle: dict) -> NoveltyValidation:
     """Return independent evidence validation without modifying the raw model response."""
-    assessment = NoveltyAssessment.model_validate(assessment).model_copy(deep=True)
+    assessment = _ASSESSMENT.validate_python(assessment).model_copy(deep=True)
     sources = {source["id"]: SourceRecord.model_validate(source) for source in bundle["sources"]}
     unknown = set(assessment.source_ids) - set(sources)
     if unknown:

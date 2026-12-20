@@ -162,11 +162,15 @@ def test_insufficient_sources_and_failed_network_are_not_novelty(tmp_path):
             failed.find(["unknown"], minimum=0)
 
 
-def test_standalone_dry_run_without_authorization(tmp_path):
+def test_standalone_dry_run_without_authorization(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENALEX_API_KEY", raising=False)
+    monkeypatch.delenv("SEMANTIC_SCHOLAR_API_KEY", raising=False)
     runner = CliRunner()
     result = runner.invoke(app, ["check", str(EXAMPLE)])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["max_calls"] == 20
+    assert json.loads(result.output)["search_provider"] == "openalex_s2"
+    assert json.loads(result.output)["openalex_s2_configured"] is False
     for extra in ([], ["--allow-live"]):
         result = runner.invoke(
             app, ["run", str(EXAMPLE), str(tmp_path / "no-run"), "--model", "example", *extra]
@@ -412,18 +416,18 @@ def test_separate_google_and_public_benchmark_reporting():
         )
 
 
-def test_browser_is_default_and_scholar_requires_explicit_selection(tmp_path, monkeypatch):
+def test_indexes_are_default_and_google_scholar_requires_explicit_selection(tmp_path, monkeypatch):
     from scientisttwo.research import literature
     from scientisttwo.research.policy import PAPER_PROFILE, profile_updates
     from test_scientisttwo_v1 import PROBLEM
 
-    assert PROBLEM.search_provider == "browser"
-    assert profile_updates(PAPER_PROFILE)["workflow"].literature["providers"] == ["browser"]
+    assert PROBLEM.search_provider == "openalex_s2"
+    assert profile_updates(PAPER_PROFILE)["workflow"].literature["providers"] == ["openalex_s2"]
     assert (
         TASK.validate_python(
             {**JOB, "task": "hmax", "human_review": ["ok"], "ai_review": "ok"}
         ).search_provider
-        == "browser"
+        == "openalex_s2"
     )
     calls = []
     key = "fake-transport-only"

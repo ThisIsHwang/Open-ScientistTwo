@@ -397,6 +397,18 @@ class ControllerTransport:
                           response_instruction=EVIDENCE_AUTHORITY_INSTRUCTION + " " + inputs["response_instruction"])
             inputs["method_protocol_context"] = self.writer_context
             if getattr(self.controller, "paper_mode", False):
+                # The official writer also refines its initial draft internally.
+                # Only an edit to a controller-supplied prior manuscript is a
+                # Draft Enhancer call. Review and formatting checks stay separate.
+                if self.previous_latex is not None and request.role in {
+                    "content_refinement", "format_revision"
+                }:
+                    inputs["paper_draft_enhancement"] = True
+                    inputs["instruction"] = (
+                        EVIDENCE_AUTHORITY_INSTRUCTION + " Execute the supplied revision with the "
+                        "ScientistTwo manuscript tools. Stage the complete requested output with "
+                        "its original fences. Use only the supplied evidence and media."
+                    )
                 inputs["paper_contract"] = {
                     "problem": self.controller.config.workflow.paper.model_dump(),
                     "attribution": store.json(store.get("paper/current_attribution")),

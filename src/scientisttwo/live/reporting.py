@@ -102,6 +102,7 @@ def write_report(store, config, synthetic):
             "input_id": config.workflow.paper.benchmark_id,
             "reasoning_effort": config.provider.reasoning_effort,
             "protocol_ref": store.get("paper/protocol"),
+            "coding_harness": (paper_record("protocol") or {}).get("coding_harness"),
             "full_set_good": store.get("paper/successes", []),
             "rounds": [item for i in range(5) if (item := paper_record(f"round/{i}"))],
             "integrity_ref": store.get("paper/current_integrity"),

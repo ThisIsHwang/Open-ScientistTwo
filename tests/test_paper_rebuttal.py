@@ -1,0 +1,208 @@
+"""Paper mode uses the exact reviewed draft, full review and approved experiments."""
+
+import json
+
+import pytest
+from pydantic import ValidationError
+
+from scientisttwo.live.models import Candidate
+from scientisttwo.live.output_contracts import AgentOutputError
+from scientisttwo.live.parent_audit import audit_parent_edits
+from scientisttwo.live.supplementary import PaperSupplementaryPlans, SupplementaryNegotiation
+from scientisttwo.research.contracts import PaperSupplementaryDesigns, SupplementaryDesigns
+from scientisttwo.research.paper_audit import verify_paper
+from scientisttwo.store import IntegrityError
+from test_scientisttwo_v1 import make
+
+
+@pytest.fixture
+def campaign(tmp_path, monkeypatch):
+    monkeypatch.setattr("scientisttwo.research.literature.time.sleep", lambda _delay: None)
+    controller, store, roles = make(tmp_path, rebuttal=True)
+    try:
+        yield controller, store, roles
+    finally:
+        store.close()
+
+
+def test_full_feedback_multifile_execution_and_draft_enhancer(campaign):
+    controller, store, _ = campaign
+    scripted = controller.backend.responder
+    planner, writer, screens = [], [], []
+
+    def respond(role, inputs):
+        if role == "rebuttal_planner":
+            planner.append(inputs)
+            output = scripted(role, inputs)
+            output["plans"][0]["change_plan"]["changed_files"].append("train.py")
+            return output
+        if role == "rebuttal_coder":
+            # One synthetic feature control changes both training and prediction.
+            edits = []
+            for file in inputs["parent"]["files"]:
+                before = file["content"]
+                after = before.replace("rcond=None", "rcond=0.001").replace(
+                    "values, np.ones", "values * 0.5, np.ones"
+                )
+                edits.append(dict(path=file["path"], before=before, after=after, reason="Scale"))
+            return dict(
+                parent_source_ref=inputs["parent"]["parent_source_ref"],
+                edits=edits,
+                description="Synthetic multi-file control",
+            )
+        if role == "paperorchestra_model":
+            writer.append(inputs)
+        if role == "paper_rules" and inputs["purpose"] == "rebuttal":
+            screens.append(inputs["result"]["id"])
+        return scripted(role, inputs)
+
+    controller.backend.responder = respond
+    state = controller.run()
+    assert state["outcome"] == "development_improvement", state
+    assert len(planner) == 1
+    assert planner[0]["action_contract"]["editable_existing_files"] == ["custom.py", "train.py"]
+    peer_ref = store.get("paper/peer/method/0/review/0")
+    verdict = store.json(peer_ref)["review"]
+    assert verdict["questions"] == ["More tests?"]
+    assert planner[0]["feedback"]["scientific_review"] == verdict
+    assert planner[0]["feedback"]["scholarpeer_ref"] == peer_ref
+    assert screens == ["method/0/rebuttal/0/matched/2", "method/0/rebuttal/0/0/control"]
+
+    edits = []
+    for inputs in writer:
+        role = inputs["upstream_role"]
+        enhanced = inputs["scripted_previous_latex"] is not None and role in {
+            "content_refinement",
+            "format_revision",
+        }
+        assert inputs.get("paper_draft_enhancement", False) is enhanced
+        if enhanced and role == "content_refinement" and "peer_rebuttal" in inputs["prompt"]:
+            payload = inputs["prompt"].split(
+                "--- FROZEN SCIENTISTTWO MANUSCRIPT REVISION REQUEST ---\n"
+            )[1]
+            revision = json.JSONDecoder().raw_decode(payload)[0]["manuscript_revision"]
+            feedback = revision["feedback"]
+            assert feedback["scientific_review"] == verdict
+            assert feedback["scholarpeer_ref"] == peer_ref
+            assert feedback["supplementary_coverage"][0]["observation_ids"] == screens
+            bundle = store.json(store.json(peer_ref)["bundle_ref"])
+            assert revision["previous_draft"]["manuscript_ref"] == bundle["manuscript_ref"]
+            edits.append(role)
+    assert edits and any(i["upstream_role"] == "peer_review" for i in writer)
+    key = "method/0/rebuttal/0"
+    plans = PaperSupplementaryPlans.model_validate(
+        store.json(store.get("research-supplementary-plan/" + key))
+    )
+    record = store.json(store.get("supplementary/" + key))
+    decision = SupplementaryNegotiation.model_validate(record["negotiation"]).decisions[0]
+    assert decision.status == "accepted" and decision.plan == plans.plans[0]
+    assert decision.plan.changed_files == ["custom.py", "train.py"]
+    assert any(
+        set(item["changed_paths"]) == {"custom.py", "train.py"}
+        for item in audit_parent_edits(store, controller.adapter)
+    )
+    assert verify_paper(store, controller.config)[0]["verified_reviews"] == 2
+
+    # An extra undeclared edit or missing declared edit must fail before execution.
+    original = Candidate.model_validate(store.get("live_best")["candidate"])
+    partial = decision.plan.candidate.model_copy(deep=True)
+    for source in partial.files:
+        if source.path == "train.py":
+            source.content = next(f.content for f in original.files if f.path == source.path)
+    with pytest.raises(AgentOutputError, match="declared existing"):
+        controller.validate_control(
+            original, decision.plan.model_copy(update={"candidate": partial}), allow_repeat=True
+        )
+
+
+@pytest.mark.parametrize("arm", ["matched/2", "0/control"])
+def test_rebuttal_rule_violation_blocks_enhancement(campaign, arm):
+    controller, store, roles = campaign
+    scripted = controller.backend.responder
+    target = "method/0/rebuttal/0/" + arm
+
+    def reject(role, inputs):
+        if role == "paper_rules" and inputs["result"]["id"] == target:
+            return dict(supported=False, reason="Synthetic specification violation", corrections=[])
+        return scripted(role, inputs)
+
+    controller.backend.responder = reject
+    state = controller.run()
+    assert state["outcome"] == "paper_evidence_incomplete", state
+    assert target in state["reason"]
+    assert not store.json(store.get("paper/rules/" + target))["decision"]["supported"]
+    assert roles.count("peer_review") == 1
+    assert not store.get("manuscript/method/0/draft/1") and not store.get("live_frozen")
+    assert not controller.supplementary_coverage()[0]["observation_ids"]
+
+
+def test_rebuttal_rejects_misbound_peer_feedback(campaign, monkeypatch):
+    controller, store, roles = campaign
+    original = controller.review_draft
+
+    def corrupt(*args, **kwargs):
+        review = original(*args, **kwargs)
+        report = store.json(store.get("paper/current_peer"))
+        report["review"]["questions"] = ["Substituted after reviewer approval"]
+        ref = store.put_json(report)
+        store.set("paper/current_peer", ref)
+        store.set("paper/peer/" + report["key"], ref)
+        return review
+
+    monkeypatch.setattr(controller, "review_draft", corrupt)
+    with pytest.raises(IntegrityError, match="ScholarPeer rebuttal feedback"):
+        controller.run()
+    assert "rebuttal_planner" not in roles
+
+
+def test_multifile_scope_is_paper_only_and_never_allowed_for_repeats():
+    plan = dict(
+        id="paired1",
+        purpose="One matched component",
+        concern_ids=["Q1"],
+        execution_kind="paired_control",
+        seed_count=1,
+        diagnostics=[{"kind": "metric", "metric": "mse"}],
+        change_plan=dict(changed_files=["custom.py", "train.py"], reason="Feature scaling"),
+    )
+    assert PaperSupplementaryDesigns(plans=[plan]).plans[0].change_plan.changed_files == [
+        "custom.py",
+        "train.py",
+    ]
+    with pytest.raises(ValidationError, match="one declared component file"):
+        SupplementaryDesigns(plans=[plan])
+    with pytest.raises(ValidationError, match="reuse the frozen method"):
+        PaperSupplementaryDesigns(plans=[dict(plan, execution_kind="repeat")])
+
+
+def test_second_rebuttal_preserves_both_rounds_for_a_recurring_concern(campaign):
+    controller, store, roles = campaign
+    scripted = controller.backend.responder
+    reviews, questions = [], []
+
+    def respond(role, inputs):
+        output = scripted(role, inputs)
+        if role == "peer_review":
+            if len(reviews) == 1:
+                output = {**reviews[0], "questions": ["Repeat again on fresh seeds?"]}
+            reviews.append(output)
+        if role == "rebuttal_planner":
+            questions.append(inputs["feedback"]["scientific_review"]["questions"])
+            output["plans"][0].update(execution_kind="repeat", change_plan=None)
+        return output
+
+    controller.backend.responder = respond
+    state = controller.run()
+    assert state["outcome"] == "development_improvement", state
+    assert questions == [["More tests?"], ["Repeat again on fresh seeds?"]]
+    assert roles.count("peer_review") == 3 and "rebuttal_coder" not in roles
+    history = controller.supplementary_context()
+    assert len(history) == 2
+    first, second = (entry["coverage"][0] for entry in history)
+    assert first["concern_id"] == second["concern_id"]
+    assert first["observation_ids"] != second["observation_ids"]
+    for row in (first, second):
+        assert store.get("paper/rules/" + row["observation_ids"][0])
+    responses = store.json(store.get("research_manuscript"))["concern_responses"]
+    assert len(responses) == 1 and responses[0]["experiment_ids"] == second["observation_ids"]
+    assert verify_paper(store, controller.config)[0]["verified_reviews"] == 3
