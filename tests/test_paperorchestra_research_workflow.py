@@ -96,7 +96,9 @@ def test_new_manifest_writer_defaults_preserve_explicit_alternative_and_smoke(
         tmp_path, monkeypatch, mode, alternative, expected):
     from scientisttwo.live.models import LiveSpec
 
-    app, args, output, preflights = cli_creation(tmp_path, monkeypatch)
+    from scientisttwo.live.cli import pilot_app as app
+    _, args, output, preflights = cli_creation(tmp_path, monkeypatch)
+    args[0] = "native-create"
     args += ["--mode", mode]
     if alternative:
         args += ["--writer-backend", alternative]
@@ -117,7 +119,9 @@ def test_new_manifest_writer_defaults_preserve_explicit_alternative_and_smoke(
 @pytest.mark.parametrize("missing", ["image", "invalid_checkout"])
 def test_default_research_writer_missing_prerequisite_fails_before_preflight_or_model(
         tmp_path, monkeypatch, missing):
-    app, args, output, preflights = cli_creation(tmp_path, monkeypatch)
+    from scientisttwo.live.cli import pilot_app as app
+    _, args, output, preflights = cli_creation(tmp_path, monkeypatch)
+    args[0] = "native-create"
     args += ["--mode", "research"]
     args += ["--paperorchestra-root", str(tmp_path / "absent-checkout")]
     if missing != "image":

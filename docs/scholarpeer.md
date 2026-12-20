@@ -1,9 +1,9 @@
 # ScholarPeer with Codex max
 
-The [ScientistTwo paper profile](scientisttwo.md) runs this reviewer after
-each manuscript integrity check. The reviewer also works on a single paper.
-Its model calls use the repository's restricted Codex backend with
-`model_reasoning_effort="max"`. Each job must have an explicit model.
+The [ScientistTwo workflow](scientisttwo.md) runs ScholarPeer after a
+manuscript passes integrity checks. It inherits the campaign's Codex model,
+which defaults to `gpt-6.3-astra` with `model_reasoning_effort="max"`.
+The standalone `scholarpeer run` command requires an explicit model.
 
 ## Choose a search provider
 
@@ -29,7 +29,7 @@ query count and available usage metadata. The controller discards generated
 answer text and only accepts article identifiers from grounding metadata.
 The controller uses Codex max for the actual ScholarPeer roles.
 
-All modes require explicit permission for outbound literature queries. Rankings
+All providers require explicit permission for outbound literature queries. Rankings
 and coverage differ across providers. Reports keep them separate.
 A key-free search still uses the network. Codex usage and computing resources
 are separate. The model receives the manuscript and reviews. Only use material
@@ -52,9 +52,19 @@ indexes return current abstracts, which may have changed since publication.
 
 ScholarPeer tries up to three pages of the two indexes before requesting
 arXiv and Crossref for a shortfall. For optional lookups the target is two
-papers. During paper discovery the controller checks the first page of each
-index against the configured minimum and source cap. The search log records
-which services actually responded. An incomplete search limits novelty claims.
+papers. The search log records the services used and eligible source IDs.
+An incomplete search limits novelty claims.
+
+Following [ScholarPeer §3.1 and G.7](https://arxiv.org/abs/2601.22638v2),
+the initial survey, three expansions and claim-specific novelty searches
+select arXiv records and top-tier conference papers. The implementation uses
+established conference aliases and additional venue names suggested during
+domain and claim analysis. It checks venue metadata before merging the two
+index rankings, so a journal entry cannot hide an eligible arXiv copy. The
+G.5 baseline scout applies its own three-year window. The transcript records
+the selected references, sources for missing baselines and citations supporting
+individual answers. [PaperOrchestra discovery](paperorchestra.md#literature-review-on-a-new-scientisttwo-draft)
+has a separate matching policy.
 
 Semantic Scholar requests, including retries, share a 1.05-second minimum
 start interval across controller processes using the same home directory.
@@ -121,7 +131,7 @@ Specify venue guidance and examples if available.
 uv run --frozen scientisttwo scholarpeer check submission.json
 
 uv run --frozen scientisttwo scholarpeer run submission.json runs/review-01 \
-  --model "$CODEX_MODEL" --allow-live --allow-literature-network
+  --model gpt-6.3-astra --allow-live --allow-literature-network
 ```
 
 The first command checks input and prompt integrity offline. The second writes
@@ -134,9 +144,13 @@ observed tokens per standalone job. These are stop conditions, not cost quotes.
 
 For a full research run, set `review_cutoff` and `search_provider` in the
 [paper problem](../examples/scientisttwo-problem.example.json). The research
-controller runs the reviewer automatically and uses the raw score to guide
-rebuttals. Its budget includes all model calls, output corrections and literature
-requests. The standalone commands are optional.
+controller uses the raw score to guide rebuttals. At 8 or above it proceeds
+to meta-review. Below 8 the planner receives the complete report if a
+rebuttal cycle remains. A score alone does not authorize new experiments.
+Independent reviews can reuse local concern IDs. If the text or category
+changes, the controller preserves the original response and records a distinct
+ID for the new concern. The audit checks both representations against the
+planner's inputs, execution records and reported coverage.
 
 ## What is reproduced
 

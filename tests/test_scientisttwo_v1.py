@@ -89,6 +89,7 @@ def make(
     rebuttal=False,
     publication=1.0,
     provider="vertex_google",
+    relative_guardrail=False,
 ):
     original, store, runner, agents, scientific = campaign(
         tmp_path, reject=reject, reject_controls=reject_controls, rebuttal=rebuttal
@@ -102,7 +103,7 @@ def make(
     )
     workflow = changes.pop("workflow").model_dump()
     workflow.update(
-        writer_backend="paperorchestra", compiler_image=IMAGE, paperorchestra_max_calls=13
+        writer_backend="paperorchestra", compiler_image=IMAGE, paperorchestra_max_calls=54
     )
     values.update(
         **changes,
@@ -111,6 +112,8 @@ def make(
         max_calls=500,
         max_experiments=120,
     )
+    if relative_guardrail:
+        values["development"]["metric_specs"] = {"mse": {"direction": "minimize", "max_degradation": 0.0}}
     config = LiveSpec.model_validate(values)
     runner.config = runner.budget.config = config
     runner.raw_executor = WorkflowContainerTransport(scientific)
@@ -122,20 +125,49 @@ def make(
         if role in ("initial_idea", "additional_idea"):
             seed = fallback(role, inputs)
             seed["hypothesis"] = f"Synthetic offset mechanism {inputs['index']}"
+            seed.update(novelty_score=None, novelty_scope="not_assessed",
+                        public_query="synthetic offset tests")
             return seed
+        if role == "full_set_engineer":
+            source = next(item["content"] for item in inputs["parent"]["files"] if item["path"] == "custom.py")
+            offset = "0.125" if "meta" in inputs["feedback"] else "0.25"
+            return {
+                "idea": {
+                    "title": "Revised offset",
+                    "hypothesis": f"An offset of {offset} reduces synthetic prediction error",
+                    "novelty_score": None,
+                    "novelty_scope": "not_assessed",
+                    "source_ids": ["task"],
+                    "evidence_ids": [inputs["incumbent"]["id"]],
+                },
+                "change_plan": {"changed_files": ["custom.py"], "reason": "Reduce offset"},
+                "patch": {
+                    "parent_source_ref": inputs["parent"]["parent_source_ref"],
+                    "description": "Reduce synthetic offset",
+                    "edits": [{"path": "custom.py", "before": source,
+                               "after": re.sub(r"OFFSET = [^\n]+", f"OFFSET = {offset}", source),
+                               "reason": "Address the critique"}],
+                },
+            }
+        if role == "result_comparison":
+            return {"decision": "Good", "reason": "Fixture comparison"}
+        if role == "full_set_coder":
+            value = fallback(role, inputs)
+            idea = value.get("idea") or value.get("revised_idea")
+            if idea:
+                idea.update(novelty_score=None, novelty_scope="not_assessed")
+            return value
         if role == "evolve":
             return {
                 "idea": {
                     "title": f"Evolution {roles.count(role)}",
                     "hypothesis": "Reduce offset",
-                    "novelty_score": 0,
-                    "novelty_scope": "fixture",
+                    "novelty_score": None,
+                    "novelty_scope": "not_assessed",
                     "source_ids": ["task"],
                 },
                 "change_plan": {"changed_files": ["custom.py"], "reason": "Synthetic test"},
             }
-        if role == "paper_query":
-            return {"query": "synthetic offset tests"}
         if role == "novelty_checker":
             assert len(inputs["literature"]["sources"]) == 2
             result = {**fallback(role, inputs), "status": "verified_scope"}
@@ -148,15 +180,24 @@ def make(
             result = fallback(role, inputs)
             for plan in result["plans"]:
                 plan["known_confounds"] = []
+                plan["design_review"] = {
+                    "decision": "Reject" if reject_controls else "Accept",
+                    "reason": "Synthetic design check",
+                    "confounds": [],
+                }
             return result
+        if role == "paper_references":
+            return {"supported": True, "reason": "Synthetic search check", "corrections": [],
+                    "checked_keys": inputs["cited_keys"]}
         if role in ("paper_rules", "paper_alignment"):
-            return {"supported": True, "reason": "Synthetic check", "corrections": []}
-        if role == "control_reviewer" and not reject_controls:
-            return {
-                "decision": "Accept",
-                "reason": "Matched synthetic offset control",
-                "confounds": [],
-            }
+            result = {"supported": True, "reason": "Synthetic check", "corrections": []}
+            if "ablation" in inputs:
+                result["control_review"] = {
+                    "decision": "Accept",
+                    "reason": "Matched synthetic offset control",
+                    "confounds": [],
+                }
+            return result
         if role == "paper_attribution":
             return {
                 "decision": "Good",
@@ -361,7 +402,7 @@ def test_scientisttwo_end_to_end(tmp_path):
         assert report["stages"][:3] == [
             "official_outline_agent", "official_hybrid_literature_agent", "official_section_writing_agent"
         ]
-        assert report["completed_calls"] == 13
+        assert report["completed_calls"] == 23
         assert report["literature"]["cited"] == report["literature"]["registry"]
         calls = [json.loads(p.read_bytes()) for p in sorted((attempt / "model_calls").glob("*.json"))]
         assert [c["role"] for c in calls[:3]] == ["outline", "literature_review", "section_writing"]
@@ -376,11 +417,12 @@ def test_scientisttwo_end_to_end(tmp_path):
         transcript = store.json(store.get("paper/current_peer"))
         assert len(transcript["calls"]) == 20 and len(transcript["qa"]) == 10
         assert transcript["initial_references"] == 30 and transcript["expanded_references"] == 33
-        assert roles.count("paper_tables") == 10 and roles.count("rebuttal_planner") == 1
+        assert roles.count("paper_tables") == 0 and roles.count("rebuttal_planner") == 1
         assert roles.count("paper_meta") == 1 and "meta" not in roles
-        assert store.json(store.get("paper/table_summary"))["gain_percent"] == 93.75
+        assert store.get("paper/table_summary") is None
+        assert not any("paper-recheck/" in r[0] for r in store.db.execute("SELECT key FROM live_operations"))
         proof = store.json(store.get("paper/current_integrity"))
-        assert len(proof["reexecuted"]) >= 5
+        assert len(proof["observed"]) >= 5
         assert proof["citations"]["cited_count"] == 1 and proof["alignment"]["supported"]
         assert store.get("live_final") and not store.verify()
         assert verify_paper(store, c.config)[0]["gain_percent"] == 93.75
@@ -423,6 +465,11 @@ def test_registry_coverage_and_heldout_separation():
     assert result["success_percent"] == pytest.approx(100 / 107)
     assert result["successful_only"]["mean_gain_percent"] == 12
     assert result["held_out"]["average"] == 6.5
+    rows[0]["gain_percent"] = None
+    zero = summarize(rows)
+    assert (zero["successes"], zero["failures"]) == (1, 106)
+    assert zero["successful_only"]["mean_gain_percent"] is None
+    assert zero["successful_only"]["mean_internal_score"] == 8
     with pytest.raises(ValueError, match="unbound"):
         summarize(rows, [held.model_copy(update={"pdf_sha256": "f" * 64})])
     with pytest.raises(ValueError, match="Duplicate"):
@@ -478,14 +525,14 @@ def test_interrupt_at_round_boundary_does_not_repeat_work(tmp_path, monkeypatch)
         store.close()
 
 
-@pytest.mark.parametrize("violates_original_guardrails", [False, True])
-def test_substantive_revision_repeats_ablation_and_review(tmp_path, violates_original_guardrails):
-    c, store, roles = make(tmp_path)
+@pytest.mark.parametrize("rejection", [None, "guardrails", "comparison", "rules", "attribution"])
+def test_substantive_revision_repeats_ablation_and_review(tmp_path, rejection):
+    c, store, roles = make(tmp_path, relative_guardrail=True)
     compare = c.comparison
 
     def check_original(result, reference):
         outcome = compare(result, reference)
-        if (violates_original_guardrails and result.id == "meta/0"
+        if (rejection == "guardrails" and result.id == "meta/0"
                 and reference.id == c.baselines["full"].id):
             outcome.update(valid=False, improved=False)
         return outcome
@@ -497,23 +544,36 @@ def test_substantive_revision_repeats_ablation_and_review(tmp_path, violates_ori
         result = previous(role, inputs)
         if role == "paper_meta" and roles.count("paper_meta") == 1:
             result["decision"] = "Refine"
-        if role == "implement" and "parent" in inputs and "paper_meta" in roles:
-            edit = result["edits"][0]
-            edit["after"] = edit["after"].replace("OFFSET = 0.25", "OFFSET = 0.125")
+        if role == "full_set_engineer":
+            assert inputs["feedback"]["meta"]["reason"] == "Scripted verdict"
+            assert inputs["feedback"]["evidence"]
+        if role == "result_comparison" and rejection == "comparison":
+            assert inputs["comparison"]["improved"]
+            result.update(decision="Bad", reason="Methodology objection")
+        if role == "paper_rules" and rejection == "rules" and inputs["result"]["id"] == "meta/0":
+            result.update(supported=False, reason="Invalid method")
+        if role == "paper_attribution" and roles.count(role) == 2 and rejection == "attribution":
+            result.update(decision="Reject", supporting_control_ids=[])
         return result
 
     c.backend.responder = revise
     try:
         state = c.run()
         assert state["outcome"] == "development_improvement", state
-        if violates_original_guardrails:
+        assert roles.count("full_set_engineer") == 1
+        assert roles.count("result_comparison") == (0 if rejection == "rules" else 1)
+        assert "refine" not in roles and not store.get("request/meta/0/implement")
+        report = verify_paper(store, c.config)[0]
+        assert report["full_set_refinements"] == 1
+        if rejection:
             assert store.get("live_frozen")["best"]["id"] != "meta/0"
-            assert roles.count("ablation_planner") == 1
-            assert verify_paper(store, c.config)[0]["gain_percent"] == 93.75
+            assert roles.count("ablation_planner") == (2 if rejection == "attribution" else 1)
+            assert roles.count("peer_summary") == 1
+            assert report["gain_percent"] == 93.75
             return
         assert roles.count("paper_meta") == roles.count("ablation_planner") == 2
         assert roles.count("peer_summary") == 2
         assert store.get("live_frozen")["best"]["id"] == "meta/0"
-        assert verify_paper(store, c.config)[0]["gain_percent"] == 98.4375
+        assert report["gain_percent"] == 98.4375
     finally:
         store.close()

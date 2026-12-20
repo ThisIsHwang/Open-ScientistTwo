@@ -22,7 +22,7 @@ revision remain separate responsibilities.
 
 ## Reasoning effort
 
-This fork fixes `provider.reasoning_effort` at `"max"`. Omitting the field
+This project fixes `provider.reasoning_effort` at `"max"`. Omitting the field
 selects the same value. Other values fail validation. The preflight check
 prints the requested effort without sending a model request.
 
@@ -138,7 +138,7 @@ uv run scientisttwo live-pilot run \
 uv run scientisttwo live-pilot resume runs/live-example --allow-live
 ```
 
-For a native task, `live create` exposes `--provider`, `--base-url`,
+For native adapter diagnostics, `live-pilot native-create` exposes `--provider`, `--base-url`,
 `--api-key-env`, `--max-output-tokens`, `--structured-output`, `--vision` and
 optional provider controls. It requires the task's existing readiness gates.
 `live check` performs provider-specific checks without contacting a model.
@@ -146,8 +146,7 @@ optional provider controls. It requires the task's existing readiness gates.
 The existing `--executable` option is specific to Codex. Remote paired-study
 relays, their historical repair operators, and the standalone PaperOrchestra CLI
 retain their Codex-specific live transport. The `legacy-live-v1` engine also
-remains Codex-only; API providers require `research-v2`. Use the shared `live-pilot` or native
-`live` research paths for API-backed PaperOrchestra campaigns.
+remains Codex-only; API providers require `research-v2`. Use `live-pilot` for API provider diagnostics. Standard research uses Codex max.
 
 ## Accounting and recovery
 

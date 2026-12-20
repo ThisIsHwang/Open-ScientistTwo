@@ -23,7 +23,7 @@ def normalize_redundant_numeric_claims(
 ):
     """Remove only exact numeric claim wrappers redundant with an outer claim.
 
-    Every removed measured/derived claim must be wholly inside one interpretation
+    Every removed numerical claim must be wholly inside one interpretation
     carrying the same evidence and attribution scope. A retained independent
     aggregate numeric binding must validate the same literal interval and value.
     All other overlaps and all subsequent original-binder failures remain fatal.
@@ -54,7 +54,7 @@ def normalize_redundant_numeric_claims(
                 parent, child = right, left
             else:
                 raise ValueError("Crossing or identical claim overlaps cannot be normalized")
-            if (parent.claim.kind != "interpretation" or child.claim.kind not in {"measured", "derived"}
+            if (parent.claim.kind != "interpretation" or child.claim.kind not in {"measured", "derived", "published"}
                     or len(child.claim.evidence_ids) != 1
                     or child.claim.evidence_ids[0] not in parent.claim.evidence_ids
                     or child.claim.attribution_scope != parent.claim.attribution_scope

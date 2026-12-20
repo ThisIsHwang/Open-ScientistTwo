@@ -80,7 +80,7 @@ def invocation_scope(store, role, inputs, sources):
 
     if role == "evolve":
         visit(inputs.get("attempts", []))
-    elif role == "refine":
+    elif role in {"refine", "full_set_engineer"}:
         visit(inputs.get("incumbent", {}))
         visit(inputs.get("feedback", {}))
     elif role == "draft":

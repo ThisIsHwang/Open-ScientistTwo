@@ -64,7 +64,8 @@ def test_repaired_full_success_and_failed_handoff_rescreen(tmp_path):
 
     def respond(role, inputs):
         if role == "engineer":
-            return with_offset(inputs["candidate"], 0.4).model_dump()
+            return {**with_offset(inputs["candidate"], 0.4).model_dump(),
+                    "revised_hypothesis": "Reduce offset to 0.4 to lower error"}
         if role == "full_set_coder":
             controller.backend.handoff = (
                 "scientific" if inputs["subset_result"]["id"] == "search/0/0/subset/0" else None

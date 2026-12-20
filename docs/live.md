@@ -1,13 +1,12 @@
-# Explicit live execution
+# Live execution
 
-For the paper-derived workflow, see [ScientistTwo with Codex max](scientisttwo.md).
-Use `live create --paper-problem` with a prepared native task. This profile
-uses an explicit network grant for literature retrieval.
+[Prepare a ScientistTwo study](scientisttwo.md) with `live create`. The
+controller reads `problem.json` beside the task manifest by default.
+`run` uses `study.json` unless you explicitly specify a different input.
+Both `live run` and the short command require authorization for model calls
+and literature retrieval. Keep credentials out of JSON, logs and commits.
 
-The default `run` command uses scripted agents. Live execution is a separate
-opt-in path that can consume model quota and compute. Authenticate the selected
-model transport outside this repository; do not put credentials in task JSON,
-manifests, reports, or committed files.
+## Adapter diagnostics
 
 Providers include Codex CLI, OpenAI, Anthropic/Claude, and custom
 OpenAI-compatible endpoints. See [model providers](model-providers.md) for API
@@ -32,7 +31,7 @@ backends without requiring Codex. The example declares 40 calls, a 400,000 obser
 illustrative ceilings, not an estimate that the full workflow will finish.
 The writer is explicitly `canonical` and literature is local-only.
 
-After preparing the [CPU worker](../README.md#start-with-the-cpu-example), freeze
+After preparing the [CPU worker](../README.md#offline-cpu-example), freeze
 the launch without making model calls:
 
 ```sh
@@ -83,10 +82,10 @@ Keep the watcher process running for the duration of the pilot.
 
 Older campaigns need the exact implementation that created their manifest.
 For an older Codex pilot that omits effort, use its original CLI with
-`live-pilot resume` and pass the absolute path to this fork's
+`live-pilot resume` and pass the absolute path to this project's
 [`scripts/codex-max`](../scripts/codex-max) via `--executable`. The wrapper
 applies only to future calls and rejects conflicting effort flags. New
-campaigns in this fork already include the setting.
+campaigns in this project already include the setting.
 
 ## Optional writing and benchmark research
 
@@ -100,12 +99,8 @@ The pinned writing engine is included and is used by default;
 calls, binding steps, and PDF work consume the same overall campaign budget.
 Do not infer a sufficient budget from the scripted example.
 
-The separate native `live create --mode research` command defaults to
-PaperOrchestra and requires a configured PDF image; canonical
-writing is an explicit alternative. `live-pilot` uses the writer in its options
-file. Both paths freeze their selected configuration rather than silently
-switching writers. Inspect `scientisttwo live --help` and the
-[benchmark adapter guide](benchmarks.md) before preparing native tasks.
+Use `live-pilot native-create` for legacy provider and adapter fixtures.
+The research command always prepares the full ScholarPeer and PaperOrchestra workflow.
 
 A useful live result must report the exact status, accounting completeness,
 development/final boundary, and any operator intervention. A budget-exhausted

@@ -13,11 +13,16 @@ from ..literature import ArxivLiteratureProvider, SourceRecord, _normalize_arxiv
 from ...store import digest
 from .search import arxiv_entries, normalize, _terms, _proceedings
 
-VENUE = re.compile(
+_CONFERENCE_NAMES = (
     r"\b(?:NeurIPS|NIPS|ICLR|ICML|CVPR|ICCV|ECCV|ACL|EMNLP|NAACL|AAAI|IJCAI|AISTATS|KDD|"
-    r"SIGIR|ICRA|COLT|PMLR|JMLR|TMLR|TPAMI|Neural Information Processing Systems|"
+    r"SIGIR|ICRA|COLT|Neural Information Processing Systems|"
     r"International Conference on (?:Machine Learning|Learning Representations)|"
-    r"Computer Vision and Pattern Recognition|Association for Computational Linguistics)\b",
+    r"Computer Vision and Pattern Recognition|Association for Computational Linguistics)\b"
+)
+VENUE = re.compile(_CONFERENCE_NAMES + r"|\b(?:PMLR|JMLR|TMLR|TPAMI)\b", re.I)
+CONFERENCE = re.compile(
+    _CONFERENCE_NAMES + r"|\b(?:(?:International|European) Conference on Computer Vision|"
+    r"Empirical Methods in Natural Language Processing)\b",
     re.I,
 )
 

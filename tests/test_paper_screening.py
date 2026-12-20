@@ -4,7 +4,7 @@ import pytest
 
 from scientisttwo.live.models import Candidate, Observation
 from scientisttwo.live.source_tree import candidate_snapshot, freeze_source_tree
-from scientisttwo.research.paper import Finding, executed_proposal
+from scientisttwo.research.paper import Finding, ablation_reference, executed_proposal
 from scientisttwo.research.paper_audit import verify_paper
 from scientisttwo.store import IntegrityError, canonical, digest
 from test_scientisttwo_v1 import make
@@ -41,15 +41,68 @@ def test_rejected_measurements_stay_out_of_paper_and_history_is_replayed(paper):
     for obs_id in rejected:
         assert not store.json(store.get("paper/rules/" + obs_id))["decision"]["supported"]
         assert obs_id not in ledger["observations"]
-        assert obs_id not in proof["reexecuted"]
+        assert obs_id not in proof["observed"]
     assert any(t["id"] in rejected for t in controller.trials)
     measured = {k for k, v in ledger["observations"].items() if v["status"] == "success"}
-    assert {"baseline/subset", "baseline/full", "search/0/1/subset/0"} <= measured
-    assert measured == proof["screens"].keys() == proof["reexecuted"].keys()
+    assert {"baseline/subset", "search/0/1/subset/0"} <= measured
+    assert "baseline/full" not in measured
+    assert measured == proof["screens"].keys() == proof["observed"].keys()
     assert verify_paper(store, controller.config)
-    del proof["reexecuted"]["search/0/1/subset/0"]
+    del proof["observed"]["search/0/1/subset/0"]
     store.set("paper/current_integrity", store.put_json(proof))
     with pytest.raises(IntegrityError, match="incomplete measurement"):
+        verify_paper(store, controller.config)
+
+
+def test_ablation_reuses_exact_selected_execution_without_another_run_or_screen(paper, monkeypatch):
+    controller, store, _ = paper
+    execute = controller.runner.execute
+    screen = controller.paper_screen
+    calls, reviews = [], []
+
+    def run(key, *args, **kwargs):
+        calls.append(key)
+        return execute(key, *args, **kwargs)
+
+    def inspect(key, *args, **kwargs):
+        reviews.append(key)
+        return screen(key, *args, **kwargs)
+
+    monkeypatch.setattr(controller.runner, "execute", run)
+    monkeypatch.setattr(controller, "paper_screen", inspect)
+    state = controller.run()
+    assert state["outcome"] == "development_improvement", state
+    best = store.get("live_frozen")["best"]
+    stage = "method/0/ablation/0"
+    control = stage + "/0/control"
+    for observed in (calls, reviews):
+        assert observed.count(best["id"]) == 1
+        assert [oid for oid in observed if oid.startswith(stage + "/")] == [control]
+    admission = store.json(store.get("research-admission/" + stage + "/planning"))
+    limit = controller.config.workflow.max_ablation_plans
+    assert admission["required_experiments"] == limit
+    assert admission["required_model_calls"] == 2 + 2 * limit
+    proof = store.json(store.get("paper/current_integrity"))
+    ledger = store.json(proof["ledger_ref"])
+    entry, = ledger["control_context"]
+    assert entry["matched_id"] == best["id"] and entry["control_id"] == control
+    assert entry["matched_source_tree_ref"] == best["result"]["source_tree_ref"]
+    assert entry["exact_protocol_match"] and stage + "/matched" not in ledger["observations"]
+    record = store.json(entry["control_record_ref"])
+    assert record["matched"] == best["result"]
+    assert record["shared_matched_execution"] == best["id"]
+    assert verify_paper(store, controller.config)
+
+    # A coincidentally equal score, command or implementation cannot substitute
+    # for the selected full-set execution, even if it belongs to another trial.
+    for field in ("id", "source_tree_ref", "protocol_hash"):
+        changed = {**best, "result": {**best["result"], field: "0" * 64}}
+        with pytest.raises(IntegrityError, match="full-set incumbent"):
+            ablation_reference(store, controller.config, changed)
+    record["shared_matched_execution"] = control
+    store.db.execute("UPDATE calls SET output_ref=? WHERE key=?",
+                     (store.put_json(record), "control/" + stage + "/0"))
+    with pytest.raises(IntegrityError, match="selected full-set execution"):
         verify_paper(store, controller.config)
 
 
@@ -81,7 +134,8 @@ def test_nonpositive_removal_can_trigger_one_refinement_but_never_supports_it(pa
     controller.backend.responder = respond
     state = controller.run()
     assert state["outcome"] == "unsupported_contribution", state
-    assert roles.count("refine") == 1
+    assert roles.count("full_set_engineer") == roles.count("result_comparison") == 1
+    assert "refine" not in roles
     assert roles.count("ablation_planner") == roles.count("paper_attribution") == 2
     assert not store.get("research_manuscript") and not store.get("live_frozen")
 
@@ -99,7 +153,7 @@ def test_invalid_ablation_cannot_trigger_refinement(paper):
     controller.backend.responder = respond
     state = controller.run()
     assert state["outcome"] == "unsupported_contribution", state
-    assert "paper_attribution" not in roles and "refine" not in roles
+    assert not {"paper_attribution", "refine", "full_set_engineer", "result_comparison"} & set(roles)
 
 
 def test_snapshot_screen_reads_editable_sources_and_replay_uses_the_overlay(
@@ -161,14 +215,13 @@ def test_snapshot_screen_reads_editable_sources_and_replay_uses_the_overlay(
     assert controller.paper_screen(key, proposal, result, "reproduction")
 
 
-@pytest.mark.parametrize("failed_arm", ["matched", "0/control"])
-def test_ablation_execution_failure_is_incomplete_evidence(paper, monkeypatch, failed_arm):
+def test_ablation_execution_failure_is_incomplete_evidence(paper, monkeypatch):
     controller, store, roles = paper
     execute = controller.runner.execute
 
     def fail(key, *args, **kwargs):
         result = execute(key, *args, **kwargs)
-        if key == "method/0/ablation/0/" + failed_arm:
+        if key == "method/0/ablation/0/0/control":
             return result.model_copy(
                 update={
                     "status": "execution_failed",

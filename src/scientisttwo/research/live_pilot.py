@@ -39,6 +39,13 @@ def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=N
         request = claim["request"]
         identity = relay.validate_request(request, policy, paper_harness=paper_harness)
         process, output = relay.validate_response(response, request)
+        if request["role"] == "paperorchestra_model":
+            expected_media = [
+                {key: item[key] for key in ("filename", "mime_type", "sha256", "bytes")}
+                for item in request["media"]
+            ]
+            if receipt.get("media", []) != expected_media:
+                raise IntegrityError("Writer dispatch receipt differs from the admitted image attachments")
         if paper_harness and process["code"] == 0:
             enabled = paper_tools.enabled(request["role"], json.loads(request["prompt"])["inputs"])
             sanitized, error = relay.safe_events(process["stdout"], paper_tools_enabled=enabled)
@@ -102,8 +109,21 @@ def paper_dispatches(store, config, *, completed=False):
             claim = relay.read_json(folder / "claim.json", relay.REQUEST_LIMIT + 4096)
             if folder.name != claim["request"]["request_id"]:
                 raise IntegrityError("Changed paper dispatch identity")
-            yield (claim, relay.read_json(folder / "dispatch.json", 16384),
-                   relay.read_json(folder / "response.json", relay.RESPONSE_LIMIT))
+            dispatch = relay.read_json(folder / "dispatch.json", 16384)
+            response = relay.read_json(folder / "response.json", relay.RESPONSE_LIMIT)
+            from . import diagram
+            req = claim["request"]
+            if diagram.enabled(req["role"], json.loads(req["prompt"])["inputs"]):
+                if not dispatch["returncode"]:
+                    diagram.verify(root, dispatch, response)
+                    from ..backends import STRUCTURED_WIRE_CONTRACT_KEY
+                    inputs = json.loads(req["prompt"])["inputs"]
+                    inputs.pop(STRUCTURED_WIRE_CONTRACT_KEY, None)
+                    bindings[(req["role"], digest(canonical(inputs)), digest(req["prompt"].encode()),
+                              response["response_sha256"], (diagram.MODEL_TOOL,))] += 1
+            elif (dispatch.get("cli_diagnostics") or {}).get("paper_diagram"):
+                raise IntegrityError("Unexpected diagram receipt outside rendering")
+            yield claim, dispatch, response
 
     try:
         policy = relay.RelayPolicy.from_mapping(relay.read_json(root / "policy.json", 4096))

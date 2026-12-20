@@ -226,7 +226,7 @@ def test_live_create_cli_persists_explicit_correction_policy_without_backend(tmp
     monkeypatch.setattr(live_cli, "preflight", preflight)
     monkeypatch.setattr(live_cli, "load_development", PreparedDevelopment)
     output = tmp_path / "created-live.json"
-    args = ["live", "create", str(native_file), str(output), "--development", str(development_file),
+    args = ["live-pilot", "native-create", str(native_file), str(output), "--development", str(development_file),
             "--model", "gpt-6-astra", "--max-calls", "12", "--seconds", "1200", "--mode", "research",
             "--writer-backend", "canonical"]
     if option is not None:

@@ -29,6 +29,10 @@ CALLS = 7 + EXPANSIONS + N_QUESTIONS
 
 class Summary(Record):
     summary: TEXT
+    conference_venues: list[TERM] = Field(
+        default_factory=list,
+        description="Names and acronyms of top-tier conferences in the paper's domain.",
+    )
     claims: list[TEXT] = Field(
         min_length=1,
         max_length=N_QUESTIONS - 1,
@@ -98,6 +102,10 @@ class Probe(Record):
     claim: TEXT
     question: TEXT
     query: TERM
+    conference_venues: list[TERM] = Field(
+        default_factory=list,
+        description="Additional top-tier conference names or acronyms relevant to this claim.",
+    )
 
 
 class NoveltyQuestions(Record):
@@ -213,7 +221,66 @@ def _convert(result):
     return ScientificReview.model_validate(data)
 
 
-def run_review(key, problem, manuscript, tex, search, ask, validate_review, bundle_ref):
+def bind_peer_concerns(review, prior_reviews):
+    """Independent G.8 calls can reuse a local ID for a different objection.
+
+    Keep exact repeats linked across rounds. A different objection cannot replace
+    an earlier one, claim its experiments or resolve it by reusing its ID.
+    """
+    prior = {c.id: c for earlier in prior_reviews for c in earlier.concerns}
+    current = {c.id for c in review.concerns}
+    bound = []
+    for item in review.concerns:
+        prior_item = prior.get(item.id)
+        identity = (item.category, item.text)
+        if prior_item and (prior_item.category, prior_item.text) != identity:
+            scoped = "peer." + digest(canonical([item.id, *identity]))
+            _ensure(scoped not in current, "Ambiguous ScholarPeer concern identifiers")
+            item = item.model_copy(update={"id": scoped})
+        bound.append(item)
+    return review.model_copy(update={"concerns": bound})
+
+
+def rebuttal_concerns(key, review):
+    """Expose all actionable sections without changing the independent G.8 report."""
+    from ...live.supplementary import Concern
+
+    items = [
+        Concern(id=c.id, review_key=key, text=c.text)
+        for c in review.concerns
+        if c.resolution != "resolved"
+    ]
+    # A leading underscore is outside ReviewConcern's ID namespace. Identical
+    # text in successive reviews retains its identity even after reordering.
+    seen = {c.text.strip() for c in review.concerns}
+    for section, texts in (("question", review.questions), ("weakness", review.weaknesses)):
+        for text in texts:
+            normalized = text.strip()
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            identifier = f"_{section}_" + digest(canonical(normalized))[:24]
+            items.append(Concern(id=identifier, review_key=key, text=text))
+    return items
+
+
+def rebuttal_coverage(store, negotiation, executions, rejected):
+    """Record why a rejected pair supplies no measurements, including shared arms."""
+    from ...live.supplementary import summarize_coverage
+
+    rows = summarize_coverage(negotiation, executions, store=store)
+    for row in rows:
+        failures = dict.fromkeys(
+            oid for execution in executions if execution.plan_id in row.plan_ids
+            for oid in execution.observation_ids if oid in rejected
+        )
+        row.reasons.extend(f"Specification check rejected {oid}" for oid in failures)
+    return rows
+
+
+def run_review(
+    key, problem, manuscript, tex, search, ask, validate_review, bundle_ref, *, prior_reviews=()
+):
     calls = []
 
     def invoke(name, values, *, suffix="", records=None, contract="", check=None):
@@ -248,13 +315,20 @@ def run_review(key, problem, manuscript, tex, search, ask, validate_review, bund
         "summary",
         {"paper_text": tex},
         check=check_summary,
-        contract="Extract the primary contribution list and plan public search keywords.",
+        contract="Extract the primary contribution list and plan public search keywords. "
+        "Identify the relevant top-tier conference names and acronyms for this domain. "
+        "Use specific venue names, excluding journals, workshops and generic publisher names.",
     )
-    initial = search.find(summary.queries, minimum=30, exclude=[manuscript.title])
+    initial = search.find(
+        summary.queries,
+        minimum=30,
+        exclude=[manuscript.title],
+        review_venues=summary.conference_venues,
+    )
     reference_contract = (
-        "Only use the supplied results. Copy the exact title, source_id and publication year. "
-        "Mark unavailable details as unknown. Plan targeted next_queries for gaps in the list. "
-        "Use datasets_and_performance for the datasets_and_metrics field."
+        "Only use the supplied top-tier conference or arXiv results. "
+        "Copy the exact title, source_id and publication year. "
+        "Mark unavailable details as unknown. Plan targeted next_queries for gaps in the list."
     )
     literature = invoke(
         "literature",
@@ -276,7 +350,10 @@ def run_review(key, problem, manuscript, tex, search, ask, validate_review, bund
     queries = literature.next_queries
     for i in range(EXPANSIONS):
         records = search.find(
-            queries, minimum=0, exclude=[manuscript.title, *(r.title for r in references.values())]
+            queries,
+            minimum=0,
+            exclude=[manuscript.title, *(r.title for r in references.values())],
+            review_venues=summary.conference_venues,
         )
         records = [r for r in records if r["id"] not in references]
 
@@ -291,6 +368,7 @@ def run_review(key, problem, manuscript, tex, search, ask, validate_review, bund
             records=records,
             check=check_expansion,
             contract=reference_contract
+            + " Use datasets_and_performance for the expansion prompt's datasets_and_metrics field."
             + f" Expansion {i + 1} of {EXPANSIONS}. Empty additions are allowed.",
         )
         references.update((r.source_id, r) for r in expanded.references)
@@ -339,6 +417,7 @@ def run_review(key, problem, manuscript, tex, search, ask, validate_review, bund
         "novelty_questions",
         {**question_inputs, "num_questions": n},
         contract="Provide one distinct question and a public search query per claim in this order. "
+        "List any additional top-tier conference names and acronyms for each claim's search. "
         "Repeat each claim verbatim. " + _json(summary.claims),
         check=check_novelty,
     )
@@ -359,7 +438,12 @@ def run_review(key, problem, manuscript, tex, search, ask, validate_review, bund
     )
     qa = []
     for i, probe in enumerate(novelty.questions):
-        matches = search.find([probe.query], minimum=0, exclude=[manuscript.title])
+        matches = search.find(
+            [probe.query],
+            minimum=0,
+            exclude=[manuscript.title],
+            review_venues=[*summary.conference_venues, *probe.conference_venues],
+        )
         by_id = _index(matches)
 
         def check_answer(value):
@@ -406,7 +490,7 @@ def run_review(key, problem, manuscript, tex, search, ask, validate_review, bund
         qa.append({"aspect": "soundness", "question": question, "answer": answer.answer})
 
     def check_final(value):
-        validate_review(_convert(value))
+        validate_review(_convert(bind_peer_concerns(value, prior_reviews)))
 
     final = invoke(
         "review",
@@ -420,13 +504,15 @@ def run_review(key, problem, manuscript, tex, search, ask, validate_review, bund
         check=check_final,
         contract=(
             "Use score_scale 10. Supply all report sections within 10000 combined characters. "
-            "Use stable IDs for concerns. Do not invent ledger or claim IDs. Below 8, identify specific "
-            "unresolved concerns that the authors can address. Report a scientific judgment only."
+            "Use stable local IDs for genuine concerns. Leave ledger and claim ID lists empty "
+            "when those identifiers are unavailable. Do not invent objections or experimental "
+            "requests to justify a score. Report a scientific judgment only."
         ),
     )
     if len(calls) != CALLS:
         raise IntegrityError("Incorrect ScholarPeer schedule")
-    return _convert(final), {
+    linked = bind_peer_concerns(final, prior_reviews)
+    return _convert(linked), {
         "key": key,
         "bundle_ref": bundle_ref,
         "templates_sha256": BUNDLE_SHA256,
@@ -437,7 +523,12 @@ def run_review(key, problem, manuscript, tex, search, ask, validate_review, bund
         "qa": qa,
         "initial_references": len(literature.references),
         "expanded_references": len(references),
-        "review": final.model_dump(),
+        "reference_ids": list(references),
+        "scout_source_ids": [
+            item.source_id for item in scout.missing_baselines + scout.missing_datasets
+        ],
+        "review": linked.model_dump(),
+        **({"original_review": final.model_dump()} if linked != final else {}),
         "scope": "Independent Codex max execution of ScholarPeer v2",
     }
 
@@ -445,8 +536,13 @@ def run_review(key, problem, manuscript, tex, search, ask, validate_review, bund
 def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal):
     """Bind each decision to the original report and the manuscript actually reviewed."""
     from ..audit import _agent, _observation
-    from ..contracts import RepeatHandoff
-    from ...live.supplementary import SupplementaryNegotiation
+    from ..contracts import PaperSupplementaryDesigns, RepeatHandoff
+    from ..paper import approved_screen, executed_proposal
+    from ...live.supplementary import (
+        PaperSupplementaryPlans,
+        SupplementaryExecution,
+        negotiate,
+    )
 
     if not rebuttal:
         request, _ = _agent(store, f"method/{method}/meta")
@@ -465,24 +561,107 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
         return
 
     key = f"method/{method}/rebuttal/{index}"
-    request, _ = _agent(store, key + "/plans")
+    request, output = _agent(store, key + "/plans")
     feedback = request["inputs"]["feedback"]
+    concerns = rebuttal_concerns(key, Review.model_validate(trace["review"]))
     if (
         request["role"] != "rebuttal_planner"
         or feedback.get("scholarpeer_ref") != ref
         or feedback.get("scientific_review") != trace["review"]
+        or request["inputs"].get("concerns") != [c.model_dump() for c in concerns]
+        or request["inputs"]["reference_contract"]["concern_ids"] != sorted(c.id for c in concerns)
     ):
         raise IntegrityError("Rebuttal plan differs from the peer review")
     record = store.json(store.get("supplementary/" + key))
-    negotiation = SupplementaryNegotiation.model_validate(record["negotiation"])
+    designs = PaperSupplementaryDesigns.model_validate(output)
+    plans = PaperSupplementaryPlans.model_validate(
+        store.json(store.get("research-supplementary-plan/" + key))
+    )
+    contract = request["inputs"]["action_contract"]
+    negotiation = negotiate(
+        plans,
+        concerns,
+        contract["fresh_seeds"],
+        contract["metrics"],
+        contract["supported_diagnostics"],
+    )
+    if (
+        not negotiation.contract_valid
+        or negotiation.model_dump(mode="json") != record["negotiation"]
+        or len(designs.plans) != len(plans.plans)
+        or designs.unaddressed_concerns != plans.unaddressed_concerns
+    ):
+        raise IntegrityError("Supplementary negotiation differs from the peer review")
+    executions = [SupplementaryExecution.model_validate(row) for row in record["executions"]]
+    accepted = [d.plan.id for d in negotiation.decisions if d.status == "accepted"]
+    if [row.plan_id for row in executions] != accepted:
+        raise IntegrityError("Supplementary executions differ from accepted plans")
+    by_id = {row.plan_id: row for row in executions}
+    rejected, checked = {}, {}
+
+    def check_arm(identifier):
+        if identifier in checked:
+            return checked[identifier]
+        obs = _observation(store, identifier)
+        checked[identifier] = obs
+        if obs.status == "success":
+            check, answer = _agent(store, identifier + "/rules")
+            proof = store.get("paper/rules/" + identifier)
+            if (
+                check["role"] != "paper_rules"
+                or check["inputs"]["purpose"] != "rebuttal"
+                or check["inputs"]["result"] != obs.model_dump()
+                or check["inputs"]["candidate"] != executed_proposal(store, obs).model_dump()
+                or not proof
+                or store.json(proof)["decision"] != answer
+            ):
+                raise IntegrityError("Rebuttal specification review differs from the execution")
+            if not approved_screen(store, obs):
+                rejected[identifier] = proof
+        return obs
+
     for i, decision in enumerate(negotiation.decisions):
         plan = decision.plan
-        if decision.status != "accepted" or plan.execution_kind != "repeat":
+        design = designs.plans[i]
+        paths = getattr(plan, "changed_files", None) or (
+            [plan.changed_file] if plan.changed_file else []
+        )
+        if design.model_dump(exclude={"change_plan"}) != plan.model_dump(
+            exclude={"changed_file", "changed_files", "candidate"}
+        ) or paths != (design.change_plan.changed_files if design.change_plan else []):
+            raise IntegrityError("Supplementary execution differs from the planner request")
+        if decision.status != "accepted":
+            continue
+        matched = f"{key}/matched/{plan.seed_count}"
+        ids = [matched]
+        observed = [check_arm(matched)]
+        if plan.execution_kind == "paired_control" and matched not in rejected:
+            ids.append(f"{key}/{i}/control")
+            observed.append(check_arm(ids[-1]))
+        execution = by_id[plan.id]
+        completed = all(o.status == "success" and o.id not in rejected for o in observed)
+        if (
+            execution.observation_ids != ids
+            or [o.id for o in observed] != ids
+            or execution.status != ("success" if completed else "failed")
+            or execution.seeds != decision.accepted_seeds
+            or execution.evaluation_count != sum(len(o.values) for o in observed)
+            or (not completed and (execution.completed_diagnostics or execution.diagnostic_refs))
+            or any(
+                o.phase != "rebuttal"
+                or not o.source_tree_ref
+                or o.status == "interrupted"
+                or store.json(o.protocol_ref)["seeds"] != decision.accepted_seeds
+                for o in observed
+            )
+        ):
+            raise IntegrityError("Supplementary status differs from committed observations")
+        if plan.execution_kind != "repeat":
             continue
         request, output = _agent(store, f"{key}/{i}/code")
         sent = request["inputs"]
         handoff = RepeatHandoff.model_validate(output)
-        run = _observation(store, f"{key}/matched/{plan.seed_count}")
+        run = observed[0]
         source = store.json(run.source_tree_ref)
         parent = store.json(handoff.parent_source_ref)
         if (
@@ -491,20 +670,36 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
             or sent["supplementary_plan"]["execution_kind"] != "repeat"
             or sent["accepted_seeds"] != decision.accepted_seeds
             or not handoff.matches(sent["parent"], decision.accepted_seeds)
-            or run.status != "success"
-            or run.phase != "rebuttal"
-            or store.json(run.protocol_ref)["seeds"] != handoff.seeds
             or source["command"] != handoff.command
             or source["bundle_ref"] != parent["bundle_ref"]
         ):
             raise IntegrityError("Rebuttal repeat differs from its coding handoff")
+    actual = {
+        row[0].removeprefix("development/") for row in store.db.execute(
+            "SELECT key FROM calls WHERE key LIKE ?", ("development/" + key + "/%",)
+        )
+    }
+    if actual != checked.keys() or rejected != record.get("screen_rejections", {}):
+        raise IntegrityError("Rebuttal observations or specification exclusions changed")
+    coverage = rebuttal_coverage(store, negotiation, executions, rejected)
+    if [c.model_dump(mode="json") for c in coverage] != record["coverage"]:
+        raise IntegrityError("Supplementary coverage differs from recorded executions")
+    # Only measurements used by a valid plan may enter the next submission.
+    next_ref = store.get(f"paper/peer/method/{method}/review/{index + 1}")
+    if not next_ref:
+        raise IntegrityError("Missing ScholarPeer rebuttal")
+    next_bundle = store.json(store.json(next_ref)["bundle_ref"])
+    ledger = store.json(next_bundle["ledger_ref"])
+    offered = {oid for oid in ledger["observations"] if oid.startswith(key + "/")}
+    if offered != {oid for c in coverage for oid in c.observation_ids}:
+        raise IntegrityError("Revised manuscript differs from eligible rebuttal measurements")
 
 
 def verify_reviews(store, config):
     """Replay prompt binding and all searches using committed receipts only."""
     from ..audit import _agent, _metadata
     from ..manuscript import ManuscriptRecord
-    from ..reviews import validate_live_review_scale
+    from ..reviews import validate_live_review_scale, validate_review_references
 
     def replay_ask(key, role, inputs, schema, *, validator):
         request, raw = _agent(store, key)
@@ -525,10 +720,13 @@ def verify_reviews(store, config):
 
     def check(value):
         _ensure(not validate_live_review_scale(value), "Invalid review scale")
-        _ensure(
-            value.score >= 8 or any(c.resolution != "resolved" for c in value.concerns),
-            "Missing reviewer objections",
+        errors = validate_review_references(
+            value,
+            evidence_ids=set(ledger["entries"]),
+            claim_ids={c.id for c in manuscript.claims},
+            prior_concerns=[c for prior in prior_reviews for c in prior.concerns],
         )
+        _ensure(not errors, "; ".join(errors))
 
     current = store.get("paper/current_peer")
     entries = dict(_metadata(store, "paper/peer/"))
@@ -536,7 +734,13 @@ def verify_reviews(store, config):
         raise IntegrityError("Missing ScholarPeer transcript")
     problem = config.workflow.paper
     previous = {}
+    method_reviews = {}
     for key, ref in entries.items():
+        match = re.fullmatch(r"method/([01])/review/([012])", key)
+        if not match:
+            raise IntegrityError("Invalid ScholarPeer review stage")
+        method, round_id = map(int, match.groups())
+        prior_reviews = method_reviews.setdefault(method, [])
         trace = store.json(ref)
         bundle_ref = trace["bundle_ref"]
         bundle = store.json(bundle_ref)
@@ -548,6 +752,7 @@ def verify_reviews(store, config):
         ):
             raise IntegrityError("ScholarPeer submission does not match its manifest")
         manuscript = ManuscriptRecord.model_validate(store.json(bundle["manuscript_ref"]))
+        ledger = store.json(manifest["ledger_ref"])
         search = ScholarSearch(
             store,
             problem.review_cutoff,
@@ -565,6 +770,7 @@ def verify_reviews(store, config):
                 replay_ask,
                 check,
                 bundle_ref,
+                prior_reviews=prior_reviews,
             )
         except (AgentOutputError, ValueError, KeyError) as exc:
             raise IntegrityError("Cannot replay ScholarPeer evidence: " + key) from exc
@@ -579,14 +785,16 @@ def verify_reviews(store, config):
                 or store.get("research_manuscript_bundle") != bundle_ref
             ):
                 raise IntegrityError("ScholarPeer review is not bound to the final submission")
-        match = re.fullmatch(r"method/([01])/review/([012])", key)
-        if not match:
-            raise IntegrityError("Invalid ScholarPeer review stage")
-        method, round_id = map(int, match.groups())
+        prior_reviews.append(review)
         if round_id and previous.get((method, round_id - 1), 10) >= 8:
             raise IntegrityError("Invalid ScholarPeer rebuttal order")
         _verify_review_handoff(
-            store, method, round_id, trace, ref, bundle,
+            store,
+            method,
+            round_id,
+            trace,
+            ref,
+            bundle,
             rebuttal=review.score < 8 and round_id < config.review_rounds,
         )
         previous[method, round_id] = review.score

@@ -276,8 +276,10 @@ def validate_prompt_schema(prompt, schema, *, paper_harness=False):
         raise RelayError("Only the fixed response-only research prompt is allowed")
     expected = INSTRUCTIONS
     if paper_harness:
-        from ..research import paper_tools
-        if paper_tools.enabled(value["role"], value["inputs"]):
+        from ..research import diagram, paper_tools
+        if diagram.enabled(value["role"], value["inputs"]):
+            expected = diagram.INSTRUCTIONS
+        elif paper_tools.enabled(value["role"], value["inputs"]):
             expected = paper_tools.INSTRUCTIONS
     if value["instructions"] != expected:
         raise RelayError("Prompt differs from the fixed response-only or local paper role policy")
@@ -315,15 +317,16 @@ def validate_request(request, policy, *, now=None, paper_harness=False):
     if request["role"] != validate_prompt_schema(request["prompt"], request["schema"], paper_harness=paper_harness):
         raise RelayError("Request role differs from its actual prompt")
     validate_media(request["media"], request["role"])
-    if request["media"]:
+    if request["role"] == "paperorchestra_model":
         # The controller already admitted each page against an immutable store
         # artifact. Bind wire bytes to that same prompt-level media identity.
         supplied = strict_json_loads(request["prompt"])["inputs"].get("media", [])
-        if not isinstance(supplied, list):
+        if not isinstance(supplied, list) or any(
+                not isinstance(item, dict) or item.get("mime_type") not in (
+                    "application/pdf", "image/png", "image/jpeg") for item in supplied):
             raise RelayError("Writer prompt media bindings are malformed")
         expected = [{"sha256": item.get("sha256"), "mime_type": item.get("mime_type")}
-                    for item in supplied if isinstance(item, dict)
-                    and item.get("mime_type") in {"image/png", "image/jpeg"}]
+                    for item in supplied if item["mime_type"] != "application/pdf"]
         actual = [{"sha256": item["sha256"], "mime_type": item["mime_type"]}
                   for item in request["media"]]
         if expected != actual:
@@ -538,12 +541,15 @@ class LocalService:
                 output = None
             else:
                 argv = cli_argv(self.executable, directory, self.policy.model, images=images)
-                use_tools = False
+                use_tools = use_diagram = False
                 if self.paper_harness:
-                    from ..research import paper_tools
+                    from ..research import diagram, paper_tools
                     prompt = strict_json_loads(request["prompt"])
                     use_tools = paper_tools.enabled(request["role"], prompt["inputs"])
-                    if use_tools:
+                    use_diagram = diagram.enabled(request["role"], prompt["inputs"])
+                    if use_diagram:
+                        argv[argv.index("image_generation") - 1] = "--enable"
+                    elif use_tools:
                         argv = paper_tools.prepare(directory, argv, prompt["inputs"], request["schema"])
                 raw = self.executor(argv, remaining, stdin=request["prompt"], max_output_bytes=OUTPUT_LIMIT)
                 observed_tokens, jsonl_diagnostic = usage_diagnostic(raw.stdout)
@@ -580,6 +586,12 @@ class LocalService:
                     result["stdout"] = ""
                 else:
                     result["stdout"], event_error = safe_events(raw.stdout, paper_tools_enabled=use_tools)
+                    if use_diagram and not event_error:
+                        try:
+                            output, proof = diagram.resolve(self.state, output, raw.stdout, started)
+                            cli_diagnostics["paper_diagram"] = proof
+                        except (KeyError, OSError, TypeError, ValueError):
+                            event_error = "Missing or invalid GPT diagram receipt"
                     if use_tools and not event_error:
                         try:
                             output, trace = paper_tools.resolve(directory, output, result["stdout"])

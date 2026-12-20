@@ -215,7 +215,10 @@ def test_openalex_s2_paper_workflow_and_audit(tmp_path, monkeypatch):
             key = hashlib.sha256(url.encode()).hexdigest()[:12]
             return response(
                 results=[
-                    dict(OA, doi=f"10.1111/{key}{n}", title=f"Offset paper {key}-{n}")
+                    dict(
+                        OA, doi=f"10.1111/{key}{n}", title=f"Offset paper {key}-{n}",
+                        primary_location={"source": {"display_name": "ICLR"}},
+                    )
                     for n in range(10)
                 ]
             )

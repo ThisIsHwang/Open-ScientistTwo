@@ -41,7 +41,7 @@ def test_only_content_writers_are_asked_to_add_a_table(tmp_path):
     controller.backend.responder = capture
     try:
         store.set("paper/current_attribution", store.put_json({}))
-        ledger = {"includes_final": False, "sources": {}}
+        ledger = {"includes_final": False, "sources": {}, "entries": {}}
         for attempt, previous, roles in (
             ("draft", None, ["outline", "literature_review", "section_writing"]),
             (

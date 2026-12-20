@@ -135,7 +135,9 @@ def doctor(
 
 @app.command()
 def run(
-    task: str = typer.Argument("pilot"),
+    task: str = typer.Argument("study.json"),
+    allow_live: bool = False,
+    allow_literature_network: bool = False,
     profile: str = "offline",
     runtime: str = "docker",
     image: str = "scientisttwo-worker:0.1",
@@ -148,7 +150,19 @@ def run(
     max_prompt_chars: int = typer.Option(200_000, min=1000,
         help="Frozen input-character ceiling for offline agent roles; this is not a model token limit."),
 ):
-    """Start a pilot or a JSON TaskSpec using a registered task adapter."""
+    """Run a frozen study. An explicit pilot or TaskSpec starts an offline fixture."""
+    if task != "pilot":
+        manifest = Path(task)
+        if not manifest.is_file():
+            raise typer.BadParameter("Missing study manifest. Prepare it with scientisttwo live create.")
+        raw = json.loads(manifest.read_text())
+        if isinstance(raw, dict) and ("native" in raw or "workflow" in raw):
+            from .live.cli import run as live_run
+
+            root = runs_dir / ("study-" + uuid.uuid4().hex[:12])
+            return live_run(manifest, root, allow_live, allow_literature_network)
+    if allow_live or allow_literature_network:
+        raise typer.BadParameter("Live permissions require a frozen study manifest")
     spec = TaskSpec() if task == "pilot" else TaskSpec.model_validate_json(Path(task).read_text())
     settings = Profile.named(profile)
     root = runs_dir / (spec.name + "-" + uuid.uuid4().hex[:12])

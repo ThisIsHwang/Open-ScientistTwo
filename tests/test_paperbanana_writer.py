@@ -1,0 +1,547 @@
+"""Exercise the pinned PaperOrchestra figure agent offline, including controller replay."""
+
+import json
+from pathlib import Path
+import struct
+import zlib
+
+import pytest
+
+from scientisttwo.integrations.paperorchestra import controller_writer as bridge, plotting
+from scientisttwo.integrations.paperorchestra.manuscript_binding import verify_bound_manifest
+from scientisttwo.integrations.paperorchestra.runtime import (
+    RuntimeConfig, ScriptedTransport, _Abort, _Runtime, bundled_upstream_root,
+)
+from scientisttwo.research import diagram, paper_tools
+from scientisttwo.store import IntegrityError, canonical, digest
+
+from test_paperorchestra_controller_writer import context as context
+from test_paperorchestra_pdf import FakeContainer, IMAGE
+
+
+DIAGRAM = dict(figure_id="framework", title="Workflow", plot_type="diagram",
+               data_source="idea.md", objective="Describe the method.", aspect_ratio="4:3")
+PLOT = dict(figure_id="results", title="Results", plot_type="plot",
+            data_source="experimental_log.md", objective="Compare measurements.")
+APPROVAL = json.dumps(dict(critic_suggestions="No changes needed.",
+                           revised_description="No changes needed."))
+INCLUDES = "\\includegraphics[width=\\linewidth]{figures/framework.png}\n" \
+           "\\includegraphics{figures/results.png}\n"
+
+
+def png(value):
+    """Distinct, valid one-pixel grayscale fixtures. No graphics libraries required."""
+    def chunk(name, data):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+
+    return (b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(bytes([0, value]))) + chunk(b"IEND", b""))
+
+
+@pytest.fixture
+def stage(tmp_path):
+    materials = tmp_path / "raw_materials"
+    materials.mkdir()
+    (materials / "experimental_log.md").write_text("measurement-sentinel")
+    (materials / "idea_sparse.md").write_text("method-sentinel")
+    writeup = tmp_path / "latex_writeup"
+    (writeup / "figures").mkdir(parents=True)
+    outline = tmp_path / "outline.json"
+
+    def run(plans, responses, *, render=None, image=None, max_calls=24, **options):
+        outline.write_text(json.dumps({"plotting_plan": plans}))
+        transport = ScriptedTransport(responses)
+        runtime = _Runtime(bundled_upstream_root(), tmp_path, transport, None,
+                           RuntimeConfig(max_model_calls=max_calls))
+        runtime.setup_modules()
+        agent = plotting.Plotting(render=render, image=image, **options)
+        report = agent(runtime, materials, writeup, outline)
+        process = runtime.modules["methods.agents.plotting_agent"].process_single_figure
+        assert Path(process.__code__.co_filename) == runtime.root / "methods/agents/plotting_agent.py"
+        assert not transport.responses
+        assert runtime.phase == "outline"
+        assert json.loads((writeup / "figures/info.json").read_text()) == report["figures"]
+        return report, transport.requests
+
+    return run
+
+
+def test_both_figure_types_receive_separate_evidence_and_approved_images(stage, tmp_path):
+    diagram_png, plot_png = png(1), png(2)
+    report, requests = stage([DIAGRAM, PLOT], [
+        "Diagram layout", "Diagram style", digest(diagram_png), APPROVAL, "Workflow caption",
+        "Plot layout", "Plot style", "program", APPROVAL, "Plot caption",
+    ], image={digest(diagram_png): diagram_png}.__getitem__, render=lambda *_: plot_png)
+    assert [r.role for r in requests] == [
+        "figure_plan", "figure_style", "diagram_render", "figure_critic", "figure_caption",
+        "figure_plan", "figure_style", "plot_code", "figure_critic", "figure_caption",
+    ]
+    assert [r.response_kind for r in requests] == ["text", "text", "text", "json", "text"] * 2
+    assert "method-sentinel" in requests[0].prompt and "measurement-sentinel" not in requests[0].prompt
+    assert "measurement-sentinel" in requests[5].prompt and "method-sentinel" not in requests[5].prompt
+    assert "Diagram style" in requests[2].prompt and "4:3" in requests[2].prompt
+    assert "Plot style" in requests[7].prompt and "16:9" in requests[7].prompt
+    framework, results = report["figures"]
+    assert framework["renders"][0]["tool"] == diagram.MODEL_TOOL
+    assert results["renders"][0]["program_sha256"] == digest(b"program")
+    assert [i["caption"] for i in report["figures"]] == ["Workflow caption", "Plot caption"]
+    writeup = tmp_path / "latex_writeup"
+    for i, (item, raw) in enumerate(zip(report["figures"], (diagram_png, plot_png))):
+        assert item["sha256"] == digest(raw) == item["renders"][0]["sha256"]
+        assert (writeup / "figures" / item["name"]).read_bytes() == raw
+        assert len(item["critic_history"]) == 1
+        for request in requests[i * 5 + 3:i * 5 + 5]:
+            assert [m.sha256 for m in request.media] == [digest(raw)]
+    plotting.verify_figures(report, INCLUDES, writeup)
+
+
+def test_three_critiques_regenerate_three_times_then_caption_last_success(stage):
+    script = ["layout", "style", "program0"]
+    for i in range(1, 4):
+        script.extend([json.dumps(dict(critic_suggestions="Improve labels",
+                                       revised_description=f"revision-{i}")), f"program{i}"])
+    rendered = []
+
+    def render(code, timeout):
+        assert timeout > 0
+        rendered.append(code)
+        return png(len(rendered))
+
+    report, requests = stage([PLOT], script + ["Caption"], render=render)
+    item, = report["figures"]
+    assert rendered == [f"program{i}" for i in range(4)]
+    assert [x["round"] for x in item["critic_history"]] == [0, 1, 2]
+    assert [x["sha256"] for x in item["renders"]] == [digest(png(i)) for i in range(1, 5)]
+    assert [r.media[0].sha256 for r in requests if r.role == "figure_critic"] == [
+        digest(png(i)) for i in range(1, 4)]
+    assert item["description"] == "revision-3"
+    assert requests[-1].role == "figure_caption"
+    assert requests[-1].media[0].sha256 == item["sha256"] == digest(png(4))
+    assert all(f"revision-{i}" in requests[2 * i + 2].prompt for i in range(1, 4))
+
+
+def test_failed_initial_plot_goes_to_critic_and_recovery_is_recorded(stage):
+    def render(code, timeout):
+        if code == "bad":
+            raise ValueError("isolated worker failed")
+        return png(2)
+
+    fix = json.dumps(dict(critic_suggestions="Fix plot", revised_description="correct labels"))
+    report, calls = stage([PLOT], ["layout", "style", "bad", fix, "good", APPROVAL, "caption"],
+                          render=render)
+    assert calls[3].role == "figure_critic" and not calls[3].media
+    assert "The plot failed" in calls[3].prompt
+    assert "correct labels" in calls[4].prompt
+    assert calls[5].media[0].sha256 == digest(png(2))
+    assert [r["status"] for r in report["figures"][0]["renders"]] == ["failed", "success"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "changed", "malformed"])
+def test_regeneration_cannot_hide_invalid_diagram_behind_previous_image(stage, tmp_path, fault):
+    state = tmp_path / "model-ledger"
+    images = state / "figures"
+    images.mkdir(parents=True)
+    original, revised = digest(png(1)), digest(png(2))
+    (images / (original + ".png")).write_bytes(png(1))
+    if fault != "missing":
+        (images / (revised + ".png")).write_bytes(png(3) if fault == "changed" else b"malformed")
+    critique = json.dumps(dict(critic_suggestions="Adjust labels", revised_description="new layout"))
+    # Include a caption so a swallowed regeneration error would actually publish the old PNG.
+    responses = ["layout", "style", original, critique, revised, "stale caption"]
+    with pytest.raises(_Abort, match="generated diagram"):
+        stage([DIAGRAM], responses, image=lambda key: diagram.load(state, key))
+    assert not list((tmp_path / "latex_writeup/figures").iterdir())
+
+
+@pytest.mark.parametrize("failure", ["render", "bad-critique", "call-limit", "digest-mismatch"])
+def test_figure_failures_do_not_publish_partial_artifacts(stage, tmp_path, failure):
+    def render(code, timeout):
+        if failure == "render":
+            raise ValueError("worker failed")
+        return png(1)
+
+    if failure == "digest-mismatch":
+        with pytest.raises(_Abort, match="Diagram differs"):
+            stage([DIAGRAM], ["layout", "style", digest(png(1))], image=lambda _: png(2))
+    else:
+        expected = {"bad-critique": "Invalid figure critique", "render": "could not be rendered",
+                    "call-limit": "model-call budget exhausted"}
+        critique = '{"critic_suggestions": "missing revision"}' if failure == "bad-critique" else APPROVAL
+        with pytest.raises(_Abort, match=expected[failure]):
+            stage([PLOT], ["layout", "style", "program", critique], render=render,
+                  max_calls=3 if failure == "call-limit" else 24)
+    assert not list((tmp_path / "latex_writeup/figures").iterdir())
+
+
+@pytest.mark.parametrize("plan", [
+    [], [dict(PLOT, figure_id="../escape")], [dict(PLOT, figure_id="/etc/example")],
+    [PLOT, dict(PLOT, figure_id="RESULTS")], [dict(PLOT, plot_type="custom")],
+    [dict(PLOT, data_source="../experimental_log.md")],
+])
+def test_bad_or_ambiguous_plans_are_rejected(plan):
+    with pytest.raises(ValueError, match="plotting plan|figure plan"):
+        plotting.plans_for({"plotting_plan": plan})
+
+
+@pytest.mark.parametrize("problem", ["omitted", "comment", "traversal", "name", "changed", "missing", "symlink"])
+def test_actual_graphic_must_be_included_and_unchanged(tmp_path, problem):
+    figures = tmp_path / "figures"
+    figures.mkdir()
+    raw = png(8)
+    image = figures / "framework.png"
+    image.write_bytes(raw)
+    item = {"name": image.name, "sha256": digest(raw)}
+    report = {"figures": [item]}
+    latex = r"\includegraphics*{figures/framework}"
+    plotting.verify_figures(report, latex, tmp_path)
+    if problem == "omitted":
+        latex = r"\includegraphics{figures/results.png}"
+    elif problem == "comment":
+        latex = "% " + latex
+    elif problem == "traversal":
+        latex = r"\includegraphics{../figures/framework.png}"
+    elif problem == "name":
+        item["name"] = "../framework.png"
+        image.rename(tmp_path / "framework.png")
+        latex = r"\includegraphics{figures/../framework.png}"
+    elif problem == "changed":
+        image.write_bytes(png(9))
+    elif problem == "missing":
+        image.unlink()
+    elif problem == "symlink":
+        image.symlink_to(image.rename(tmp_path / "other.png"))
+    with pytest.raises(IntegrityError, match="missing or changed"):
+        plotting.verify_figures(report, latex, tmp_path)
+
+
+def _pool(tmp_path, kind, source="example.png"):
+    root = tmp_path / "reference"
+    folder = root / "data/PaperBananaBench" / kind
+    folder.mkdir(parents=True)
+    (folder / "ref.json").write_text(json.dumps([
+        dict(id="r", caption="Example", content="sample", path_to_gt_image=source)]))
+    (folder / "example.png").write_bytes(png(50))
+    (root / "style_guides").mkdir()
+    guide = root / "style_guides" / f"neurips2025_{kind}_style_guide.md"
+    guide.write_text("style-sentinel")
+    return root, folder, guide
+
+
+@pytest.mark.parametrize("plan", [PLOT, DIAGRAM], ids=["plot", "diagram"])
+def test_reference_pool_retrieval_and_style_are_frozen(stage, tmp_path, plan):
+    kind = plan["plot_type"]
+    root, _, guide = _pool(tmp_path, kind)
+    frozen = plotting.reference_hash(root)
+    selected = json.dumps({f"top10_{kind}s": ["r"]})
+    render = "program" if kind == "plot" else digest(png(3))
+    report, calls = stage([plan], [selected, "layout", "style", render, APPROVAL, "caption"],
+                          render=lambda *_: png(3), image=lambda _: png(3),
+                          references=root, reference_sha256=frozen)
+    assert calls[0].role == "figure_retrieval" and "Example" in calls[0].prompt
+    assert calls[1].role == "figure_plan" and calls[1].media[0].sha256 == digest(png(50))
+    assert calls[2].role == "figure_style" and "style-sentinel" in calls[2].prompt
+    assert report["reference_sha256"] == frozen
+    assert report["figures"][0]["references"] == ["r"]
+    assert report["figures"][0]["style_guide_sha256"] == digest(guide.read_bytes())
+    guide.write_text("changed")
+    with pytest.raises(IntegrityError, match="reference pool changed"):
+        stage([plan], [], references=root, reference_sha256=frozen)
+
+
+@pytest.mark.parametrize("problem", ["escape", "symlink", "unknown", "duplicate"])
+def test_reference_paths_and_ranked_ids_are_checked(stage, tmp_path, problem):
+    root, folder, _ = _pool(tmp_path, "plot", "../escape.png" if problem == "escape" else "example.png")
+    (folder.parent / "escape.png").write_bytes(png(10))
+    if problem == "symlink":
+        (folder / "extra.png").symlink_to(folder / "example.png")
+        with pytest.raises(IntegrityError, match="reference path"):
+            plotting.reference_hash(root)
+        return
+    ids = {"unknown": ["missing"], "duplicate": ["r", "r"], "escape": ["r"]}[problem]
+    message = "Invalid reference image" if problem == "escape" else "Unknown or duplicate"
+    with pytest.raises(_Abort, match=message):
+        stage([PLOT], [json.dumps({"top10_plots": ids})],
+              references=root, reference_sha256=plotting.reference_hash(root))
+
+
+@pytest.fixture
+def writing(context, monkeypatch):
+    controller, ledger, inputs = context
+    workflow = controller.config.workflow
+    workflow.paperorchestra_root = str(bundled_upstream_root())
+    workflow.paperorchestra_plotting = "paperbanana"
+    workflow.paperorchestra_max_calls = 50
+    workflow.paperorchestra_plot_image = None
+    workflow.paperorchestra_reference_dir = None
+    workflow.paperorchestra_reference_sha256 = None
+    original = bridge.fixture_model_response
+    calls, renders = [], []
+    images = controller.store.root / "model-ledger/figures"
+    images.mkdir(parents=True)
+    replies = {"figure_plan": "layout", "figure_style": "style", "plot_code": "program",
+               "figure_critic": APPROVAL, "figure_caption": "Synthetic caption"}
+
+    def respond(request):
+        calls.append(request)
+        role = request["upstream_role"]
+        if role in replies:
+            return {"output": replies[role]}
+        if role == "diagram_render":
+            raw = png(10 + len(renders))
+            key = digest(raw)
+            (images / (key + ".png")).write_bytes(raw)
+            return {"output": key}
+        text = original(request)["output"]
+        if role == "outline":
+            text = json.dumps(dict(json.loads(text), plotting_plan=[DIAGRAM, PLOT]))
+        if role in {"section_writing", "content_refinement"} and INCLUDES not in text:
+            text = text.replace(r"\end{document}", INCLUDES + r"\end{document}")
+        return {"output": text}
+
+    def render(program, **options):
+        renders.append((program, options))
+        return png(20 + len(renders))
+
+    monkeypatch.setattr(bridge, "fixture_model_response", respond)
+    monkeypatch.setattr(plotting, "render_plot", render)
+
+    def write(previous=None):
+        options = ({"previous_manuscript": previous.manuscript.model_dump(),
+                    "feedback": {"reason": "Clarify limits"}} if previous else {})
+        return bridge.write_controller_manuscript(
+            controller, "editorial" if previous else "draft", inputs, ledger,
+            pdf_tools=bridge.ContainerPdfTools(IMAGE, executor=FakeContainer()), **options)
+
+    return controller, write, calls, renders
+
+
+def test_draft_revision_and_resume_preserve_plan_and_seal_rendered_images(writing):
+    controller, write, calls, renders = writing
+    store = controller.store
+    first = write()
+    draft_calls = len(calls)
+    second = write(first)
+    assert len(renders) == 2
+    for code, options in renders:
+        assert code == "program" and options["timeout"] > 0
+        assert options["image"] == IMAGE and options["system_python"]
+    for index, (result, requests) in enumerate([(first, calls[:draft_calls]), (second, calls[draft_calls:])]):
+        report = store.json(result.evidence_ref)
+        assert "official_plotting_agent" in report["stages"]
+        assert report["plotting"]["plotting_plan"] == [DIAGRAM, PLOT]
+        expected = {"framework": png(10 + index), "results": png(21 + index)}
+        assert {k: store.read(v) for k, v in result.rendered.figure_refs.items()} == expected
+        assert INCLUDES in store.read(result.rendered.latex_ref).decode()
+        manifest = store.json(result.rendered.manifest_ref)
+        verify_bound_manifest(store, manifest, expected_image_digest=IMAGE)
+        hashes = [digest(raw) for raw in expected.values()]
+        assert [f["sha256"] for f in report["plotting"]["figures"]] == hashes
+        for role in ["figure_critic", "figure_caption"]:
+            assert [r["media"][0]["sha256"] for r in requests if r["upstream_role"] == role] == hashes
+        for request in requests:
+            role = request["upstream_role"]
+            if role in {"section_writing", "content_refinement"}:
+                assert "Synthetic caption" in request["prompt"]
+                assert all(name + ".png" in request["prompt"] for name in expected)
+            if role == "section_writing":
+                assert [m["sha256"] for m in request["media"]] == hashes
+            if role in {"diagram_render", "plot_code", "figure_critic", "figure_caption"}:
+                assert not request.get("paper_draft_enhancement")
+                assert diagram.enabled("paperorchestra_model", request) == (role == "diagram_render")
+                assert paper_tools.enabled("paperorchestra_model", request) == (role == "plot_code")
+        roles = [r["upstream_role"] for r in requests]
+        assert roles.count("outline") == roles.count("section_writing") == (1 if index == 0 else 0)
+        assert roles.count("content_refinement") >= 1
+        if index:
+            assert report["revision"]["status"] == "accepted"
+            assert report["revision"]["initial_tex_sha256"] == digest(store.read(first.rendered.latex_ref))
+    operations = controller.budget.summary()
+    assert not any(item["kind"] == "experiment" for item in operations)
+    assert len([item for item in operations if item["kind"] == "model"]) == len(controller.backend.roles)
+    before = len(calls), len(renders), len(operations)
+    assert write(first) == second
+    assert (len(calls), len(renders), len(controller.budget.summary())) == before
+
+
+def test_paper_audit_derives_tools_from_frozen_writer_calls(writing, monkeypatch):
+    from scientisttwo.research import live_pilot, paper_audit
+    from scientisttwo.research.policy import PAPER_PROFILE
+    from test_scientisttwo_v1 import PROBLEM
+
+    controller, write, calls, _ = writing
+    store, workflow = controller.store, controller.config.workflow
+    workflow.profile, workflow.paper = PAPER_PROFILE, PROBLEM
+    store.set("paper/current_attribution", store.put_json({}))
+    write(write())
+    keys = bridge.verify_writer_tool_routes(store)
+    assert len(keys) == len(calls)
+    monkeypatch.setattr(live_pilot, "paper_dispatches", lambda *a, **kw: {})
+    for stage, role, field, value in [
+        ("editorial", "content_refinement", "paper_draft_enhancement", None),
+        ("editorial", "content_refinement", "paper_draft_enhancement", False),
+        ("editorial", "content_refinement", "upstream_role", "format_review"),
+        ("draft", "content_refinement", "paper_draft_enhancement", True),
+        ("draft", "diagram_render", "paper_diagram_generation", False),
+        ("draft", "plot_code", "upstream_role", "figure_plan"),
+        ("draft", "section_writing", "media", []),
+    ]:
+        key = next(k for k in keys if k.startswith(stage + "/") and
+                   store.json(store.get("request/" + k))["inputs"]["upstream_role"] == role)
+        original = store.get("request/" + key)
+        request = store.json(original)
+        if value is None:
+            del request["inputs"][field]
+        else:
+            request["inputs"][field] = value
+
+        def replace(ref):
+            # Keep the local input hash valid. Only the independent writer log exposes the change.
+            store.set("request/" + key, ref)
+            store.db.execute("UPDATE calls SET input_hash=? WHERE key=?",
+                             (digest(canonical(store.json(ref))), "live-agent/" + key))
+
+        replace(store.put_json(request))
+        with pytest.raises(IntegrityError, match="tool route differs"):
+            paper_audit._verify_tool_calls(store, controller.config)
+        replace(original)
+
+
+@pytest.mark.parametrize("corruption", ["missing", "changed", "plan", "render"])
+def test_manuscript_replay_rejects_missing_or_substituted_figure(writing, corruption):
+    controller, write, _, _ = writing
+    store = controller.store
+    result = write()
+    manifest = store.json(result.rendered.manifest_ref)
+    name = "figures/framework.png"
+    if corruption == "missing":
+        del manifest["files"][name]
+    elif corruption == "changed":
+        manifest["files"][name] = manifest["files"]["figures/results.png"]
+    else:
+        writer = manifest["writer"]
+        report = store.json(writer["runtime_ref"])
+        if corruption == "plan":
+            report["plotting"]["plotting_plan"][0]["figure_id"] = "changed"
+        else:
+            report["plotting"]["figures"][0]["renders"][0]["sha256"] = digest(png(99))
+        writer["runtime_ref"] = store.put_json(report, "paperorchestra_controller_runtime")
+    with pytest.raises(IntegrityError, match="compiled input|Figure plan"):
+        verify_bound_manifest(store, manifest, expected_image_digest=IMAGE)
+
+
+@pytest.fixture
+def hybrid(writing, context, monkeypatch):
+    """Real outline, figure and hybrid agents with offline indexes and synthetic responses."""
+    from types import SimpleNamespace
+    from scientisttwo.integrations.paperorchestra import literature
+    from scientisttwo.research import index_transport, literature as search
+    from scientisttwo.research.policy import PAPER_PROFILE, profile_updates
+    from test_paperorchestra_outline_discovery import CUTOFF, record, response
+
+    controller, _, calls, renders = writing
+    _, ledger, inputs = context
+    workflow = controller.config.workflow
+    workflow.network_literature = controller.allow_network_literature = True
+    workflow.paperorchestra_literature = "hybrid"
+    workflow.paperorchestra_discovery = "outline"
+    workflow.paper = SimpleNamespace(search_provider="openalex_s2", review_cutoff=CUTOFF)
+    workflow.literature = profile_updates(PAPER_PROFILE)["workflow"].literature
+    controller.store.set("research_local_sources", controller.store.put_json([]))
+    controller.sources = list(inputs["sources"])
+    order = []
+    original = controller.backend.invoke
+
+    def invoke(role, request, schema):
+        if role == "paperorchestra_model":
+            order.append(request["upstream_role"])
+        result = original(role, request, schema)
+        return result.model_copy(update={"usage": {"input_tokens": 3, "output_tokens": 2}})
+
+    def send(url, **kwargs):
+        order.append("search")
+        if url.startswith(index_transport.OPENALEX):
+            return response(results=[])
+        assert url.startswith(index_transport.SEMANTIC_SCHOLAR)
+        return response(data=[record(1)])
+
+    monkeypatch.setattr(search.time, "sleep", lambda _: None)
+    monkeypatch.setattr(controller.backend, "invoke", invoke)
+    controller.literature_transport = send
+
+    def prepare():
+        return literature.prepare_literature(controller, "draft", inputs["incumbent"], ledger)
+
+    return controller, prepare, order, calls, renders
+
+
+def test_official_figures_precede_first_search_and_replay_once_in_runtime(hybrid, context):
+    from scientisttwo.research.manuscript import build_evidence_ledger
+
+    controller, prepare, order, calls, renders = hybrid
+    store = controller.store
+    _, initial, inputs = context
+    ref = prepare()
+    prefix = ["outline", "figure_plan", "figure_style", "diagram_render", "figure_critic",
+              "figure_caption", "figure_plan", "figure_style", "plot_code", "figure_critic",
+              "figure_caption"]
+    assert order[:len(prefix)] == prefix and order[len(prefix)] == "search"
+    assert len(renders) == 1
+    before = order.copy()
+    assert prepare() == ref
+    assert order == before and len(renders) == 1
+    ledger = build_evidence_ledger(store, [store.json(x["observation_ref"])
+        for x in initial["observations"].values()], controller.sources)
+    assert ledger["entries"] == initial["entries"] and ledger["sources"] != initial["sources"]
+    result = bridge.write_controller_manuscript(
+        controller, "draft", dict(inputs, sources=controller.sources, paperorchestra_literature_ref=ref),
+        ledger, pdf_tools=bridge.ContainerPdfTools(IMAGE, executor=FakeContainer()))
+    report = store.json(result.evidence_ref)
+    assert order[len(before):len(before) + 2] == ["literature_review", "section_writing"]
+    assert report["stages"][:3] == ["official_outline_agent", "official_plotting_agent",
+                                    "official_hybrid_literature_agent"]
+    assert report["model_calls"] == report["completed_calls"] == len(calls)
+    assert len(bridge.verify_writer_tool_routes(store)) == len(calls)
+    assert report["observed_tokens"] == 5 * len(calls)
+    assert len(renders) == order.count("diagram_render") == order.count("plot_code") == 1
+    assert {key: store.read(value) for key, value in result.rendered.figure_refs.items()} == {
+        "framework": png(10), "results": png(21)}
+    files = store.json(report["attempt_ref"])["files"]
+    for index, request in enumerate(calls, 1):
+        log = store.json(files[f"model_calls/{index:03d}.json"]["ref"])
+        assert log["role"] == request["upstream_role"]
+        assert log["prompt"] == request["prompt"]
+        for media in log["media"]:
+            assert files[media["path"]]["sha256"] == media["sha256"]
+
+
+@pytest.mark.parametrize("fault", ["response", "image", "worker"])
+def test_pre_discovery_stage_checks_committed_calls_images_and_worker_when_resumed(hybrid, fault):
+    controller, prepare, order, _, renders = hybrid
+    store = controller.store
+    prepare()
+    count = len(order)
+    if fault == "response":
+        key = "live-agent/draft/upstream/0002"
+        ref = store.db.execute("SELECT output_ref FROM calls WHERE key=?", (key,)).fetchone()[0]
+        response = store.json(ref)
+        response["payload"]["output"] = "substituted"
+        with store.db:
+            store.db.execute("UPDATE calls SET output_ref=? WHERE key=?", (store.put_json(response), key))
+    elif fault == "image":
+        request = store.json(store.get("request/draft/upstream/0005"))
+        (store.root / request["inputs"]["media"][0]["artifact_ref"]).write_bytes(png(99))
+    else:
+        controller.config.workflow.paperorchestra_plot_image = "sha256:" + "d" * 64
+    with pytest.raises(IntegrityError):
+        prepare()
+    assert len(order) == count and len(renders) == 1
+
+
+def test_budget_for_figures_is_shared_with_literature_and_section_writer(hybrid):
+    controller, prepare, order, _, renders = hybrid
+    controller.config.workflow.paperorchestra_max_calls = 12
+    with pytest.raises(ValueError, match="budget"):
+        prepare()
+    assert order[-1] == "figure_caption" and "search" not in order
+    assert len(order) == 11 and len(renders) == 1

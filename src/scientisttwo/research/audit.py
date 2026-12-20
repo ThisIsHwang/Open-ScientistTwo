@@ -19,11 +19,11 @@ from ..live.adapters import implementation_identity, load_development
 from ..live.evaluation import compare_observations
 from ..live.models import Candidate, LiveSpec, Observation
 from ..live.parent_audit import audit_parent_edits
-from ..live.parent_edits import apply_parent_patch, parent_context
+from ..live.parent_edits import apply_parent_patch, parent_context, validate_executable_parent_change
 from ..live.source_tree import candidate_snapshot
 from ..models import AgentResult, Profile, TaskSpec
 from ..store import IntegrityError, Store, canonical, digest, file_digest
-from .contracts import FullSetHandoff, SelectionReview
+from .contracts import FullSetHandoff, PaperFullSetHandoff, SelectionReview
 from .literature import (
     LiteratureConfig,
     NoveltyValidation,
@@ -274,7 +274,12 @@ def _handoffs(store, replay, adapter):
     for key, ref in _metadata(store, "full-handoff/"):
         saved = store.json(ref)
         request, payload = _agent(store, key)
-        handoff = FullSetHandoff.model_validate(payload)
+        schema = (
+            PaperFullSetHandoff
+            if request.get("schema", {}).get("title") == PaperFullSetHandoff.__name__
+            else FullSetHandoff
+        )
+        handoff = schema.model_validate(payload)
         if canonical(saved.get("handoff", saved)) != canonical(handoff):
             raise IntegrityError("Full-stage handoff differs from its model response")
         inputs = request["inputs"]
@@ -312,6 +317,10 @@ def _handoffs(store, replay, adapter):
                 declared_paths=handoff.change_plan.changed_files,
                 **options,
             )
+            if handoff.action == "ScientificChange":
+                proof["executable_change_check"] = validate_executable_parent_change(
+                    replay, parent_ref, proof["candidate_source_ref"]
+                )
             if canonical(proof) != canonical(saved["source_proof"]):
                 raise IntegrityError(
                     "Full-stage patch differs from independently replayed source proof"
@@ -397,9 +406,9 @@ def _selection(store, config, adapter):
         comparison = compare(observed, chosen_observation)
         if getattr(config.workflow, "paper", None):
             from .paper import published_comparison
-            baseline = store.json(store.get("paper/baseline"))["reproduced"]["full"]
-            ref_obs = Observation.model_validate(baseline)
-            published = published_comparison(config, observed, compare(observed, ref_obs))
+            baseline = store.json(store.get("paper/baseline"))["reproduced"].get("full")
+            comparison = compare(observed, Observation.model_validate(baseline)) if baseline else None
+            published = published_comparison(config, observed, comparison)
             if (trial["decision"]["decision"] != "Good" or not published["improved"]
                     or trial["id"] not in eligible):
                 raise IntegrityError("Paper selector received an ineligible full-development candidate")

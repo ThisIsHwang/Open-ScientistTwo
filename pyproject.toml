@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "scientisttwo"
-version = "0.4.0"
+version = "1.0.0"
 description = "Open-ScientistTwo: an independent experimental research workflow implementation"
 readme = "README.md"
 license = "MIT AND Apache-2.0 AND LPPL-1.3c AND CC-BY-4.0"
@@ -13,8 +13,8 @@ requires-python = ">=3.12,<3.13"
 dependencies = ["pydantic>=2.10,<3", "typer>=0.15,<1", "numpy>=2,<3", "scikit-learn>=1.6,<2", "pandas>=2.2,<3", "PyYAML>=6,<7", "pypdf>=6.10,<7"]
 
 [project.urls]
-Repository = "https://github.com/duyvuleo/Open-ScientistTwo"
-Issues = "https://github.com/duyvuleo/Open-ScientistTwo/issues"
+Repository = "https://github.com/ThisIsHwang/Open-ScientistTwo"
+Issues = "https://github.com/ThisIsHwang/Open-ScientistTwo/issues"
 
 [project.scripts]
 scientisttwo = "scientisttwo.cli:main"

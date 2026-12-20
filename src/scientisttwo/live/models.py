@@ -283,7 +283,11 @@ class LiveSpec(Record):
             if (any(getattr(self, k) != v for k, v in expected.items())
                     or any(getattr(self.workflow, k) != getattr(workflow, k)
                            for k in ("seed_ideas", "baseline_mode", "max_ablation_plans",
-                                     "network_literature", "literature", "closing_fraction"))
+                                     "network_literature", "literature", "closing_fraction",
+                                     "writing_refinements", "paperorchestra_discovery",
+                                     "paperorchestra_literature", "paperorchestra_plotting",
+                                     "paperorchestra_reflections", "paperorchestra_ensemble",
+                                     "paperorchestra_max_calls", "novelty_attempts"))
                     or self.workflow.writer_backend != "paperorchestra"
                     or self.workflow.paperorchestra_writing_scope != "upstream"):
                 raise ValueError("ScientistTwo loop, search provider, baseline or PaperOrchestra settings changed")

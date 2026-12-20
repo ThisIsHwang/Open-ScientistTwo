@@ -4,15 +4,16 @@ message: >-
   implementation. Cite the ScientistTwo paper separately for the original method.
 title: Open-ScientistTwo
 type: software
+version: "1.0.0"
 license: MIT
 authors:
   - name: Open-ScientistTwo contributors
-repository-code: https://github.com/duyvuleo/Open-ScientistTwo
-url: https://github.com/duyvuleo/Open-ScientistTwo
+repository-code: https://github.com/ThisIsHwang/Open-ScientistTwo
+url: https://github.com/ThisIsHwang/Open-ScientistTwo
 abstract: >-
-  An unofficial experimental implementation of a persistent, auditable research
-  workflow inspired by ScientistTwo, with offline scripted agents, isolated
-  experiments, task adapters, and optional live agents and PaperOrchestra writing.
+  An independent reproduction of the ScientistTwo research workflow with
+  Codex max, OpenAlex and Semantic Scholar, PaperOrchestra and ScholarPeer.
+  This project is maintained independently of the paper authors.
 references:
   - type: article
     title: "ScientistTwo: Pioneering the Human Knowledge Frontier with Autonomous AI"

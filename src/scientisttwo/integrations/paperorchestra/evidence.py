@@ -17,13 +17,16 @@ from pydantic import Field
 
 from ...models import Record
 from ...research.manuscript import (
-    _bib_key, _bibliography, _number_matches, _numeric_tokens,
+    PUBLISHED_TARGET, _bib_key, _bibliography, _number_matches, _numeric_tokens,
     build_evidence_ledger, freeze_research_history,
     verify_evidence_ledger,
 )
 from ...store import IntegrityError, canonical, digest, file_digest
 
 DEFAULT_MAX_BYTES = 2_000_000
+# Same ceiling as the isolated writer's full materials snapshot. This limit
+# concerns the entire evidence package, not individual TeX or model inputs.
+OUTLINE_MAX_BYTES = 32_000_000
 MAX_FILES = 12
 _NONFINAL_PHASES = {"subset", "full", "rebuttal"}
 _BUNDLE_FILES = {
@@ -191,9 +194,9 @@ def _verify_diagnostic_exports(store, ledger):
 class ExternalClaim(Record):
     id: str = Field(min_length=1, max_length=192)
     quote: str = Field(min_length=1, max_length=10000)
-    kind: Literal["measured", "derived", "method", "literature", "interpretation"]
+    kind: Literal["measured", "derived", "published", "method", "literature", "interpretation"]
     evidence_ids: list[str] = Field(default_factory=list, max_length=128)
-    source_ids: list[str] = Field(default_factory=list, max_length=128)
+    source_ids: list[str] = Field(default_factory=list)
     value: float | None = None
 
 
@@ -281,10 +284,31 @@ def _json_bytes(value):
     return json.dumps(value, sort_keys=True, indent=2, allow_nan=False).encode() + b"\n"
 
 
+PUBLISHED_COMPARISON_INSTRUCTION = (
+    "Compare the selected full measurement (selected_full_id) with the original paper's "
+    "published target (published:target). Identify the paper and reported table. "
+    "No full baseline was reproduced. Report the reproduced subset baseline "
+    "(reproduced_subset_id) separately as screening evidence. Never compare a subset "
+    "measurement directly with a full result. The published aggregate has no measured "
+    "seed values here. Do not infer matched samples, paired statistics, uncertainty or "
+    "significance against that published value."
+)
+
+
 def _experimental_log(ledger):
-    lines = ["# Frozen development experiments", "",
-        "All numerical values below are committed observations. They are not model-written scores.",
-        "Comparisons are valid only within identical metric, protocol hash, and matched seeds.",
+    lines = ["# Frozen development experiments", ""]
+    if PUBLISHED_TARGET in ledger["entries"]:
+        lines += [
+            "Measured values are committed observations. The published target is an external reference.",
+            PUBLISHED_COMPARISON_INSTRUCTION,
+            "Paired comparisons require recorded measurements with identical metrics, protocols and seeds.",
+        ]
+    else:
+        lines += [
+            "All numerical values below are committed observations. They are not model-written scores.",
+            "Comparisons are valid only within identical metric, protocol hash, and matched seeds.",
+        ]
+    lines += [
         "Final-test evidence is excluded. Source identity checks do not recompute scores.",
         "Scientific interpretation, novelty, and causal attribution remain unverified.", ""]
     for identifier, entry in sorted(ledger["entries"].items()):
@@ -315,11 +339,14 @@ def verified_abstract(source, verification):
 
 def export_evidence_bundle(store, destination: Path, *, ledger: dict, title: str,
                            hypothesis: str, upstream_revision: str,
-                           max_bytes: int = DEFAULT_MAX_BYTES) -> dict:
+                           max_bytes: int | None = None, outline_discovery: bool = False) -> dict:
     """Export only a verified frozen development ledger; do not copy linked files."""
     if not re.fullmatch(r"[a-f0-9]{40}", upstream_revision):
         raise ValueError("PaperOrchestra upstream_revision must be a pinned commit SHA")
-    if not 1 <= max_bytes <= DEFAULT_MAX_BYTES:
+    ceiling = OUTLINE_MAX_BYTES if outline_discovery else DEFAULT_MAX_BYTES
+    if max_bytes is None:
+        max_bytes = ceiling
+    if type(max_bytes) is not int or not 1 <= max_bytes <= ceiling:
         raise ValueError("Invalid evidence bundle byte limit")
     if not title.strip() or len(title) > 1000 or not hypothesis.strip() or len(hypothesis) > 10000:
         raise ValueError("A bounded title and hypothesis are required")
@@ -370,7 +397,8 @@ def export_evidence_bundle(store, destination: Path, *, ledger: dict, title: str
         "schema_version": "paperorchestra-evidence-bundle-v1", "upstream_revision": upstream_revision,
         "provenance": provenance,
         "files": {name: {"sha256": digest(raw), "bytes": len(raw)} for name, raw in sorted(payloads.items())},
-        "limits": {"max_bytes": max_bytes, "max_files": MAX_FILES},
+        "limits": {"max_bytes": max_bytes, "max_files": MAX_FILES,
+                   **({"outline_discovery": True} if outline_discovery else {})},
         "verification_scope": "Committed artifact identity and recorded values; metric recomputation and prose entailment are separate.",
         "includes_final": False,
     }
@@ -403,7 +431,8 @@ def verify_evidence_bundle(path: Path, store=None) -> dict:
         raise IntegrityError("Evidence bundle has missing, extra, or partial files")
     if directories != {"literature", "figures"}:
         raise IntegrityError("Evidence bundle contains unexpected directories")
-    if sum(p.stat().st_size for p in files.values()) > DEFAULT_MAX_BYTES:
+    size = sum(p.stat().st_size for p in files.values())
+    if size > OUTLINE_MAX_BYTES or files["manifest.json"].stat().st_size > DEFAULT_MAX_BYTES:
         raise IntegrityError("Evidence bundle exceeds the hard byte limit")
     manifest = json.loads(files["manifest.json"].read_bytes())
     if (manifest.get("schema_version") != "paperorchestra-evidence-bundle-v1"
@@ -412,9 +441,11 @@ def verify_evidence_bundle(path: Path, store=None) -> dict:
             or manifest.get("limits", {}).get("max_files") != MAX_FILES):
         raise IntegrityError("Unsupported or final evidence bundle manifest")
     limit = manifest.get("limits", {}).get("max_bytes", 0)
-    if type(limit) is not int or not 1 <= limit <= DEFAULT_MAX_BYTES:
+    ceiling = (OUTLINE_MAX_BYTES if manifest["limits"].get("outline_discovery") is True
+               else DEFAULT_MAX_BYTES)
+    if type(limit) is not int or not 1 <= limit <= ceiling:
         raise IntegrityError("Invalid evidence bundle limit")
-    if sum(p.stat().st_size for p in files.values()) > limit:
+    if size > limit:
         raise IntegrityError("Evidence bundle exceeds its declared byte limit")
     for name, expected in manifest["files"].items():
         if files[name].stat().st_size != expected.get("bytes") or file_digest(files[name]) != expected.get("sha256"):
@@ -452,7 +483,7 @@ def _validate_external(tex: str, latex_sha256: str, ledger: dict, citation_map: 
             if set(claim.evidence_ids) - entries.keys() or set(claim.source_ids) - sources.keys():
                 errors.append("Unknown evidence or source binding: " + claim.id)
                 continue
-            if claim.kind in {"measured", "derived"}:
+            if claim.kind in {"measured", "derived", "published"}:
                 entry = entries.get(claim.evidence_ids[0], {}) if len(claim.evidence_ids) == 1 else {}
                 if (entry.get("kind") != claim.kind or claim.value is None or "value" not in entry
                         or not math.isclose(claim.value, entry["value"], rel_tol=1e-10, abs_tol=1e-12)):

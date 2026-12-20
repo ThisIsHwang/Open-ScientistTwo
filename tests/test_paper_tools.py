@@ -15,6 +15,7 @@ from scientisttwo.live.models import Candidate
 from scientisttwo.live.parent_edits import ParentPatch
 from scientisttwo.process import ProcessResult
 from scientisttwo.research import paper_tools as tools
+from scientisttwo.research.contracts import FullSetEngineering
 from scientisttwo.research.live_pilot import DirectPilotExecutor, _validated_dispatches
 from scientisttwo.research.policy import PAPER_PROFILE
 from scientisttwo.research.paper_audit import _verify_tool_calls
@@ -39,6 +40,7 @@ def candidate(x):
         "implement",
         "engineer",
         "full_set_coder",
+        "full_set_engineer",
         "ablation_coder",
         "rebuttal_coder",
         "paper_rules",
@@ -56,6 +58,7 @@ def test_specialist_routing(role):
         "initial_idea",
         "evolve",
         "critic",
+        "result_comparison",
         "ablation_planner",
         "rebuttal_planner",
         "peer_review",
@@ -265,6 +268,40 @@ def test_virtual_patch_checks_and_isolation(tmp_path):
     assert workspace.call("read_file", {"path": "@staged/train.py"})["text"].startswith("x = 2")
     assert workspace.call("read_file", {"path": "train.py"})["text"].startswith("x = 1")
     assert not (tmp_path / "train.py").exists()
+
+
+def test_full_set_mcp_stages_plan_hypothesis_and_edits_together(tmp_path):
+    parent = {
+        **candidate(1),
+        "editable_paths": ["train.py"],
+        "new_files": [],
+        "parent_source_ref": "artifacts/" + "b" * 64 + ".json",
+    }
+    schema = structured_schema(FullSetEngineering.model_json_schema())
+    description = next(t["description"] for t in tools.catalog(schema) if t["name"] == "stage_artifact")
+    assert "idea, change_plan" in description and "ReuseSnapshot" not in description
+    (tmp_path / "workspace.json").write_bytes(tools.encode({"inputs": {"parent": parent}, "schema": schema}))
+    workspace = tools.Workspace(tmp_path)
+    workspace.call("read_file", {"path": "train.py"})
+    artifact = {
+        "idea": {
+            "title": "Change x", "hypothesis": "Doubling x reduces error",
+            "source_ids": [], "evidence_ids": [], "adapter_payload": "{}",
+            "novelty_score": None, "novelty_scope": "not_assessed",
+        },
+        "change_plan": {"changed_files": ["other.py"], "reason": "Double x"},
+        "patch": {
+            "parent_source_ref": parent["parent_source_ref"],
+            "description": "Double x",
+            "edits": [{"path": "train.py", "before": "x = 1", "after": "x = 2", "reason": "Double x"}],
+        },
+    }
+    with pytest.raises(ValueError, match="declared file scope"):
+        workspace.stage(artifact)
+    artifact["change_plan"]["changed_files"] = ["train.py"]
+    assert workspace.stage(artifact)["changed"] == ["train.py"]
+    assert "+x = 2" in workspace.call("show_diff", {"path": "train.py"})
+    assert json.loads((tmp_path / "staged.json").read_bytes()) == artifact
 
 
 @pytest.mark.parametrize("phase", ["content_refinement", "format_revision"])

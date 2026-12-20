@@ -116,7 +116,7 @@ def test_full_feedback_multifile_execution_and_draft_enhancer(campaign):
 
 
 @pytest.mark.parametrize("arm", ["matched/2", "0/control"])
-def test_rebuttal_rule_violation_blocks_enhancement(campaign, arm):
+def test_rebuttal_rule_violation_excludes_pair_and_preserves_review(campaign, arm):
     controller, store, roles = campaign
     scripted = controller.backend.responder
     target = "method/0/rebuttal/0/" + arm
@@ -128,12 +128,85 @@ def test_rebuttal_rule_violation_blocks_enhancement(campaign, arm):
 
     controller.backend.responder = reject
     state = controller.run()
-    assert state["outcome"] == "paper_evidence_incomplete", state
-    assert target in state["reason"]
+    assert state["outcome"] == "development_improvement", state
     assert not store.json(store.get("paper/rules/" + target))["decision"]["supported"]
-    assert roles.count("peer_review") == 1
-    assert not store.get("manuscript/method/0/draft/1") and not store.get("live_frozen")
-    assert not controller.supplementary_coverage()[0]["observation_ids"]
+    assert roles.count("peer_review") == 2 and store.get("live_frozen")
+    for row in controller.supplementary_coverage():
+        assert not row["observation_ids"] and row["status"] == "unfulfilled"
+        assert any(target in reason for reason in row["reasons"])
+    ledger = store.json(store.json(store.get("research_manuscript_bundle"))["ledger_ref"])
+    assert not any(oid.startswith("method/0/rebuttal/0/") for oid in ledger["observations"])
+    assert verify_paper(store, controller.config)[0]["verified_reviews"] == 2
+
+
+@pytest.mark.parametrize("arm", ["matched/2", "0/control"])
+def test_review_questions_and_weaknesses_can_authorize_independent_work(campaign, arm):
+    controller, store, roles = campaign
+    scripted = controller.backend.responder
+    key = "method/0/rebuttal/0"
+    rejected = key + "/" + arm
+    seeds = 1 if arm == "matched/2" else 2
+    retained = f"{key}/matched/{seeds}"
+    question = "Can you run a paired component removal?"
+    weakness = "Missing a fresh-seed repetition."
+    editorial = "Could the motivation be clearer?"
+    ids, revisions, screened = {}, [], []
+
+    def respond(role, inputs):
+        output = scripted(role, inputs)
+        if role == "peer_review" and output["score"] < 8:
+            output.update(concerns=[], questions=[question, editorial],
+                          weaknesses=[weakness, question])
+        if role == "rebuttal_planner":
+            assert not inputs["feedback"]["scientific_review"]["concerns"]
+            ids.update({item["text"]: item["id"] for item in inputs["concerns"]})
+            assert set(ids) == {question, editorial, weakness}
+            assert ids[question].startswith("_question_") and ids[weakness].startswith("_weakness_")
+            assert set(inputs["reference_contract"]["concern_ids"]) == set(ids.values())
+            paired = dict(output["plans"][0], concern_ids=[ids[question]])
+            repeat = dict(paired, id="fresh", execution_kind="repeat", change_plan=None,
+                          concern_ids=[ids[weakness]], seed_count=seeds)
+            output.update(plans=[paired, repeat], unaddressed_concerns=[
+                {"concern_ids": [ids[editorial]], "reason": "Textual clarification only."}
+            ])
+        if role == "paper_rules" and inputs["purpose"] == "rebuttal":
+            screened.append(inputs["result"]["id"])
+            if inputs["result"]["id"] == rejected:
+                output.update(supported=False, reason="Synthetic violation.")
+        if role == "paperorchestra_model" and inputs.get("paper_draft_enhancement"):
+            marker = "--- FROZEN SCIENTISTTWO MANUSCRIPT REVISION REQUEST ---\n"
+            if marker in inputs["prompt"]:
+                payload = json.JSONDecoder().raw_decode(inputs["prompt"].split(marker)[1])[0]
+                revisions.append(payload["manuscript_revision"]["feedback"])
+        return output
+
+    controller.backend.responder = respond
+    state = controller.run()
+    assert state["outcome"] == "development_improvement", state
+    assert roles.count("peer_review") == 2 and roles.count("rebuttal_coder") == 2
+    assert screened.count(retained) == screened.count(rejected) == 1
+    if arm == "matched/2":
+        assert key + "/0/control" not in screened
+    coverage = {v["concern_id"]: v for v in controller.supplementary_coverage()}
+    assert coverage[ids[question]]["status"] == "unfulfilled"
+    assert coverage[ids[question]]["observation_ids"] == []
+    assert coverage[ids[weakness]]["observation_ids"] == [retained]
+    assert coverage[ids[weakness]]["status"] == "executed"
+    assert coverage[ids[editorial]]["reasons"] == ["Textual clarification only."]
+    assert coverage[ids[editorial]]["status"] == "unfulfilled"
+    failure, = revisions[0]["supplementary_failures"]
+    assert failure["id"] == rejected and failure["status"] == "specification_rejected"
+    assert set(failure) == {"id", "status", "reason"}
+    ledger = store.json(store.json(store.get("research_manuscript_bundle"))["ledger_ref"])
+    assert {oid for oid in ledger["observations"] if oid.startswith(key + "/")} == {retained}
+    assert verify_paper(store, controller.config)[0]["verified_reviews"] == 2
+    record = store.json(store.get("supplementary/" + key))
+    assert record["screen_rejections"] == {rejected: store.get("paper/rules/" + rejected)}
+    assert not record["executions"][0]["completed_diagnostics"]
+    del record["screen_rejections"]
+    store.set("supplementary/" + key, store.put_json(record))
+    with pytest.raises(IntegrityError, match="specification exclusions"):
+        verify_paper(store, controller.config)
 
 
 def test_rebuttal_rejects_misbound_peer_feedback(campaign, monkeypatch):
@@ -214,7 +287,10 @@ def test_second_rebuttal_preserves_both_rounds_for_a_recurring_concern(campaign)
     for row in (first, second):
         assert store.get("paper/rules/" + row["observation_ids"][0])
     responses = store.json(store.get("research_manuscript"))["concern_responses"]
-    assert len(responses) == 1 and responses[0]["experiment_ids"] == second["observation_ids"]
+    assert len(responses) == 4  # one typed ID, two distinct questions and a recurring weakness
+    assert responses[0]["experiment_ids"] == second["observation_ids"]
+    assert history[0]["coverage"][1]["concern_id"] != history[1]["coverage"][1]["concern_id"]
+    assert history[0]["coverage"][2]["concern_id"] == history[1]["coverage"][2]["concern_id"]
     assert verify_paper(store, controller.config)[0]["verified_reviews"] == 3
 
 

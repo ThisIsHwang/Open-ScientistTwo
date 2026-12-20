@@ -9,6 +9,7 @@ import json
 import math
 from pathlib import Path
 
+from ...research.manuscript import PUBLISHED_TARGET
 from .evidence import verify_evidence_bundle
 from .runtime import ModelRequest, ModelResponse, UPSTREAM_REVISION
 
@@ -24,6 +25,15 @@ def _number(value):
     if type(value) not in {int, float} or not math.isfinite(value):
         raise ValueError("Fixture cannot render a missing or nonfinite measured value")
     return format(value, ".12g")
+
+
+def comparison_rows(ledger):
+    """Explicit labels keep a reported value distinct from a numerically equal seed."""
+    target = ledger["entries"].get(PUBLISHED_TARGET)
+    if not target:
+        return {}
+    return {"Published target": PUBLISHED_TARGET, "Selected full measurement": target["selected_full_id"],
+            "Reproduced subset baseline": target["reproduced_subset_id"]}
 
 
 class EvidenceFixtureTransport:
@@ -84,9 +94,24 @@ class EvidenceFixtureTransport:
                  "The table is a compact selection; the complete exported ledger accompanies the artifact. "
                  "Measurements from different protocols or metrics must not be averaged or treated as "
                  "controlled comparisons. Timing results, if present, retain their own metric labels.",
-                 r"\section{Recorded development measurements}",
-                 r"\small", r"\begin{longtable}{p{0.27\linewidth}p{0.18\linewidth}p{0.20\linewidth}p{0.23\linewidth}}",
-                 r"\toprule Observation & Metric & Aggregate & Seed values \\\midrule\endhead"]
+                 r"\section{Recorded development measurements}"]
+        if rows := comparison_rows(self.ledger):
+            target = self.ledger["entries"][PUBLISHED_TARGET]
+            lines += [
+                "The reference is the original paper's published aggregate. "
+                "Only the subset baseline was reproduced. No paired comparison is available "
+                "against the published target.",
+                r"\begin{longtable}{lr}",
+                r"\toprule Full comparison & " + _tex(target["metric"]) + r" \\\midrule\endhead",
+            ]
+            for label, key in rows.items():
+                if key == target["reproduced_subset_id"]:
+                    lines += [r"\bottomrule\end{longtable}", "Separate subset screening result.",
+                              r"\begin{tabular}{lr}"]
+                lines.append(label + " & " + _number(self.ledger["entries"][key]["value"]) + r" \\")
+            lines.append(r"\end{tabular}")
+        lines += [r"\small", r"\begin{longtable}{p{0.27\linewidth}p{0.18\linewidth}p{0.20\linewidth}p{0.23\linewidth}}",
+                  r"\toprule Observation & Metric & Aggregate & Seed values \\\midrule\endhead"]
         for key, entry in self.entries:
             seeds = "; ".join(_tex(seed["seed"]) + ": " + _number(seed["value"])
                               for seed in entry.get("per_seed", []))

@@ -101,11 +101,11 @@ def _coverage_blockers(plan):
 
 @app.command("profiles")
 def profiles_command(
-    name: str | None = typer.Argument(None, help="Optional offline-pilot, research-pilot, paper-methodology or scientisttwo-codex-max."),
+    name: str | None = typer.Argument(None, help="Inspect a specific archived policy by name."),
 ):
     """Show workflow templates; never select a backend or run a campaign."""
     try:
-        names = [name] if name else ["offline-pilot", "research-pilot", "paper-methodology", PAPER_PROFILE]
+        names = [name] if name else [PAPER_PROFILE]
         values = {item: profile_updates(item) for item in names}
         if PAPER_PROFILE in values:
             values[PAPER_PROFILE]["workflow"] = {

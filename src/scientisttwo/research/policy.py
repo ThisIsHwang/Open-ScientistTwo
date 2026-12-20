@@ -94,6 +94,11 @@ class ResearchPolicy(Record):
     paperorchestra_root: str | None = None
     # Legacy and isolated exports have no controller search service.
     paperorchestra_literature: Literal["frozen", "hybrid"] = "frozen"
+    paperorchestra_discovery: Literal["legacy", "outline"] = "legacy"
+    paperorchestra_plotting: Literal["supplied", "paperbanana"] = "supplied"
+    paperorchestra_plot_image: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
+    paperorchestra_reference_dir: str | None = None
+    paperorchestra_reference_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     paperorchestra_reflections: int = Field(default=1, ge=1, le=3)
     paperorchestra_ensemble: int = Field(default=3, ge=1, le=3)
     paperorchestra_max_calls: int = Field(default=24, ge=1, le=120)
@@ -129,7 +134,7 @@ class ResearchPolicy(Record):
         return self
 
 
-def profile_updates(name, *, problem: PaperProblem | None = None):
+def profile_updates(name=PAPER_PROFILE, *, problem: PaperProblem | None = None):
     if name not in {"offline-pilot", "research-pilot", "paper-methodology", PAPER_PROFILE}:
         raise ValueError("Unknown research workflow profile")
     if name == PAPER_PROFILE:
@@ -140,6 +145,10 @@ def profile_updates(name, *, problem: PaperProblem | None = None):
                 profile=name,
                 paper=problem,
                 paperorchestra_literature="hybrid",
+                paperorchestra_discovery="outline",
+                paperorchestra_plotting="paperbanana",
+                paperorchestra_reflections=3,
+                paperorchestra_max_calls=54,
                 seed_ideas=(problem.initial_count if problem else 2) + 4,
                 baseline_mode="reconstruct_from_sources",
                 max_ablation_plans=6,
@@ -153,7 +162,7 @@ def profile_updates(name, *, problem: PaperProblem | None = None):
                     "max_requests": 600,
                 },
                 closing_fraction=0,
-                writing_refinements=1,
+                writing_refinements=0,
             ),
             "limitation_rounds": 16,
             "search_rounds": 4,

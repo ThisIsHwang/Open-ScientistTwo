@@ -26,6 +26,7 @@ def test_dotted_and_long_review_concerns_reach_rebuttal_and_reply(tmp_path, monk
         output = scripted(role, inputs)
         if role == "peer_review" and output["score"] < 8:
             template = output["concerns"][0]
+            output.update(questions=[], weaknesses=[])
             output["concerns"] = [
                 dict(template, id=identifier, text=text) for identifier, text in expected.items()
             ]

@@ -4,18 +4,29 @@ Validation is scoped to a source version, task, backend, and runtime. Passing a
 unit test, executing a real experiment, and completing a live research campaign
 are different claims.
 
+## Scope of the recorded checks
+
+The October 2026 records below describe earlier implementations. They retain
+the source identities, component counts and results observed at that time.
+The [current ScientistTwo workflow](scientisttwo.md) uses Codex max, OpenAlex
+and Semantic Scholar, a bundled [PaperOrchestra writer](paperorchestra.md)
+with figure generation, and an independent [ScholarPeer](scholarpeer.md)
+review. A release check with scripted agents cannot verify a live campaign
+under these settings.
+
 ## API provider extension
 
-The [provider interface](model-providers.md) supports Codex, OpenAI Responses,
-Anthropic Messages, and explicitly configured OpenAI-compatible endpoints. Its
-verification uses scripted responses and local HTTP servers. It does not claim
-access to a commercial model or compatibility with every custom server.
+The [provider interface](model-providers.md) was tested with Codex, OpenAI
+Responses, Anthropic Messages and explicitly configured OpenAI-compatible
+endpoints. Verification used scripted responses and local HTTP servers.
+Native adapter tests use [`live-pilot native-create`](benchmarks.md#check-a-native-adapter).
+The `live create` command prepares a ScientistTwo campaign with Codex.
 
-The full scripted API research-cycle test exercises 25 roles and 61 completions,
+The recorded scripted API research-cycle test exercised 25 roles and 61 completions,
 including evolution, ablation-driven refinement, rebuttal, manuscript revision,
-freeze, final evaluation and audit. Its 732 synthetic usage tokens reconcile
-exactly; completed resume adds no calls or experiments. Both provider responses
-and experiment outcomes in this test are synthetic.
+freeze, final evaluation and audit. Its 732 synthetic usage tokens reconciled
+exactly. Resuming the completed run added no calls or experiments. Both provider
+responses and experiment outcomes in this test were synthetic.
 
 Configuration, credentials, schemas, images, timeout, refusal, missing usage,
 failed-call accounting, audit tampering and suite recovery have separate tests.
@@ -58,16 +69,15 @@ deselected container tests. This result validates the declared generated task an
 bundled writing path; it does not establish live agent quality, scientific
 novelty, or coverage of every possible controller branch.
 
-This record predates the provider extension. Consult the
-[release workflow](https://github.com/duyvuleo/Open-ScientistTwo/actions/workflows/release.yml)
-for checks on each commit. The current source has **not** completed a fresh live
-end-to-end campaign, and full live validation across all 13 testbed slots remains
-unverified.
+This record predates the provider extension. The [release workflow](../.github/workflows/release.yml)
+defines the checks for each commit. The historical records do not establish
+live completion for the current implementation or all 13 testbed slots.
 
 ## Repeat the release checks
 
-After preparing the environment and worker image from the
-[quickstart](../README.md#start-with-the-cpu-example), run:
+Prepare the environment and worker image from the
+[quickstart](../README.md#offline-cpu-example) before running the
+scripted release verifier.
 
 ```sh
 uv run --frozen python scripts/verify_release.py container \
@@ -80,8 +90,8 @@ operations or changes to sealed evidence before the audit records its own
 re-execution. A later resume can refresh the report to include that audit
 evidence. The verifier preserves the attempt's local receipts. Pass `--context`
 for an existing named Docker context. After preparing the
-[PDF container](paperorchestra.md#prepare-the-pdf-container), verify the bundled
-writer separately:
+[PDF container](paperorchestra.md#prepare-the-pdf-container), use the release
+verifier's own `--writer-backend` option to check the bundled writer separately.
 
 ```sh
 uv run --frozen python scripts/verify_release.py container \
@@ -111,7 +121,7 @@ this source release.
 | Path | Observed result | What it does not establish |
 | --- | --- | --- |
 | Generated quadratic task, scripted agents, real CPU execution, integrated PaperOrchestra | An earlier controller campaign completed research, writing, review, freeze, final evaluation, audit, and completed-resume checks | Live model quality, autonomous novelty, or current-release validation |
-| Latest live Vectorization development attempt | 39 model calls and 1,914,473 observed tokens; development latency ratio `0.0095744` (about 104 times faster than its measured reference); ended `budget_exhausted` before final evaluation | Protected final performance, completed research acceptance, or fully autonomous recovery |
+| Historical live Vectorization development attempt | 39 model calls and 1,914,473 observed tokens; development latency ratio `0.0095744` (about 104 times faster than its measured reference); ended `budget_exhausted` before final evaluation | Protected final performance, completed research acceptance, or fully autonomous recovery |
 
 The Vectorization attempt included operator-assisted binding recovery. Its
 development measurement remains an adaptive observation from that protocol and

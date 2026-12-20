@@ -17,11 +17,12 @@ from typing import Callable, Literal
 from pydantic import Field, model_validator
 
 from ..artifacts import load_bundle, safe_path
-from ..live.models import Candidate, ConcernResponse, Draft, Hypothesis, Observation
+from ..live.models import Candidate, ConcernResponse, Draft, Observation
 from ..live.evidence_context import committed_control_context
 from ..live.reporting import tex
 from ..models import CriticDecision, Record
 from ..store import IntegrityError, canonical, digest, file_digest
+from .contracts import recorded_hypothesis
 
 SECTIONS = (
     "abstract", "introduction", "related_work", "method", "protocol", "results",
@@ -34,21 +35,23 @@ _ID_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,191}$"
 _NUMBER = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?%?(?![\w.])")
 _HISTORY_VERSION = "research-history-context-v1"
 _HISTORY_LIMIT = 256
+PUBLISHED_TARGET = "published:target"
 
 
 class SectionRecord(Record):
     text: str = Field(min_length=1, max_length=50000)
     claim_ids: list[str] = Field(default_factory=list, max_length=256)
-    source_ids: list[str] = Field(default_factory=list, max_length=128)
+    # Bound citations by the verified ledger, including large outline searches.
+    source_ids: list[str] = Field(default_factory=list)
 
 
 class LedgerClaim(Record):
     id: str = Field(pattern=_ID_PATTERN)
-    kind: Literal["measured", "derived", "method", "literature", "interpretation"]
+    kind: Literal["measured", "derived", "published", "method", "literature", "interpretation"]
     text: str = Field(min_length=1, max_length=10000)
     evidence_ids: list[str] = Field(default_factory=list, max_length=128)
-    source_ids: list[str] = Field(default_factory=list, max_length=128)
-    passage_ids: list[str] = Field(default_factory=list, max_length=128)
+    source_ids: list[str] = Field(default_factory=list)
+    passage_ids: list[str] = Field(default_factory=list)
     value: float | None = None
     attribution_scope: Literal["none", "package_comparison", "isolated_component"] = "none"
 
@@ -67,7 +70,7 @@ class ManuscriptRecord(Record):
     limitations: SectionRecord
     reproducibility: SectionRecord
     claims: list[LedgerClaim] = Field(default_factory=list, max_length=256)
-    source_ids: list[str] = Field(default_factory=list, max_length=128)
+    source_ids: list[str] = Field(default_factory=list)
     table_ids: list[str] = Field(default_factory=list, max_length=128)
     figure_ids: list[str] = Field(default_factory=list, max_length=128)
     synthetic_agents: bool = False
@@ -276,7 +279,7 @@ def _committed_history_trial(store, ref):
     if observation.phase not in {"subset", "full", "rebuttal"} or observation.id != identifier:
         raise IntegrityError("Research history must bind the same non-final trial observation")
     observation, observation_ref, _ = _committed_observation(store, observation)
-    idea = Hypothesis.model_validate(trial["idea"])
+    idea = recorded_hypothesis(trial["idea"])
     decision = CriticDecision.model_validate(trial["decision"])
     Candidate.model_validate(trial["candidate"])
     if not isinstance(trial["parents"], list) or any(not isinstance(parent, str) for parent in trial["parents"]):
@@ -343,6 +346,71 @@ def writer_history_contract(ledger):
     }
 
 
+def _measurement_id(observation_id, metric):
+    return "measurement:" + digest(canonical([observation_id, metric]))[:24]
+
+
+def paper_comparison_context(problem, baselines, best):
+    """Identify the external target and the two distinct measured roles in §3.2."""
+    if "full" in baselines:
+        return None
+    paper = _plain(problem)
+    metric = paper["metric"]
+    return {
+        "kind": "published", "metric": metric, "value": paper["reported_value"],
+        "direction": paper["direction"], "title": paper["title"],
+        "url": paper["url"], "table": paper["table"],
+        "numeric_provenance": "original_paper_reported_value",
+        "selected_full_id": _measurement_id(_plain(best["result"])["id"], metric),
+        "reproduced_subset_id": _measurement_id(_plain(baselines["subset"])["id"], metric),
+    }
+
+
+def _verify_paper_comparison(store, target, entries):
+    """Rebuild the publication reference without treating it as an observation."""
+    ref = store.get("paper/baseline")
+    if not ref or not isinstance(target, dict):
+        raise IntegrityError("Missing paper baseline provenance")
+    baseline = store.json(ref)
+    published = baseline["published"]
+    if spec_ref := store.get("live_spec_ref"):
+        if canonical(store.json(spec_ref)["workflow"]["paper"]) != canonical(published):
+            raise IntegrityError("Published reference differs from the frozen paper specification")
+    subset = entries.get(target.get("reproduced_subset_id"), {})
+    selected = entries.get(target.get("selected_full_id"), {})
+    if (subset.get("kind") != "measured" or subset.get("phase") != "subset"
+            or selected.get("kind") != "measured" or selected.get("phase") != "full"
+            or canonical(store.json(subset["observation_ref"])) != canonical(
+                baseline["reproduced"].get("subset"))):
+        raise IntegrityError("Paper comparison requires the reproduced subset and selected full measurements")
+    expected = paper_comparison_context(published, baseline["reproduced"],
+                                        {"result": {"id": selected["observation_id"]}})
+    if canonical(target) != canonical(expected):
+        raise IntegrityError("Paper comparison differs from the original published target")
+
+
+def _verify_paired_measurements(record, entries):
+    """Only matched, measured seed rows can support paired statistics."""
+    refs = record.get("input_refs", [])
+    request = record.get("request", {})
+    metric = request.get("metric")
+    measured = {entry["observation_ref"]: entry for entry in entries.values()
+                if entry["kind"] == "measured" and entry["metric"] == metric}
+    if len(refs) != 2 or refs[0] == refs[1] or any(ref not in measured for ref in refs):
+        raise IntegrityError("Paired statistics require two committed measurements")
+    left, right = (measured[ref] for ref in refs)
+    if (left["phase"] != right["phase"] or left["protocol_hash"] != right["protocol_hash"]
+            or any([row["seed"] for row in item["per_seed"]] != request.get("expected_seeds")
+                   for item in (left, right))):
+        raise IntegrityError("Paired statistics require matching phases, protocols and seeds")
+    rows = record.get("tables", {}).get("paired_differences", [])
+    for field, item in (("baseline", left), ("candidate", right)):
+        if [(row.get("seed"), row.get(field)) for row in rows] != [
+            (row["seed"], row["value"]) for row in item["per_seed"]
+        ]:
+            raise IntegrityError("Paired statistics differ from the measured seed values")
+
+
 def build_evidence_ledger(
     store,
     observations,
@@ -350,6 +418,7 @@ def build_evidence_ledger(
     *,
     diagnostics=(),
     method_facts=None,
+    paper_comparison=None,
     history_refs=None,
     include_final: bool = False,
     method_frozen: bool = False,
@@ -402,7 +471,7 @@ def build_evidence_ledger(
         metrics = observation.metrics or {observation.metric: observation.value}
         per_seed = observation.metric_values or {observation.metric: observation.values}
         for metric in sorted(metrics):
-            key = "measurement:" + digest(canonical([observation.id, metric]))[:24]
+            key = _measurement_id(observation.id, metric)
             entries[key] = {
                 "kind": "measured", "observation_id": observation.id, "metric": metric,
                 "value": metrics[metric], "per_seed": [
@@ -433,6 +502,9 @@ def build_evidence_ledger(
                     "caption": "Sealed paired timing: mean of per-seed statistics in seconds, not pooled latency; no significance claim.",
                     "evidence_ids": [],
                 })["evidence_ids"].append(key)
+    if paper_comparison is not None:
+        _verify_paper_comparison(store, paper_comparison, entries)
+        entries[PUBLISHED_TARGET] = dict(paper_comparison)
     for table_id, table in sorted(tables.items()):
         table["evidence_ids"].sort(key=lambda key: entries[key]["observation_id"])
         figure_id = table_id.replace("table:", "figure:", 1)
@@ -452,6 +524,11 @@ def build_evidence_ledger(
             raise IntegrityError("Writer diagnostic differs from its immutable artifact")
         if record.get("status") != "success":
             continue
+        if paper_comparison is not None and (
+            "paired_differences" in record.get("tables", {})
+            or record.get("request", {}).get("kind") in {"paired_differences", "paired_interval"}
+        ):
+            _verify_paired_measurements(record, entries)
         key = "diagnostic:" + digest(canonical(record.get("request", record.get("id"))))[:24]
         entries[key] = {"kind": "diagnostic", "artifact_ref": ref,
                         "summary": record.get("summary", {}), "tables": record.get("tables", {}),
@@ -511,7 +588,7 @@ def derive_comparison(ledger: dict, left: str, right: str, *, operation: str = "
         raise ValueError("Unsupported derived comparison")
     a, b = (ledger["entries"][key] for key in (left, right))
     if (a.get("kind") != "measured" or b.get("kind") != "measured"
-            or a["metric"] != b["metric"] or a["protocol_hash"] != b["protocol_hash"]
+            or a["phase"] != b["phase"] or a["metric"] != b["metric"] or a["protocol_hash"] != b["protocol_hash"]
             or [item["seed"] for item in a["per_seed"]] != [item["seed"] for item in b["per_seed"]]):
         raise ValueError("Derived comparisons require matching metrics, protocols and seed order")
     if operation == "relative_change" and b["value"] == 0:
@@ -556,6 +633,7 @@ def verify_evidence_ledger(store, ledger):
                                                        if name not in {"kind", "semantic_support"}}
     expected = build_evidence_ledger(
         store, observations, ledger.get("sources", {}), diagnostics=diagnostics, method_facts=methods,
+        paper_comparison=ledger["entries"].get(PUBLISHED_TARGET),
         history_refs=history_refs,
         include_final=ledger.get("includes_final", False), method_frozen=ledger.get("includes_final", False),
         timing_evidence=ledger.get("timing_evidence_contract") or False,
@@ -653,7 +731,7 @@ def validate_manuscript(manuscript, ledger, sources=()) -> ManuscriptValidation:
         if unknown:
             errors.append(f"Claim {claim.id} references unknown evidence")
         referenced_sources.update(claim.source_ids)
-        if claim.kind in {"measured", "derived"}:
+        if claim.kind in {"measured", "derived", "published"}:
             if len(claim.evidence_ids) != 1 or unknown:
                 errors.append(f"Claim {claim.id} needs exactly one numerical evidence item")
                 continue
@@ -927,7 +1005,7 @@ def render_manuscript(
         for claim_id in section.claim_ids:
             claim = claims[claim_id]
             text = claim.text
-            if claim.kind in {"measured", "derived"}:
+            if claim.kind in {"measured", "derived", "published"}:
                 text += " Recorded value: " + _numeric_text(ledger["entries"][claim.evidence_ids[0]]) + "."
             text += " [" + claim.kind + "; " + claim.id + "; attribution=" + claim.attribution_scope + "]"
             md += ["- " + _escape_md(text)]

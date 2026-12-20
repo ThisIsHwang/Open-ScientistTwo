@@ -14,6 +14,7 @@ from ..store import IntegrityError, Store, canonical, digest
 from .models import Candidate, Observation
 from .parent_edits import (
     ParentChangePlan, ParentPatch, apply_parent_patch, parent_context,
+    validate_executable_parent_change,
 )
 from .source_tree import MaterializedSourceTree, SourceSnapshot
 
@@ -60,7 +61,13 @@ def _parent_binding(store, adapter, proof, parent):
     parent_id = proof["parent_trial_id"]
     if parent_id == "baseline":
         observation_id = proof.get("parent_observation_id") or "baseline/full"
-        if not observation_id.startswith("baseline/full"):
+        baseline_ref = store.get("paper/baseline")
+        if baseline_ref:
+            measured = store.json(baseline_ref)["reproduced"]
+            expected = measured["subset"]["id"]
+            if observation_id != expected:
+                raise IntegrityError("Baseline parent differs from the executed paper reference")
+        elif not observation_id.startswith("baseline/full"):
             raise IntegrityError("Baseline parent must reference its executed full-development baseline")
         row = store.db.execute("SELECT output_ref FROM calls WHERE key=?",
                                ("materialization/development/" + observation_id,)).fetchone()
@@ -106,21 +113,34 @@ def _accepted_patch(store, key, row, proof):
     if agent_row["output_ref"] != proof["response_ref"]:
         raise IntegrityError("Parent-edit response reference differs from its committed completion")
     response = AgentResult.model_validate(raw_response)
-    patch = ParentPatch.model_validate(response.payload)
+    request = store.json(proof["request_ref"])
+    if request.get("role") == "full_set_engineer":
+        from ..research.contracts import FullSetEngineering
+        change = FullSetEngineering.model_validate(response.payload)
+        if (request.get("schema") != FullSetEngineering.model_json_schema()
+                or canonical(change.change_plan) != canonical(proof["change_plan"])):
+            raise IntegrityError("Full-set edit differs from its submitted plan or schema")
+        patch = change.patch
+    elif (request.get("role") == "engineer"
+            and request.get("schema", {}).get("title") == "EngineeredPatch"):
+        from ..research.contracts import EngineeredPatch
+        patch = EngineeredPatch.model_validate(response.payload).patch()
+    else:
+        patch = ParentPatch.model_validate(response.payload)
     if canonical(store.json(proof["patch_ref"])) != canonical(patch):
         raise IntegrityError("Parent-edit patch differs from the accepted raw response")
-    request = store.json(proof["request_ref"])
     if (store.get("request/" + proof["response_key"]) != proof["request_ref"]
             or agent_row["input_hash"] != digest(canonical(request))):
         raise IntegrityError("Parent-edit response is bound to a different agent request")
-    if request.get("role") not in {"implement", "engineer", "ablation_coder", "rebuttal_coder"}:
+    if request.get("role") not in {"implement", "engineer", "full_set_engineer", "ablation_coder", "rebuttal_coder"}:
         raise IntegrityError("Parent-edit patch came from an unsupported agent role")
     if row["input_hash"] != digest(canonical({"parent_ref": proof["parent_source_ref"],
                                               "patch": patch.model_dump()})):
         raise IntegrityError("Parent-edit completion inputs differ from its parent and patch")
     if request["inputs"]["parent"]["parent_source_ref"] != proof["parent_source_ref"]:
         raise IntegrityError("Parent-edit request supplied a different parent source")
-    if canonical(request["inputs"]["change_plan"]) != canonical(proof["change_plan"]):
+    if (request["role"] != "full_set_engineer"
+            and canonical(request["inputs"]["change_plan"]) != canonical(proof["change_plan"])):
         raise IntegrityError("Parent-edit proof changed the independently declared change plan")
     return patch, request
 
@@ -217,6 +237,10 @@ def audit_parent_edits(store, adapter):
                     raise IntegrityError("Agent parent context differs from exact frozen parent source")
                 reproduced, replay = apply_parent_patch(scratch, parent, proof["parent_source_ref"],
                     patch, declared_paths=declared, **options)
+                if request["role"] == "full_set_engineer":
+                    replay["executable_change_check"] = validate_executable_parent_change(
+                        scratch, proof["parent_source_ref"], replay["candidate_source_ref"]
+                    )
                 if canonical(reproduced) != canonical(candidate):
                     raise IntegrityError("Replayed parent patch does not produce the recorded child candidate")
                 if any(canonical(proof.get(name)) != canonical(value) for name, value in replay.items()):

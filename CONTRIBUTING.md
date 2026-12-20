@@ -19,7 +19,7 @@ interfaces are unavailable; report those skips explicitly.
 
 Run relevant focused checks while developing. Changes to execution, scoring,
 recovery, or manuscript binding should include a meaningful regression check.
-Use the [CPU example](README.md#start-with-the-cpu-example) for real container
+Use the [CPU example](README.md#offline-cpu-example) for real container
 execution, and report the image identity, audit result, and resume behavior.
 Container and native benchmark tests require their declared external runtimes
 and inputs; a skip is not a pass.

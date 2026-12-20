@@ -69,6 +69,9 @@ def fake_codex(path, proposal):
                     "novelty_score": 0,
                     "novelty_scope": "No novelty claim",
                     "source_ids": ["task"],
+                    "evidence_ids": [],
+                    # The executable emits the strict wire schema before map decoding.
+                    "adapter_payload": "{}",
                 }
             ]
         },

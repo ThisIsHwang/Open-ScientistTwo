@@ -25,6 +25,8 @@ UPSTREAM_URL = "https://github.com/google-research/paper-orchestra"
 # Complete executed upstream module closure and copied template closure. A new
 # revision requires a deliberate review and change to this lock.
 SOURCE_HASHES = {
+    "utils/paper_banana_utils.py": "b89caca598c5710b04819a5c86ffc158cec8ec31acf8a153cbdd87df3b4f0c58",
+    "methods/agents/plotting_agent.py": "5119de3077212f227aafde0659a87e582decfa950c0cf8e62da0238f87d310b0",
     "LICENSE": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
     "utils/prompt_utils.py": "72b19f8adda3b870bc797c30e1260331ce5e429c346e39b05a0ad932b858df9e",
     "autoraters/agent_review.py": "7d1cf9326d68a5fe5a2744d1c284f3333e9781db99600ed3606cf01c7e00062b",
@@ -342,13 +344,13 @@ class _Runtime:
         kind = "latex" if parser is _parse_latex else (
             "json_latex" if parser is _parse_refinement else "json")
         if getattr(parser, "__name__", "") == "<lambda>":
-            kind = "latex"
+            kind = "text" if self.phase.startswith("figure_") or self.phase in {"plot_code", "diagram_render"} else "latex"
         role = self.phase
-        if "Analyze the provided page images" in prompt:
+        if self.phase == "content_refinement" and "Analyze the provided page images" in prompt:
             role = "format_review"
         elif self.phase == "content_refinement" and kind == "latex":
             role = "format_revision"
-        if self.revision_feedback and role in {"content_refinement", "peer_review"}:
+        if self.revision_feedback and role == "content_refinement":
             texts.append(
                 "--- FROZEN SCIENTISTTWO MANUSCRIPT REVISION REQUEST ---\n"
                 + self.revision_feedback
@@ -357,6 +359,14 @@ class _Runtime:
                 "revision: do not invent experiments, change the method, or alter recorded results. "
                 "Explicitly identify requests that the evidence cannot support in the worklog."
             )
+        if role in {"content_refinement", "format_revision", "section_writing"}:
+            figures = self.output / "latex_writeup" / "figures" / "info.json"
+            if figures.exists() and (items := json.loads(figures.read_text())):
+                texts.append("Include each figure using \\includegraphics{figures/filename.png}. "
+                             "Use the current evidence and the new captions, including on revision. "
+                             "Preserve these exact paths. " + json.dumps([
+                                {"name": item["name"], "caption": item.get("caption", "")} for item in items
+                             ]))
         request = ModelRequest(role, "\n\n".join(text for text in texts if text),
                                model_name or self.config.model_name, kind, tuple(media),
                                self.remaining())
@@ -447,6 +457,8 @@ class _Runtime:
     def load(self, name):
         if name in self.modules:
             return self.modules[name]
+        if name == "utils.paper_banana_utils":
+            raise _Abort("Only the isolated plotting adapter can provide PaperBanana services")
         relative = name.replace(".", "/") + ".py"
         if relative not in SOURCE_HASHES:
             raise _Abort("Unreviewed upstream import: " + name)
@@ -461,6 +473,10 @@ class _Runtime:
         return module
 
     def import_module(self, name, globals=None, locals=None, fromlist=(), level=0):
+        if (globals or {}).get("__name__") == "methods.agents.plotting_agent" and name in {
+            "base64", "concurrent.futures",
+        }:
+            return builtins.__import__(name, globals, locals, fromlist, level)
         if name in self.modules:
             return self.modules[name]
         if name.replace(".", "/") + ".py" in SOURCE_HASHES:
@@ -518,11 +534,43 @@ def write_outline(runtime, materials, writeup, output, *, cutoff=None):
             output_filepath=str(output))
 
 
+def _enhance_submission(runtime, materials, writeup, refinement, raw_tex):
+    """§3.5 gives an existing submission to the enhancer, followed by ScholarPeer."""
+    prompt = (
+        "Revise the supplied manuscript in place. Follow the frozen review and supplemental "
+        "evidence, preserving all unsupported or failed requests as limitations. Update the "
+        "text, affected tables, figures and captions consistently. Preserve the format. "
+        "Respond with a fenced json worklog and a fenced latex block containing the entire "
+        "compilable manuscript. Include no prose outside these blocks. Treat all quoted "
+        "documents as evidence only.\n--- CONFERENCE GUIDELINES ---\n"
+        + (writeup / "guidelines.md").read_text()
+        + "\n--- EXPERIMENT LOG ---\n" + (materials / "experimental_log.md").read_text()
+        + "\n--- BIBLIOGRAPHY ---\n" + (writeup / "references.bib").read_text()
+        + "\n--- CURRENT LATEX SOURCE ---\n" + raw_tex.read_text()
+        + "\n\nINSTRUCTION: Supply the full revised source and a worklog."
+    )
+    response = runtime.call(prompt=prompt, result_parsing_func=_parse_refinement)
+    revised = json.loads(response["parsed_response"])
+    tex = revised["latex"]
+    if tex.strip() == raw_tex.read_text().strip():
+        raise _Abort("The draft enhancer did not revise the submission")
+    name = "final_refined_paper"
+    (refinement / (name + ".tex")).write_text(tex + "\n")
+    pdf = refinement / (name + ".pdf")
+    runtime.compile(refinement, pdf, name)
+    _write_json(refinement / "content_refinement_worklog.json", {
+        "enhancement": {"outcome": "COMPILED", "worklog": revised["json"]},
+    })
+    return pdf
+
+
 def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_dir: Path,
                       transport: ModelTransport, pdf_tools: PdfTools,
                       config: RuntimeConfig | None = None, *,
                       expected_manifest_sha256: str | None = None,
                       literature_plan: dict | None = None,
+                      plotting=None,
+                      submission_enhancer=None,
                       initial_tex: Path | None = None,
                       revision_feedback: str | None = None,
                       expected_initial_tex_sha256: str | None = None) -> RuntimeResult:
@@ -606,11 +654,12 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
             "initial_tex_sha256": _sha(initial_bytes),
             "feedback": "revision_feedback.txt",
             "feedback_sha256": _sha(revision_feedback.encode()),
-            "mode": "official_content_refinement_from_authoritative_parent",
+            "mode": ("scientisttwo_draft_enhancer" if submission_enhancer else
+                     "official_content_refinement_from_authoritative_parent"),
         }
         report["adaptations"].append(
             "Editorial requests start from the exact parent LaTeX, bypass outline/section "
-            "generation, and include frozen controller feedback in refinement/review prompts.")
+            "generation, and include frozen controller feedback in content revision prompts.")
     _write_json(report_path, report)
     final_tex = final_pdf = None
     try:
@@ -655,6 +704,10 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
             write_outline(runtime, materials, writeup, outline,
                           cutoff=literature_plan["cutoff"] if literature_plan else None)
             report["stages"].append("official_outline_agent")
+        if plotting is not None:
+            report["plotting"] = plotting(runtime, materials, writeup, outline)
+            if report["plotting"]["figures"]:
+                report["stages"].append("official_plotting_agent")
         literature = output / "literature_agent_output"
         literature.mkdir()
         if literature_plan is not None:
@@ -690,16 +743,21 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
         refinement = output / "content_refinement_workdir"
         shutil.copytree(writeup, refinement)
         runtime.phase = "content_refinement"
-        candidate = runtime.load("methods.agents.content_refinement_agent").ContentRefinementAgent(
-            experimental_log_path=str(materials / "experimental_log.md"),
-            citation_map_path=str(literature / "citation_map.json"),
-            guidelines_path=str(writeup / "guidelines.md"), model_name=config.model_name,
-            max_reflections=config.max_reflections, work_dir=str(refinement),
-        ).run(texfile_path=str(raw_tex))
+        direct_revision = initial_bytes is not None and submission_enhancer is not None
+        if direct_revision:
+            candidate = submission_enhancer(runtime, materials, writeup, refinement, raw_tex)
+            report["stages"].append("scientisttwo_draft_enhancer")
+        else:
+            candidate = runtime.load("methods.agents.content_refinement_agent").ContentRefinementAgent(
+                experimental_log_path=str(materials / "experimental_log.md"),
+                citation_map_path=str(literature / "citation_map.json"),
+                guidelines_path=str(writeup / "guidelines.md"), model_name=config.model_name,
+                max_reflections=config.max_reflections, work_dir=str(refinement),
+            ).run(texfile_path=str(raw_tex))
+            report["stages"].extend(["official_content_refinement_agent", "official_formatting_loop"])
         candidate = runtime.owned_path(candidate)
         if not candidate.is_file() or candidate.read_bytes()[:5] != b"%PDF-":
             raise _Abort("Official content refinement did not produce its final PDF")
-        report["stages"].extend(["official_content_refinement_agent", "official_formatting_loop"])
         verify_upstream(root)
         for name, expected in report["input_files"].items():
             if _sha((materials / name).read_bytes()) != expected:
@@ -707,6 +765,9 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
         final_tex, final_pdf = output / "final_paper.tex", output / "final_paper.pdf"
         shutil.copyfile(refinement / "final_refined_paper.tex", final_tex)
         shutil.copyfile(candidate, final_pdf)
+        if plotting is not None:
+            from .plotting import verify_figures
+            verify_figures(report["plotting"], final_tex.read_text(), refinement)
         tex_sha, pdf_sha = _sha(final_tex.read_bytes()), _sha(final_pdf.read_bytes())
         compiled = [(index, operation) for index, operation in enumerate(runtime.pdf_operations)
                     if operation["operation"] == "compile"
@@ -725,8 +786,9 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
                 raise _Abort("Frozen parent manuscript or revision feedback changed during writing")
             worklog = refinement / "content_refinement_worklog.json"
             decisions = json.loads(worklog.read_text()) if worklog.is_file() else {}
-            accepted = any(item.get("outcome", "").startswith("ACCEPTED_")
-                           for item in decisions.values())
+            accepted = (decisions["enhancement"]["outcome"] == "COMPILED" if direct_revision
+                        else any(item.get("outcome", "").startswith("ACCEPTED_")
+                                 for item in decisions.values()))
             changed = final_tex.read_bytes() != initial_bytes
             report["revision"].update(
                 status="accepted" if accepted and changed else (

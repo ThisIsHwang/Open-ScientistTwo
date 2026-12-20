@@ -1,0 +1,386 @@
+"""Exercise paper-stage boundaries with scripted agents and local observations."""
+
+from copy import deepcopy
+
+from pydantic import ValidationError
+import pytest
+
+from scientisttwo.backends import structured_schema
+from scientisttwo.live.parent_audit import audit_parent_edits
+from scientisttwo.research import audit, paper_tools
+from scientisttwo.research.contracts import (
+    FullSetEngineering,
+    PaperFullSetHandoff,
+    PaperMethodChange,
+    ResultComparison,
+    UnscoredHypothesis,
+)
+from scientisttwo.research.paper import AblationFinding
+from scientisttwo.research.paper_audit import verify_paper
+from scientisttwo.store import IntegrityError
+from test_scientisttwo_v1 import make
+
+
+@pytest.fixture
+def paper(tmp_path, monkeypatch):
+    monkeypatch.setattr("scientisttwo.research.literature.time.sleep", lambda _: None)
+    controller, store, roles = make(tmp_path)
+    try:
+        yield controller, store, roles
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("comment", [False, True])
+def test_seed_must_change_the_executed_baseline(paper, comment):
+    controller, store, _ = paper
+    respond = controller.backend.responder
+
+    def unchanged(role, inputs):
+        if role == "implement":
+            source = deepcopy(inputs["baseline"])
+            source["description"] = "New method"
+            if comment:
+                source["files"][0]["content"] += "\n# no executable change\n"
+            return source
+        return respond(role, inputs)
+
+    controller.backend.responder = unchanged
+    state = controller.run()
+    assert state["outcome"] == "invalid_agent_output", state
+    assert "Implement the seed against the reproduced baseline" in state["reason"]
+    assert not store.get("request/search/0/0/subset/0/rules")
+    assert not controller.trials
+
+
+def test_screening_handoff_evolution_and_full_set_refinement(paper):
+    controller, store, roles = paper
+    respond = controller.backend.responder
+    rejected = "search/0/0/subset/0"
+    request_problem = controller.experiment_problem()
+    reason = "Reduce the offset after the component test"
+    compared = []
+
+    def inspect(role, inputs):
+        value = respond(role, inputs)
+        if role == "paper_rules" and inputs["result"]["id"] == rejected:
+            value.update(supported=False, reason="Changed data split")
+        if role == "evolve":
+            assert rejected not in inputs["reference_contract"]["evidence_ids"]
+            assert rejected not in [t["id"] for t in inputs["attempts"]]
+            assert rejected not in [t["trial_id"] for t in inputs["diagnostics"]]
+            assert rejected not in [t["id"] for t in inputs["evidence_package"]["observations"]]
+            (discard,) = inputs["discarded_for_rule_violations"]
+            assert discard["violation"]["reason"] == "Changed data split"
+            assert set(discard) == {"title", "violation"}
+        if role in {
+            "implement",
+            "full_set_coder",
+            "full_set_engineer",
+            "result_comparison",
+            "selection_review",
+            "ablation_planner",
+            "paper_attribution",
+            "critic",
+        }:
+            assert inputs["problem"] == request_problem
+        if role == "full_set_coder":
+            assert inputs["idea"] == controller.trials[-1]["idea"]
+            assert inputs["subset_critique"]["decision"] == "Good"
+            assert inputs["reference_contract"]["evidence_ids"] == [inputs["subset_result"]["id"]]
+        if role in {"selection_review", "ablation_planner", "paper_attribution"}:
+            assert inputs["reproduced_baseline"] == controller.baselines["subset"].model_dump()
+        if role == "selection_review":
+            value["selected_id"] = inputs["eligible_ids"][0]
+        if role == "paper_attribution":
+            (measured,) = inputs["measured_controls"].values()
+            assert measured["removal_loss_by_metric"] == {"mse": measured["removal_loss"]}
+            assert measured["removal_loss"] > 0
+            if roles.count(role) == 1:
+                value.update(decision="Refine", reason=reason)
+            else:
+                value.update(decision="Reject", supporting_control_ids=[])
+        if role == "full_set_engineer":
+            assert inputs["feedback"]["critique"]["reason"] == reason
+            control, = inputs["feedback"]["evidence"]
+            assert control["id"].endswith("/control")
+            assert [row["id"] for row in inputs["evidence_package"]["observations"]] == [
+                inputs["incumbent"]["id"], control["id"]
+            ]
+            assert inputs["incumbent"]["id"] in inputs["reference_contract"]["evidence_ids"]
+            assert value["idea"]["novelty_score"] is None
+            compared.append(inputs["incumbent"]["result"])
+        if role == "result_comparison":
+            assert inputs["stage_contract"]["promotion"]["authorizes"] == "adopt_revision_and_repeat_ablation"
+            assert inputs["feedback"]["critique"]["reason"] == reason
+            assert inputs["incumbent_result"] == compared[0]
+            assert inputs["comparison"]["improved"]
+            compared.append(inputs["evidence"]["observation"])
+        return value
+
+    controller.backend.responder = inspect
+    state = controller.run()
+    assert state["outcome"] == "unsupported_contribution", state
+    assert len(compared) == 2 and compared[-1] == controller.best["result"]
+    assert roles.count("full_set_engineer") == roles.count("result_comparison") == 1
+    assert "refine" not in roles
+    assert roles.count("ablation_planner") == 2
+    assert "paper_query" not in roles and roles.count("novelty_checker") == 6
+    report = verify_paper(store, controller.config)[0]
+    assert report["full_good"] == 4 and report["full_set_refinements"] == 1
+    key = "method/0/ablation/0/revision"
+    for cycle, reference in enumerate(compared):
+        stage = f"method/0/ablation/{cycle}"
+        request = store.json(store.get(f"request/{stage}/critique"))["inputs"]
+        assert request["candidate"]["result"] == reference
+        assert request["evidence_package"]["matched_controls"][0]["matched_id"] == reference["id"]
+        assert not store.get(f"request/{stage}/matched/rules")
+    assert store.json(store.get(f"research-admission/{key}/planning"))["required_model_calls"] == 3
+    assert any(
+        row["parent_edit"] == key + "/full_set_engineer" and row["executed_child"] == "recorded"
+        for row in audit_parent_edits(store, controller.adapter)
+    )
+    trial = store.cached("live-trial/" + key, {"key": key})
+    original = store.put_json(trial)
+    trial["idea"]["hypothesis"] = "Different from the submitted revision"
+    store.db.execute(
+        "UPDATE calls SET output_ref=? WHERE key=?", (store.put_json(trial), "live-trial/" + key)
+    )
+    with pytest.raises(IntegrityError, match="full-set engineering handoff changed"):
+        verify_paper(store, controller.config)
+    store.db.execute("UPDATE calls SET output_ref=? WHERE key=?", (original, "live-trial/" + key))
+    store.set("novelty/evolve/1/novelty", store.get("novelty/seed/0/0/novelty"))
+    with pytest.raises(IntegrityError, match="unexpected novelty assessment"):
+        verify_paper(store, controller.config)
+
+
+def test_scientific_handoff_cannot_cite_an_earlier_unoffered_result(paper):
+    controller, _, _ = paper
+    respond = controller.backend.responder
+
+    def stale_evidence(role, inputs):
+        if role == "full_set_coder":
+            controller.backend.handoff = "scientific"
+        value = respond(role, inputs)
+        if role == "full_set_coder" and inputs["subset_result"]["id"] == "search/0/1/subset/0":
+            value["revised_idea"]["evidence_ids"] = ["search/0/0/subset/0"]
+        return value
+
+    controller.backend.responder = stale_evidence
+    state = controller.run()
+    assert state["outcome"] == "invalid_agent_output", state
+    assert "unoffered source or experimental evidence" in state["reason"]
+    assert controller.trials[-1]["id"] == "search/0/1/subset/0"
+
+
+def test_scientific_handoff_replays_executable_change_without_new_search(paper, tmp_path):
+    controller, store, roles = paper
+    respond = controller.backend.responder
+
+    def scientific(role, inputs):
+        if role == "full_set_coder":
+            controller.backend.handoff = "scientific" if roles.count(role) == 0 else None
+        value = respond(role, inputs)
+        if role == "full_set_coder" and value["action"] == "ScientificChange":
+            # Leave the distinct 0.25 change for the next evolved implementation.
+            edit = value["patch"]["edits"][0]
+            edit["after"] = edit["after"].replace("OFFSET = 0.25", "OFFSET = 0.375")
+        if role == "paper_attribution":
+            value.update(decision="Reject", supporting_control_ids=[])
+        return value
+
+    controller.backend.responder = scientific
+    state = controller.run()
+    assert state["outcome"] == "unsupported_contribution", state
+    assert "paper_query" not in roles and roles.count("novelty_checker") == 6
+    assert controller.trials[1]["idea"]["novelty_score"] is None
+    replay = audit._ReplayStore(tmp_path / "replay", store)
+    try:
+        checks = audit._handoffs(store, replay, controller.adapter)
+        assert [v["action"] for v in checks].count("ScientificChange") == 1
+        assert verify_paper(store, controller.config)[0]["full_good"] == 4
+    finally:
+        replay.close()
+
+
+def test_unscored_schema_does_not_accept_self_assigned_scores():
+    from scientisttwo.research.contracts import PaperAblationDesigns
+
+    for schema in (
+        UnscoredHypothesis,
+        PaperFullSetHandoff,
+        PaperMethodChange,
+        FullSetEngineering,
+        PaperAblationDesigns,
+        AblationFinding,
+    ):
+        assert structured_schema(schema.model_json_schema())["additionalProperties"] is False
+    with pytest.raises(ValidationError):
+        UnscoredHypothesis(title="Example", hypothesis="Test", source_ids=["task"], novelty_score=0)
+    with pytest.raises(ValidationError):
+        ResultComparison(decision="Engineer", reason="Request another repair")
+
+
+@pytest.mark.parametrize("fault", ["forbidden_file", "stale_evidence", "comment_only", "unchanged_idea"])
+def test_invalid_full_set_engineering_never_runs(paper, fault):
+    controller, store, roles = paper
+    respond = controller.backend.responder
+
+    def invalid(role, inputs):
+        reply = respond(role, inputs)
+        if role == "selection_review":
+            reply["selected_id"] = inputs["eligible_ids"][0]
+        if role == "paper_attribution":
+            reply["decision"] = "Refine"
+        if role == "full_set_engineer":
+            if fault == "forbidden_file":
+                reply["change_plan"]["changed_files"] = ["protected.py"]
+            elif fault == "stale_evidence":
+                reply["idea"]["evidence_ids"] = ["final/0"]
+            elif fault == "unchanged_idea":
+                reply["idea"]["hypothesis"] = inputs["incumbent"]["idea"]["hypothesis"]
+            else:
+                edit = reply["patch"]["edits"][0]
+                edit["after"] = edit["before"] + "\n# Documentation only\n"
+        return reply
+
+    controller.backend.responder = invalid
+    state = controller.run()
+    assert state["outcome"] == "invalid_agent_output", state
+    assert "full_set_engineer" in state["reason"]
+    assert "result_comparison" not in roles
+    assert not store.db.execute(
+        "SELECT 1 FROM calls WHERE key = 'development/method/0/ablation/0/revision'"
+    ).fetchone()
+
+
+def test_combined_ablation_reviews_reject_only_the_affected_control(paper):
+    controller, store, roles = paper
+    respond = controller.backend.responder
+    checks = []
+
+    def mixed(role, inputs):
+        value = respond(role, inputs)
+        if role == "ablation_planner":
+            first = value["plans"][0]
+            value["plans"] = [{**deepcopy(first), "id": f"p{i}"} for i in range(5)]
+            value["plans"][0]["design_review"]["decision"] = "Reject"
+            value["plans"][1]["design_review"]["confounds"] = ["Extra training"]
+        if role == "paper_rules" and inputs["purpose"] == "ablation":
+            design = inputs["ablation"]
+            assert "design_review" not in design["plan"]
+            assert [f["path"] for f in design["reference_files"]] == ["custom.py"]
+            assert design["source_changes"] == ["custom.py"]
+            files = paper_tools._documents(inputs)
+            assert files["@reference/custom.py"] != files["custom.py"]
+            identifier = design["plan"]["id"]
+            checks.append(identifier)
+            if identifier == "p2":
+                value["control_review"]["decision"] = "Reject"
+            if identifier == "p3":
+                value["control_review"]["decision"] = "DiagnosticOnly"
+        if role == "paper_attribution":
+            assert list(inputs["eligible_controls"]) == ["method/0/ablation/0/4/control"]
+            assert [o["id"].split("/")[-2] for o in inputs["observations"]] == ["1", "3", "4"]
+            value.update(decision="Reject", supporting_control_ids=[])
+        return value
+
+    controller.backend.responder = mixed
+    state = controller.run()
+    assert state["outcome"] == "unsupported_contribution", state
+    assert checks == ["p1", "p2", "p3", "p4"]
+    assert roles.count("baseline_coder") == roles.count("ablation_planner") == 1
+    assert "baseline_plan" not in roles and "control_reviewer" not in roles
+    assert not store.get("request/baseline/plan")
+    assert (
+        store.json(store.get("baseline_provenance"))["plan_origin"] == "controller_frozen_protocol"
+    )
+    assert roles.count("ablation_coder") == 4
+    assert not store.get("request/method/0/ablation/0/0/code")
+    assert not store.get("request/method/0/ablation/0/1/design-review")
+    for i, decision in enumerate(
+        ["Reject", "DiagnosticOnly", "Reject", "DiagnosticOnly", "Accept"]
+    ):
+        design = store.json(store.get(f"ablation-design/method/0/ablation/0/{i}"))
+        assert design["review"]["decision"] == decision
+
+
+def test_engineer_updates_hypothesis_with_code_through_both_phases_and_evolution(paper):
+    from test_research_workflow import with_offset
+
+    controller, store, _ = paper
+    respond = controller.backend.responder
+    repairs = {
+        "search/0/0/subset/0": 0.4,
+        "search/0/0/full/0": 0.375,
+        "search/1/1/full/0": 0.125,
+    }
+    seed_subset = "Predict lower error at offset 0.4"
+    seed_full = "Predict lower error at offset 0.375"
+    evolved_full = "Predict lower error at offset 0.125"
+    seen = []
+
+    def adjust(role, inputs):
+        if role == "engineer":
+            key = inputs["feedback"]["observation"]["id"]
+            offset = repairs[key]
+            assert inputs["critique"]["reason"] == f"Try offset {offset}"
+            if key == "search/0/0/full/0":
+                assert inputs["idea"]["hypothesis"] == seed_subset
+            if "parent" in inputs:
+                parent = inputs["parent"]
+                text = next(f["content"] for f in parent["files"] if f["path"] == "custom.py")
+                value = {
+                    "parent_source_ref": parent["parent_source_ref"],
+                    "edits": [
+                        {
+                            "path": "custom.py",
+                            "before": text,
+                            "after": text.replace("OFFSET = 0.25", "OFFSET = 0.125"),
+                            "reason": "Tune offset",
+                        },
+                    ],
+                    "description": "Synthetic repair",
+                }
+            else:
+                value = with_offset(inputs["candidate"], offset).model_dump()
+            seen.append(key)
+            return {**value, "revised_hypothesis": f"Predict lower error at offset {offset}"}
+        value = respond(role, inputs)
+        if role == "critic":
+            key = inputs["evidence"]["observation"]["id"]
+            if key in repairs:
+                value.update(decision="Engineer", reason=f"Try offset {repairs[key]}")
+        if role == "full_set_coder" and inputs["subset_result"]["id"] == "search/0/0/subset/1":
+            assert inputs["idea"]["hypothesis"] == seed_subset
+        if role == "evolve":
+            assert any(t["idea"]["hypothesis"] == seed_full for t in inputs["attempts"])
+        if role == "selection_review":
+            assert inputs["candidates"][0]["idea"]["hypothesis"] == seed_full
+            assert inputs["candidates"][-1]["idea"]["hypothesis"] == evolved_full
+        if role == "ablation_planner":
+            assert inputs["incumbent"]["idea"]["hypothesis"] == evolved_full
+        if role == "paper_attribution":
+            value.update(decision="Reject", supporting_control_ids=[])
+        return value
+
+    controller.backend.responder = adjust
+    state = controller.run()
+    assert state["outcome"] == "unsupported_contribution", state
+    assert seen == list(repairs)
+    assert controller.trials[0]["idea"]["novelty_score"] == 5
+    assert controller.trials[1]["idea"]["novelty_score"] is None
+    assert controller.best["idea"]["hypothesis"] == evolved_full
+    assert verify_paper(store, controller.config)[0]["full_good"] == 4
+    assert any(
+        check["parent_edit"] == "search/1/1/full/0/repair"
+        for check in audit_parent_edits(store, controller.adapter)
+    )
+    key = "search/0/0/subset/1"
+    trial = store.cached("live-trial/" + key, {"key": key})
+    trial["idea"]["hypothesis"] = "Stale hypothesis"
+    store.db.execute(
+        "UPDATE calls SET output_ref=? WHERE key=?", (store.put_json(trial), "live-trial/" + key)
+    )
+    with pytest.raises(IntegrityError, match="engineering handoff changed"):
+        verify_paper(store, controller.config)

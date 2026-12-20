@@ -1,9 +1,9 @@
 """Run the pinned PaperOrchestra literature writer with ScientistTwo retrieval.
 
-The outline is the only writer request before discovery. Resolve its public
-terms on the controller thread, then commit a new source ledger before any
-prose is requested. The agent receives stable bibliography keys from that
-ledger. It never constructs a Gemini client or makes independent HTTP calls.
+The official outline and requested figures precede discovery. Resolve public
+terms on the controller thread and commit a new source ledger before writing
+the literature sections. The agent receives stable bibliography keys from
+that ledger and never makes independent HTTP calls.
 """
 
 from __future__ import annotations
@@ -27,9 +27,15 @@ from .runtime import (
     write_outline,
 )
 
+# Frozen legacy manifests only.
 MAX_QUERIES = 8
 MAX_PAPERS = 16
 MAX_PER_QUERY = 4
+
+# methods/prompts/outline_agent.py and methods/agents/literature_review_agent.py
+# specify section-level goals, 10–15 per exploration and one per targeted hint.
+_SECTION_GOALS = {"introduction": (10, 20), "related_work": (30, 50)}
+_QUERY_LIMITS = {"exploration": 15, "targeted": 1}
 
 
 def _agent(runtime, materials, writeup, output, *, papers=()):
@@ -37,7 +43,7 @@ def _agent(runtime, materials, writeup, output, *, papers=()):
     module = runtime.load("methods.agents.literature_review_agent")
 
     class RetrievedPaper(module.PaperData):
-        # The configured discovery service does not report citation counts.
+        # Some verified sources have no citation count.
         citation_count: int | None = None
 
     class ControllerLiteratureAgent(module.HybridLiteratureAgent):
@@ -70,8 +76,8 @@ def _agent(runtime, materials, writeup, output, *, papers=()):
     )
 
 
-def public_tasks(tasks):
-    """Bound public searches and never forward the agent's private context."""
+def _queries(tasks, *, outline_policy):
+    """Send public focus terms only, never the private task context."""
     seen = set()
     first, later, sections = [], [], set()
     for task in tasks:
@@ -88,23 +94,147 @@ def public_tasks(tasks):
             or re.search(r"\b(?:sk-|ghp_|github_pat_|AKIA)[\w-]+", value)
         ):
             continue
-        query = " ".join(re.findall(r"[\w-]+", value)[:24])
-        if not query or query.casefold() in seen:
-            continue
-        seen.add(query.casefold())
         section = task["section"]
         if not isinstance(section, str):
             raise ValueError("Invalid search section in outline")
-        (later if section in sections else first).append((section, query))
+        kind = task.get("search_type", "exploration")
+        if outline_policy and kind not in _QUERY_LIMITS:
+            raise ValueError("Unknown PaperOrchestra search type")
+        if outline_policy and kind == "targeted":
+            # The official outline requests either Author (Exact Paper Title)
+            # or "research paper or technical report introducing 'Name'".
+            hint = re.fullmatch(r".+?\s+\(([^()]+)\)", value.strip()) or re.fullmatch(
+                r"(?:research paper(?: or technical report)?|technical report) introducing (.+)",
+                value.strip(), re.I,
+            )
+            if hint:
+                value = hint[1]
+        query = " ".join(re.findall(r"[\w-]+", value)[:24])
+        if outline_policy and any(len(t) > 60 for t in query.split()):
+            continue
+        identity = (section, query.casefold()) if outline_policy else query.casefold()
+        if not query or identity in seen:
+            continue
+        seen.add(identity)
+        (later if section in sections else first).append((section, query, kind))
         sections.add(section)
     # Give each topic a turn before repeated searches on the same section.
-    yield from (first + later)[:MAX_QUERIES]
+    yield from first + later
+
+
+def public_tasks(tasks):
+    """Legacy eight-query presentation retained for frozen profiles."""
+    for i, (section, query, _) in enumerate(_queries(tasks, outline_policy=False)):
+        if i == MAX_QUERIES:
+            break
+        yield section, query
+
+
+def _index_search(controller, query, kind, cutoff):
+    from ...research.literature import LiteratureConfig, retrieve_literature
+
+    controller.budget.remaining()
+    frozen = controller.store.get("research_local_sources")
+    if not frozen:
+        raise IntegrityError("Missing original literature snapshot")
+    config = LiteratureConfig.model_validate({
+        **controller.config.workflow.literature,
+        "max_sources": _QUERY_LIMITS[kind],
+        "max_results_per_provider": 3 if kind == "targeted" else _QUERY_LIMITS[kind],
+    })
+    if config.providers != ["openalex_s2"]:
+        raise IntegrityError("Writer indexes differ from the declared literature provider")
+    return retrieve_literature(
+        controller.store, config, f"paperorchestra:{kind} {query} before:{cutoff}",
+        controller.store.json(frozen), allow_network=controller.allow_network_literature,
+        transport=controller.literature_transport, remaining=controller.budget.remaining,
+    )
+
+
+def _s2_metadata(store, source):
+    """Recover optional bibliographic fields from the same committed S2 hit."""
+    aliases = {a[3:] for a in source.get("aliases", []) if a.startswith("s2:")}
+    if source.get("provider") != "semantic_scholar":
+        raise IntegrityError("Writer source is missing its Semantic Scholar match")
+    paper_id = next(iter(aliases), None)
+    for row in json.loads(store.read(source["content_ref"]))["data"]:
+        if (not isinstance(row, dict) or (paper_id and row.get("paperId") != paper_id)
+                or not isinstance(row.get("title"), str) or row["title"].strip() != source["title"]):
+            continue
+        metadata = {"s2_id": paper_id}
+        if isinstance(row.get("venue"), str) and row["venue"].strip():
+            metadata["venue"] = row["venue"]
+        if type(row.get("citationCount")) is int and row["citationCount"] >= 0:
+            metadata["citation_count"] = row["citationCount"]
+        if row.get("publicationDate"):
+            metadata["publication_date"] = row["publicationDate"]
+        journal = row.get("journal")
+        if isinstance(journal, dict):
+            for name, field in (("name", "journal"), ("volume", "volume"), ("pages", "pages")):
+                if isinstance(journal.get(name), str):
+                    metadata[field] = journal[name]
+        return metadata
+    raise IntegrityError("Semantic Scholar ID missing from the recorded index response")
+
+
+def _discover_outline(controller, tasks, cutoff):
+    from ...research.paper import EvidenceUnavailable
+    from ...research.scholarpeer.search import normalize
+
+    provider = controller.config.workflow.paper.search_provider
+    year = date.fromisoformat(cutoff).year
+    sources = {row["id"]: row for row in controller.sources}
+    chosen, searches, seen = {}, [], set()
+    counts = {"targeted": 0, "introduction": 0, "related_work": 0}
+    for section, query, kind in _queries(tasks, outline_policy=True):
+        group = "targeted" if kind == "targeted" else (
+            "introduction" if section == "Introduction" else "related_work"
+        )
+        bundle = (
+            _index_search(controller, query, kind, cutoff) if provider == "openalex_s2"
+            else controller.paper_search(query, count=_QUERY_LIMITS[kind], minimum=0)
+        )
+        search = {
+            "section": section, "query": query, "search_type": kind,
+            "operation_key": bundle["provenance"]["operation_key"],
+            "status": bundle["status"], "returned": len(bundle["sources"]),
+        }
+        searches.append(search)
+        for source in bundle["sources"][:_QUERY_LIMITS[kind]]:
+            sid = source["id"]
+            title = normalize(source["title"])
+            identities = {sid, *source.get("aliases", []), "title:" + title}
+            if source.get("doi"):
+                identities.add("doi:" + source["doi"])
+            if (not title or identities & seen or not source.get("year")
+                    or source["year"] > year):
+                continue
+            proof = _source_verification(controller.store, {sid: source})[sid]
+            if not verified_abstract(source, proof):
+                continue
+            info = _s2_metadata(controller.store, source) if provider == "openalex_s2" else {}
+            sources[sid] = source
+            chosen[sid] = {"section": section, "query": query, **info}
+            seen.update(identities)
+            counts[group] += 1
+    if not chosen:
+        raise EvidenceUnavailable("Outline discovery produced no verified scholarly abstracts")
+    controller.sources[:] = sources.values()
+    return {
+        "cutoff": cutoff, "provider": provider, "discovery": "outline",
+        "searches": searches, "papers": chosen, "selected_by_section": counts,
+        "section_goals": {k: list(v) for k, v in _SECTION_GOALS.items()},
+        "prompt_minimum_citations": int(len(chosen) * 0.9),
+    }
 
 
 def discover(controller, tasks, cutoff):
     """Select only real, dated, retrieval-backed abstract passages."""
     from ...research.paper import EvidenceUnavailable
 
+    workflow = getattr(getattr(controller, "config", None), "workflow", None)
+    if getattr(workflow, "paperorchestra_discovery", "legacy") == "outline":
+        return _discover_outline(controller, tasks, cutoff)
     sources = {row["id"]: row for row in controller.sources}
     chosen, searches, titles = {}, [], set()
     year = date.fromisoformat(cutoff).year
@@ -179,6 +309,7 @@ def prepare_literature(controller, key, best, ledger):
             store,
             materials,
             ledger=ledger,
+            outline_discovery=getattr(workflow, "paperorchestra_discovery", "legacy") == "outline",
             upstream_revision=UPSTREAM_REVISION,
             title=idea.get("title") or "Evidence-grounded research manuscript",
             hypothesis=idea.get("hypothesis")
@@ -199,6 +330,12 @@ def prepare_literature(controller, key, best, ledger):
                 and isinstance(plan.get("related_work_strategy"), dict)
             ):
                 raise ValueError("Outline must include Introduction and Related Work strategies")
+            if len(runtime.calls) != 1 or runtime.calls[0]["status"] != "completed":
+                raise IntegrityError("Incomplete PaperOrchestra outline")
+            plotting_ref = None
+            if getattr(workflow, "paperorchestra_plotting", "supplied") == "paperbanana":
+                from .plotting import prepare_plots
+                plotting_ref = prepare_plots(runtime, materials, out, out / "outline.json")
             agent = _agent(runtime, materials, out, out)
             tasks = agent._collect_search_tasks(outline)
         except _Abort as error:
@@ -207,10 +344,10 @@ def prepare_literature(controller, key, best, ledger):
             raise ValueError(str(error)) from error
         except (TypeError, AttributeError, KeyError) as error:
             raise ValueError("Malformed PaperOrchestra literature plan") from error
-        if len(runtime.calls) != 1 or runtime.calls[0]["status"] != "completed":
-            raise IntegrityError("Incomplete PaperOrchestra outline")
         record = runtime.calls[0]
         plan = discover(controller, tasks, cutoff)
+        if plotting_ref:
+            plan["plotting_ref"] = plotting_ref
         plan.update(
             outline_sha256=digest(canonical(outline)),
             prompt_sha256=digest(record["prompt"].encode()),
@@ -299,11 +436,16 @@ def write_literature(runtime, materials, writeup, outline_path, output, plan):
         raise ValueError("Literature search and writer outline differ")
     ledger = json.loads((materials / "evidence_ledger.json").read_bytes())
     records = []
+    outline_policy = plan.get("discovery") == "outline"
     for sid, task in plan["papers"].items():
         source = ledger["sources"][sid]
         abstract = verified_abstract(source, ledger["source_verification"][sid])
         if not abstract:
             raise ValueError("Unverified paper in literature plan")
+        # Match the pinned agent's abstract presentation limit. The ledger
+        # retains the original verified passages in full.
+        if outline_policy and len(abstract) > 1500:
+            abstract = abstract[:1500] + "... [Truncated]"
         records.append(
             dict(
                 citation_key=_bib_key(sid),
@@ -311,7 +453,10 @@ def write_literature(runtime, materials, writeup, outline_path, output, plan):
                 authors=source["authors"],
                 year=source["year"],
                 abstract=abstract,
-                venue=source.get("venue") or "unspecified",
+                venue=task.get("venue") or source.get("venue") or "unspecified",
+                **{name: task[name] for name in (
+                    "citation_count", "publication_date", "journal", "volume", "pages"
+                ) if name in task},
                 found_in_section=task["section"],
                 reason=task["query"],
             )
@@ -334,5 +479,13 @@ def write_literature(runtime, materials, writeup, outline_path, output, plan):
         "outline_sha256": plan["outline_sha256"],
         "registry": sorted(keys),
         "cited": cited,
+        **({
+            "discovery": "outline",
+            "selected_by_section": plan["selected_by_section"],
+            "section_goals": plan["section_goals"],
+            "prompt_minimum_citations": plan["prompt_minimum_citations"],
+            "meets_prompt_minimum": len(cited) >= plan["prompt_minimum_citations"],
+            "meets_paper_90_percent": 10 * len(cited) >= 9 * len(keys),
+        } if outline_policy else {}),
         "template_sha256": digest(merged.encode()),
     }

@@ -21,6 +21,7 @@ CODING = frozenset(
         "implement",
         "engineer",
         "full_set_coder",
+        "full_set_engineer",
         "ablation_coder",
         "rebuttal_coder",
         "draft_enhancer",
@@ -51,8 +52,10 @@ RECEIPT_SCHEMA = {
 def enabled(role, inputs):
     return role in CODING | INSPECTION or (
         role == "paperorchestra_model"
-        and inputs.get("paper_draft_enhancement") is True
-        and inputs.get("upstream_role") in ENHANCERS
+        and (inputs.get("upstream_role") == "plot_code" or (
+            inputs.get("paper_draft_enhancement") is True
+            and inputs.get("upstream_role") in ENHANCERS
+        ))
     )
 
 
@@ -84,15 +87,17 @@ def catalog(schema):
             "run instructions, including required inputs, approved dependencies and the exact "
             "task command or adapter entry point. Preserve the execution protocol."
         )
-    if "patch" in fields:
+    if "patch" in fields and "action" in fields:
         submission += (
             " Submit the full handoff. For ReuseSnapshot, set patch, change_plan and "
             "revised_idea to null."
         )
+    elif "patch" in fields:
+        submission += " Submit idea, change_plan and the matching parent patch together."
     elif "supported" in fields:
         submission += " This is a read-only audit. Submit only the verdict and requested findings."
     elif "output" in fields:
-        submission += " Stage the complete requested manuscript response in output. The draft path is @revision."
+        submission += " Stage the complete requested response in output. Use plot.py for plot diffs or @revision for manuscript diffs."
     return [
         _tool("list_files", "List supplied sources, diagnostics and staged paths.", {}, []),
         _tool(
@@ -140,6 +145,9 @@ def _documents(inputs):
             docs[entry["path"]] = entry["content"]
             if "materialized_content" in entry:
                 docs["@rendered/" + entry["path"]] = entry["materialized_content"]
+    # Make the incumbent inspectable without shadowing the executed ablation.
+    for entry in inputs.get("ablation", {}).get("reference_files", []):
+        docs["@reference/" + entry["path"]] = entry.get("materialized_content", entry["content"])
     for name in (
         "authoritative_manuscript",
         "feedback",
@@ -244,7 +252,11 @@ class Workspace:
             output = artifact["output"]
             if "@revision" in self.original and "```latex" in output:
                 output = output.rsplit("```latex", 1)[1].partition("```")[0].strip()
-            changes["@revision"] = output
+            if self.inputs.get("upstream_role") == "plot_code":
+                output = output.partition("```python")[2].partition("```")[0] if "```python" in output else output
+                changes["plot.py"] = output.strip()
+            else:
+                changes["@revision"] = output
         checks = []
         for path, content in changes.items():
             if not isinstance(content, str) or "\x00" in content:

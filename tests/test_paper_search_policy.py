@@ -1,13 +1,58 @@
 """Paper-only search contracts using synthetic model, literature and execution transports."""
 
 import pytest
+from pydantic import ValidationError
 
 from scientisttwo.live.models import DevelopmentSpec, Observation
 from scientisttwo.research import audit
-from scientisttwo.research.contracts import SelectionReview
+from scientisttwo.research.contracts import SeedProposal, SelectionReview
+from scientisttwo.research.paper_audit import verify_paper
 from scientisttwo.store import IntegrityError
 from test_research_workflow import with_offset
 from test_scientisttwo_v1 import make
+
+
+def test_seed_query_is_public_scoped_and_bound_to_the_frozen_lookup(tmp_path):
+    controller, store, roles = make(tmp_path, reject=True)
+    respond = controller.backend.responder
+    searches = []
+
+    def scripted(role, inputs):
+        value = respond(role, inputs)
+        if role in {"initial_idea", "additional_idea"}:
+            assert "public_query" in inputs["objective"]
+            assert all("public_query" not in idea for idea in inputs["existing_ideas"])
+            value["public_query"] = f"synthetic offset tests, method-{inputs['index']}"
+        if role == "novelty_checker":
+            assert "public_query" not in inputs["idea"]
+            assert all("public_query" not in seed for seed in inputs["other_seeds"])
+            bundle = inputs["literature"]
+            assert {s["id"] for s in bundle["sources"]} == set(value["source_ids"])
+            assert len(bundle["sources"]) == 2
+            searches.append(bundle["query"])
+        if role == "implement":
+            assert "public_query" not in inputs["idea"]
+        return value
+
+    controller.backend.responder = scripted
+    try:
+        assert controller.run()["outcome"] == "no_successful_idea"
+        assert searches == [f"synthetic offset tests method-{i} before:2026-09-18" for i in range(6)]
+        assert "paper_query" not in roles
+        assert all("public_query" not in t["idea"] for t in controller.trials)
+        assert verify_paper(store, controller.config)
+        store.cache("live-agent/seed/0/0/novelty/query", {}, {})
+        with pytest.raises(IntegrityError, match="unexpected standalone seed query"):
+            verify_paper(store, controller.config)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("query", ["https://example.invalid", "/tmp/private", "name@example.org",
+                                    "topic\nsecond query", "x" * 221])
+def test_seed_rejects_nonpublic_search_fields(query):
+    with pytest.raises(ValidationError):
+        SeedProposal(title="Seed", hypothesis="Example hypothesis", source_ids=[], public_query=query)
 
 
 def test_seed_coverage_is_not_novelty_and_duplicates_get_feedback(tmp_path):
@@ -43,7 +88,15 @@ def test_seed_coverage_is_not_novelty_and_duplicates_get_feedback(tmp_path):
         assert "Duplicate hypothesis" in retries[1]["feedback"]
         assert "Duplicate title" in retries[2]["feedback"]
         assert store.json(store.get("paper/round/0"))["proposals"][0]["title"] == "fixture-seed-1"
-        assert roles.count("novelty_checker") == 7 + 4  # 6 accepted, 1 rejected, 4 evolved
+        assert roles.count("novelty_checker") == 7 and "paper_query" not in roles
+        assert store.json(store.get("research-admission/seed-generation"))["required_model_calls"] == 12
+        assert store.json(store.get("research-admission/seed/0/1/regenerate"))["required_model_calls"] == 2
+        assert roles.count("evolve") == 4
+        evolved = [t["idea"] for t in controller.trials if t["idea"]["title"].startswith("Evolution")]
+        assert len(evolved) == 4
+        assert all(
+            i["novelty_score"] is None and i["novelty_scope"] == "not_assessed" for i in evolved
+        )
         assert not store.get("novelty/seed/1/0/novelty")
         replay = audit._ReplayStore(tmp_path / "audit", store)
         try:
@@ -86,7 +139,9 @@ def test_engineering_exhaustion_is_bad_and_evolver_gets_bounded_logs(tmp_path, m
 
     def scripted(role, inputs):
         if role == "engineer":
-            return with_offset(inputs["candidate"], 0.4).model_dump()
+            offset = 0.4 if roles.count("critic") == 1 else 0.3
+            return {**with_offset(inputs["candidate"], offset).model_dump(),
+                    "revised_hypothesis": f"Reduce offset to {offset} to lower error"}
         result = respond(role, inputs)
         if role == "critic" and roles.count("critic") <= 3:
             return {"decision": "Engineer", "reason": "Synthetic repair"}

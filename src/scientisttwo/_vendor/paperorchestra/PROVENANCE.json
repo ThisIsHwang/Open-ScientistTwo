@@ -2,7 +2,7 @@
   "schema_version": "open-scientisttwo-paperorchestra-vendor-v1",
   "source": "https://github.com/google-research/paper-orchestra",
   "revision": "ca1b3fa01c2970fc7cda32d16245db38d57b3f56",
-  "scope": "Unmodified executed Python closure and templates used by the adapted ScientistTwo integration; no upstream SDK clients, retrieval clients, datasets, or Git history",
+  "scope": "Unmodified Python sources and templates including PaperBanana prompts. The adapter reads prompt literals without executing upstream SDK clients or plotting helpers. No datasets or Git history.",
   "files": {
     "LICENSE": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
     "utils/prompt_utils.py": "72b19f8adda3b870bc797c30e1260331ce5e429c346e39b05a0ad932b858df9e",
@@ -22,7 +22,9 @@
     "templates/iclr2025/math_commands.tex": "90473c4d0542070db244cea73ef962d6cddc5b2a746757e6a40ddf5fdfb90ba9",
     "templates/iclr2025/natbib.sty": "88bc70c0e48461934cab5b2accef06b74a8b3ac45ad03ccd3f2a6b7e0d6d530d",
     "templates/iclr2025/references.bib": "cdd86e7d4c31854dcf2145871657c944588a6d44c3b72e160ff4baa8df1a52fb",
-    "templates/iclr2025/template.tex": "bb1ea888e8791267ecca2b05867d302d121924b3f088cbd23f4dd98663df5692"
+    "templates/iclr2025/template.tex": "bb1ea888e8791267ecca2b05867d302d121924b3f088cbd23f4dd98663df5692",
+    "methods/agents/plotting_agent.py": "5119de3077212f227aafde0659a87e582decfa950c0cf8e62da0238f87d310b0",
+    "utils/paper_banana_utils.py": "b89caca598c5710b04819a5c86ffc158cec8ec31acf8a153cbdd87df3b4f0c58"
   },
   "modifications_to_listed_files": false,
   "licensing": "LICENSE and original file-level license/copyright notices retained; see repository THIRD_PARTY_NOTICES.md and any accompanying licensing-source files",

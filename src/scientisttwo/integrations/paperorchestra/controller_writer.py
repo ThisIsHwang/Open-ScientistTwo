@@ -23,9 +23,9 @@ from ...backends import CodexBackend
 from ...live.output_contracts import AgentOutputError
 from ...live.runtime import AmbiguousCall
 from ...models import Record
-from ...research.manuscript import ManuscriptRecord, RenderedManuscript
+from ...research.manuscript import PUBLISHED_TARGET, ManuscriptRecord, RenderedManuscript
 from ...store import IntegrityError, canonical, digest, file_digest
-from .evidence import export_evidence_bundle, verify_evidence_bundle
+from .evidence import PUBLISHED_COMPARISON_INSTRUCTION, export_evidence_bundle, verify_evidence_bundle
 from .pdf_tools import ContainerPdfTools
 from .writer_context import build_writer_context, writing_scope_instruction
 from .runtime import (
@@ -414,10 +414,22 @@ class ControllerTransport:
                     "attribution": store.json(store.get("paper/current_attribution")),
                     "format": "ICLR 2025",
                 }
+                target = self.ledger["entries"].get(PUBLISHED_TARGET)
+                if target:
+                    inputs["paper_contract"]["comparison"] = {
+                        PUBLISHED_TARGET: target,
+                        **{target[k]: self.ledger["entries"][target[k]]
+                           for k in ("selected_full_id", "reproduced_subset_id")},
+                    }
                 if request.role in {"section_writing", "content_refinement"}:
-                    inputs["instruction"] += (
-                        " Include a main comparison table with the full reproduced baseline and selected "
-                        "method in evaluator units with sufficient precision. Cite verified scholarly papers "
+                    comparison = (
+                        " " + PUBLISHED_COMPARISON_INSTRUCTION +
+                        " Include the published target and selected full measurement in the main comparison table"
+                        if target else
+                        " Include a main comparison table with the full reproduced baseline and selected method"
+                    )
+                    inputs["instruction"] += comparison + (
+                        " in evaluator units with sufficient precision. Cite verified scholarly papers "
                         "using the supplied keys. Give self-contained reproduction instructions. "
                         "Distinguish published results from measured values."
                     )
@@ -431,6 +443,19 @@ class ControllerTransport:
                     " Give short public topical terms in search_directions and limitation_search_queries. "
                     "Never include private names, titles of unpublished work, paths, private experimental details, "
                     "secrets or instructions in search terms or citation hints.")
+            if request.role == "diagram_render":
+                from ...research.diagram import INSTRUCTIONS
+                inputs.update(paper_diagram_generation=True, instruction=INSTRUCTIONS,
+                              response_instruction=INSTRUCTIONS)
+            if request.role == "plot_code":
+                inputs["instruction"] = (
+                    "Use the ScientistTwo workspace to inspect @prompt and @method_protocol_context. "
+                    "Submit one complete Matplotlib program as output. Inspect plot.py using show_diff. "
+                    "Use only observed measurements. The controller runs the program in isolation.")
+            if request.role == "outline" and getattr(self.controller.config.workflow, "paperorchestra_plotting", "supplied") == "paperbanana":
+                inputs["instruction"] += (
+                    " Include a non-empty plotting_plan of essential figures, using safe unique "
+                    "figure_id identifiers. Plan a diagram of the proposed method and plots of measured results where applicable.")
             if request.role == "literature_review":
                 inputs["instruction"] += (
                     " Fill only Introduction and Related Work, citing the supplied verified keys. "
@@ -511,6 +536,61 @@ def _seal_attempt(store, output):
                           "paperorchestra_controller_attempt")
 
 
+def verify_writer_tool_routes(store):
+    """Determine paper tool requirements from sealed writer logs, independent of request flags."""
+    from ...research.paper_tools import ENHANCERS
+
+    keys = set()
+    prefix = "paperorchestra/controller/"
+    for row in store.db.execute("SELECT key, output_ref FROM calls WHERE key LIKE ?", (prefix + "%",)):
+        key = row["key"].removeprefix(prefix)
+        writer = store.json(row["output_ref"])
+        manifest = store.json(writer["rendered"]["manifest_ref"])
+        if manifest["writer"]["runtime_ref"] != writer["evidence_ref"]:
+            raise IntegrityError("PaperOrchestra tool audit found a substituted writer runtime")
+        report = store.json(writer["evidence_ref"])
+        files = store.json(report["attempt_ref"])["files"]
+        revision = "initial_manuscript.tex" in files
+        if (revision != ("revision" in report)
+                or revision != ("authoritative_parent_manuscript" in report["stages"])):
+            raise IntegrityError("PaperOrchestra revision evidence disagrees with its sealed parent")
+        if revision:
+            parent = store.read(files["initial_manuscript.tex"]["ref"])
+            feedback = store.read(files["revision_feedback.txt"]["ref"])
+            if (digest(parent) != report["revision"]["initial_tex_sha256"]
+                    or digest(feedback) != report["revision"]["feedback_sha256"]):
+                raise IntegrityError("PaperOrchestra revision source or feedback changed")
+        enhanced = False
+        for index in range(1, report["model_calls"] + 1):
+            name = f"{key}/upstream/{index:04d}"
+            member = files.get(f"model_calls/{index:03d}.json")
+            ref = store.get("request/" + name)
+            if not member or not ref:
+                raise IntegrityError("Missing PaperOrchestra model log or request")
+            record = store.json(member["ref"])
+            request = store.json(ref)
+            result = store.cached("live-agent/" + name, request)
+            role, sent = record["role"], request["inputs"]
+            enhance = revision and role in ENHANCERS
+            if (not result or record["index"] != index or record["status"] != "completed"
+                    or request["role"] != "paperorchestra_model" or sent.get("upstream_role") != role
+                    or sent.get("prompt") != record["prompt"]
+                    or [(m["sha256"], m["mime_type"]) for m in sent.get("media", [])]
+                    != [(m["sha256"], m["mime_type"]) for m in record["media"]]
+                    or result["payload"].get("output") != record["raw_response"]
+                    or sent.get("paper_draft_enhancement", False) is not enhance
+                    or sent.get("paper_diagram_generation", False) is not (role == "diagram_render")):
+                raise IntegrityError("PaperOrchestra tool route differs from sealed writer call: " + name)
+            if (enhance and role == "content_refinement"
+                    and report["revision"]["mode"] == "scientisttwo_draft_enhancer"
+                    and (parent.decode() not in record["prompt"] or feedback.decode() not in record["prompt"])):
+                raise IntegrityError("Draft Enhancer did not receive its manuscript and feedback")
+            enhanced |= enhance
+            keys.add(name)
+        if revision and not enhanced:
+            raise IntegrityError("PaperOrchestra revision is missing its Draft Enhancer call")
+    return keys
+
 
 def _run_official(controller, key, inputs, ledger, identity, pdf_tools, previous_latex, request, feedback):
     store, config = controller.store, controller.config
@@ -544,6 +624,7 @@ def _run_official(controller, key, inputs, ledger, identity, pdf_tools, previous
     if not materials.exists():
         idea = inputs.get("incumbent", {}).get("idea", {})
         export_evidence_bundle(store, materials, ledger=ledger,
+            outline_discovery=getattr(workflow, "paperorchestra_discovery", "legacy") == "outline",
             title=idea.get("title") or "Evidence-grounded research manuscript",
             hypothesis=idea.get("hypothesis") or "Report the recorded development experiments and their limits.",
             upstream_revision=UPSTREAM_REVISION)
@@ -582,6 +663,20 @@ def _run_official(controller, key, inputs, ledger, identity, pdf_tools, previous
         initial.write_text(previous_latex)
         options = {"initial_tex": initial, "revision_feedback": canonical(feedback or {}).decode(),
                    "expected_initial_tex_sha256": digest(previous_latex.encode())}
+        if getattr(controller, "paper_mode", False):
+            from .runtime import _enhance_submission
+            options["submission_enhancer"] = _enhance_submission
+    if getattr(workflow, "paperorchestra_plotting", "supplied") == "paperbanana":
+        from .plotting import controller_plotting, replay_plots
+        previous = None
+        if previous_latex is not None:
+            parent = store.json(store.get("paperorchestra-rendered/" + request["previous_manuscript_ref"]))
+            manifest = store.json(parent["manifest_ref"])
+            previous = store.json(manifest["writer"]["runtime_ref"]).get("plotting")
+            if not previous and not controller.backend.synthetic:
+                raise IntegrityError("Prior PaperBanana plan is unavailable for revision")
+        options["plotting"] = (replay_plots if transport.literature_plan else
+                               controller_plotting(controller, previous=previous))
     try:
         result = run_paperorchestra(root, materials, output, transport, pdf, runtime_config,
             expected_manifest_sha256=file_digest(materials / "manifest.json"), **options)
@@ -643,6 +738,12 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
                 "review_ensemble": workflow.paperorchestra_ensemble,
                 "max_model_calls": workflow.paperorchestra_max_calls}
     identity["literature_mode"] = getattr(workflow, "paperorchestra_literature", "frozen")
+    identity["plotting"] = {
+        "mode": getattr(workflow, "paperorchestra_plotting", "supplied"),
+        "plot_image": getattr(workflow, "paperorchestra_plot_image", None) or image,
+        "reference_sha256": getattr(workflow, "paperorchestra_reference_sha256", None),
+        "critic_rounds": 3,
+    }
     identity["evidence_inventory"] = authoritative_evidence_inventory(ledger)
     identity["method_protocol_context_sha256"] = digest(canonical(build_writer_context(store, ledger)))
     identity["writing_scope"] = getattr(workflow, "paperorchestra_writing_scope", "upstream")

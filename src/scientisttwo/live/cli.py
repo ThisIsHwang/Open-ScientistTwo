@@ -7,6 +7,7 @@ import shutil
 import typer
 
 from ..backends import CodexBackend
+from ..research.live_pilot_cli import app as pilot_app
 from ..process import run_process
 from ..store import Store
 from .adapters import implementation_identity, load_development
@@ -55,26 +56,74 @@ def default_development(native):
 def create(
     native_manifest: Path,
     output: Path,
-    model: str = typer.Option(...),
     max_calls: int | None = typer.Option(None, help="Required unless using an H100 preset."),
     seconds: float | None = typer.Option(None, help="Campaign deadline. Required unless using an H100 preset."),
-    mode: str = "smoke",
+    development: Path | None = None,
+    max_experiments: int | None = typer.Option(None, help="Experiment limit. Default 180, or 480 for H100."),
+    call_seconds: float | None = typer.Option(None, help="Per-model-call timeout. Default 1800."),
+    token_stop_threshold: int | None = None,
+    agent_output_retries: int = typer.Option(0, min=0, max=1, help="Bounded correction of completed outputs with invalid citation/seed contracts; uses the same budgets."),
+    supplementary_seed_count: int = typer.Option(2, min=1, max=32, help="Maximum exact fresh seed count offered to each supplementary batch; requests are never silently shortened."),
+    model: str = "gpt-6.3-astra",
+    paper_problem: Path | None = typer.Option(None, "--problem", "--paper-problem",
+        help="Source paper JSON. Defaults to problem.json beside the native manifest."),
+    compiler_image: str = typer.Option(..., help="Pinned PDF and plotting worker image digest."),
+    h100_topic: str | None = typer.Option(None, "--h100-topic", help="Use the selected single-GPU paper, resource and budget preset in this new manifest."),
+    paperorchestra_root: Path | None = typer.Option(None, help="Optional pinned-source override; the PaperOrchestra writer uses its bundled engine by default."),
+    paperorchestra_plot_image: str | None = typer.Option(None, help="Pinned Matplotlib worker digest. Defaults to the PDF worker with python3-matplotlib."),
+    paperorchestra_reference_dir: Path | None = typer.Option(None, help="Optional local PaperBanana root containing data/PaperBananaBench and style_guides."),
+    paperorchestra_swap_policy: str = typer.Option("deny", help="PDF containers: deny swap, or explicitly inherit a Podman worker's swap policy."),
+):
+    """Prepare the ScientistTwo workflow. No model calls or network access."""
+    if h100_topic and paper_problem:
+        raise typer.BadParameter("Choose one of --h100-topic and --problem")
+    if not h100_topic:
+        paper_problem = paper_problem or native_manifest.with_name("problem.json")
+        if not paper_problem.is_file():
+            raise typer.BadParameter("Provide problem.json beside the native manifest or use --problem PATH")
+        if token_stop_threshold is None:
+            raise typer.BadParameter("--token-stop-threshold is required without --h100-topic")
+    _freeze(
+        native_manifest=native_manifest,
+        output=output,
+        max_calls=max_calls,
+        seconds=seconds,
+        development=development,
+        max_experiments=max_experiments,
+        call_seconds=call_seconds,
+        token_stop_threshold=token_stop_threshold,
+        agent_output_retries=agent_output_retries,
+        supplementary_seed_count=supplementary_seed_count,
+        model=model,
+        paper_problem=paper_problem,
+        compiler_image=compiler_image,
+        h100_topic=h100_topic,
+        paperorchestra_root=paperorchestra_root,
+        paperorchestra_plot_image=paperorchestra_plot_image,
+        paperorchestra_reference_dir=paperorchestra_reference_dir,
+        paperorchestra_swap_policy=paperorchestra_swap_policy,
+    )
+
+
+@pilot_app.command("native-create")
+def native_create(
+    native_manifest: Path,
+    output: Path,
+    max_calls: int | None = typer.Option(None, help="Required unless using an H100 preset."),
+    seconds: float | None = typer.Option(None, help="Campaign deadline. Required unless using an H100 preset."),
     development: Path | None = None,
     max_experiments: int | None = typer.Option(None, help="Experiment limit. Default 30, or 480 for H100."),
     call_seconds: float | None = typer.Option(None, help="Per-model-call timeout. Default 120, or 1800 for H100."),
     token_stop_threshold: int | None = None,
     agent_output_retries: int = typer.Option(0, min=0, max=1, help="Bounded correction of completed outputs with invalid citation/seed contracts; uses the same budgets."),
     supplementary_seed_count: int = typer.Option(2, min=1, max=32, help="Maximum exact fresh seed count offered to each supplementary batch; requests are never silently shortened."),
-    workflow_profile: str = "research-pilot",
-    paper_problem: Path | None = typer.Option(None, help="Original paper JSON. Selects ScientistTwo with Codex max."),
-    h100_topic: str | None = typer.Option(None, "--h100-topic", help="Use the selected single-GPU paper, resource and budget preset in this new manifest."),
+    model: str = typer.Option(...),
+    mode: str = "smoke",
     literature_network: bool = False,
     compiler_image: str | None = None,
     require_pdf: bool = False,
     template_directory: Path | None = None,
     writer_backend: str | None = typer.Option(None, help="Research defaults to paperorchestra; canonical is an explicit alternative."),
-    paperorchestra_literature: str | None = typer.Option(
-        None, help="ScientistTwo initial drafts use hybrid outline-guided search. Select frozen for the legacy writer."),
     paperorchestra_root: Path | None = typer.Option(None, help="Optional pinned-source override; the PaperOrchestra writer uses its bundled engine by default."),
     paperorchestra_swap_policy: str = typer.Option("deny", help="PDF containers: deny swap, or explicitly inherit a Podman worker's swap policy."),
     provider: str = typer.Option("codex", help="codex, openai, anthropic, or openai_compatible."),
@@ -87,27 +136,64 @@ def create(
     api_version: str | None = typer.Option(None, help="Optional explicit Anthropic API version."),
     allow_insecure_http: bool = typer.Option(False, help="Explicitly permit non-loopback HTTP for a trusted custom endpoint."),
 ):
-    """Freeze live configuration without enabling execution or making model calls."""
-    if h100_topic is not None and paper_problem is not None:
-        raise typer.BadParameter("Choose one of --h100-topic and --paper-problem")
-    problem = PaperProblem.model_validate_json(paper_problem.read_text()) if paper_problem else None
-    topic = None
-    if h100_topic is not None:
-        from ..research.h100 import get_topic
+    """Build a legacy adapter test fixture without running any models."""
+    _freeze(
+        native_manifest=native_manifest,
+        output=output,
+        max_calls=max_calls,
+        seconds=seconds,
+        development=development,
+        max_experiments=max_experiments,
+        call_seconds=call_seconds,
+        token_stop_threshold=token_stop_threshold,
+        agent_output_retries=agent_output_retries,
+        supplementary_seed_count=supplementary_seed_count,
+        model=model,
+        mode=mode,
+        literature_network=literature_network,
+        compiler_image=compiler_image,
+        require_pdf=require_pdf,
+        template_directory=template_directory,
+        writer_backend=writer_backend,
+        paperorchestra_root=paperorchestra_root,
+        paperorchestra_swap_policy=paperorchestra_swap_policy,
+        provider=provider,
+        base_url=base_url,
+        api_key_env=api_key_env,
+        max_output_tokens=max_output_tokens,
+        structured_output=structured_output,
+        vision=vision,
+        temperature=temperature,
+        api_version=api_version,
+        allow_insecure_http=allow_insecure_http,
+    )
 
+
+def _freeze(
+    native_manifest, output, model, max_calls, seconds, development, max_experiments,
+    call_seconds, token_stop_threshold, agent_output_retries, supplementary_seed_count,
+    compiler_image, paperorchestra_root, paperorchestra_swap_policy, *,
+    paper_problem=None, h100_topic=None, paperorchestra_plot_image=None,
+    paperorchestra_reference_dir=None, mode="research", literature_network=False,
+    require_pdf=False, template_directory=None, writer_backend=None,
+    provider="codex", base_url=None, api_key_env=None, max_output_tokens=None,
+    structured_output="json_schema", vision=False, temperature=None, api_version=None,
+    allow_insecure_http=False,
+):
+    topic = None
+    if h100_topic:
+        from ..research.h100 import get_topic
         topic = get_topic(h100_topic)
         problem = topic.problem(h100_topic)
-    if problem is not None:
-        if workflow_profile not in (PAPER_PROFILE, "research-pilot"):
-            raise ValueError("--paper-problem conflicts with the requested workflow")
-        workflow_profile = PAPER_PROFILE
-        mode = "research"
-    if workflow_profile == PAPER_PROFILE and not problem:
-        raise ValueError("--paper-problem is required for the reproduction profile")
+    else:
+        problem = PaperProblem.model_validate_json(paper_problem.read_text()) if paper_problem else None
+    workflow_profile = PAPER_PROFILE if problem else "research-pilot"
     if not topic and (max_calls is None or seconds is None):
         raise typer.BadParameter("--max-calls and --seconds are required without --h100-topic")
     native = task_spec(json.loads(native_manifest.read_text()))
-    limits = topic.limits() if topic else {"max_experiments": 30, "call_seconds": 120}
+    limits = topic.limits() if topic else {
+        "max_experiments": 180 if problem else 30, "call_seconds": 1800 if problem else 120,
+    }
     for key, value in {
         "max_calls": max_calls, "campaign_seconds": seconds,
         "max_experiments": max_experiments, "call_seconds": call_seconds,
@@ -132,6 +218,8 @@ def create(
     else:
         dev = (DevelopmentSpec.model_validate_json(development.read_text()) if development
                else default_development(native))
+    if problem and "epsilon" not in dev.model_fields_set:
+        dev.epsilon = 0
     config = LiveSpec(
         native=native,
         development=dev,
@@ -157,9 +245,15 @@ def create(
     config.workflow.template_directory = str(template_directory.resolve()) if template_directory else None
     config.workflow.writer_backend = writer_backend or ("paperorchestra" if mode == "research" else "canonical")
     config.workflow.paperorchestra_root = str(paperorchestra_root.resolve()) if paperorchestra_root else None
-    if paperorchestra_literature is not None:
-        config.workflow.paperorchestra_literature = paperorchestra_literature
     config.workflow.paperorchestra_swap_policy = paperorchestra_swap_policy
+    if paperorchestra_plot_image or paperorchestra_reference_dir:
+        if not problem:
+            raise ValueError("PaperBanana settings require a paper profile")
+        config.workflow.paperorchestra_plot_image = paperorchestra_plot_image
+        if paperorchestra_reference_dir:
+            from ..integrations.paperorchestra.plotting import reference_hash
+            config.workflow.paperorchestra_reference_dir = str(paperorchestra_reference_dir.resolve())
+            config.workflow.paperorchestra_reference_sha256 = reference_hash(paperorchestra_reference_dir)
     config.model_retries = 0
     config = LiveSpec.model_validate(config.model_dump(mode="json"))
     if config.provider.kind != "codex" and config.token_stop_threshold is None:
@@ -186,7 +280,7 @@ def create(
     emit(
         {
             "manifest": str(output.resolve()),
-            "mode": mode,
+            **({"workflow": "ScientistTwo"} if problem else {"mode": mode}),
             **({"h100_topic": h100_topic, "resources": native.resources.model_dump(),
                 "live_limits": limits} if topic else {}),
             "live_model_calls": 0,
@@ -219,6 +313,8 @@ def check(manifest: Path):
     wanted_images = {config.native.image, config.native.grader_image}
     if config.workflow.compiler_image:
         wanted_images.add(config.workflow.compiler_image)
+    if config.workflow.paperorchestra_plot_image:
+        wanted_images.add(config.workflow.paperorchestra_plot_image)
     for image in wanted_images:
         try:
             result = run_process(prefix + ["image", "inspect", image, "--format", "{{.Id}}"], 15)

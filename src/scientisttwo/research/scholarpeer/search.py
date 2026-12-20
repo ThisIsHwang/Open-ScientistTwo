@@ -41,6 +41,23 @@ def normalize(title):
     return "".join(c for c in unicodedata.normalize("NFKD", title).casefold() if c.isalnum())
 
 
+def _review_source(entry, conferences):
+    """ScholarPeer §3.1/G.7 accepts established and domain-specific venues."""
+    from .scholar import CONFERENCE
+
+    if entry["id"].startswith("arxiv:"):
+        return True
+    venue = entry["venue"].strip()
+    if venue.casefold() in {"openalex", "semantic scholar", "crossref"} or re.search(
+        r"\b(?:workshops?|journal|transactions)\b", venue, re.I
+    ):
+        return False
+    return bool(CONFERENCE.search(venue)) or any(
+        name.strip() and re.search(r"(?<!\w)" + re.escape(name.strip()) + r"(?!\w)", venue, re.I)
+        for name in conferences
+    )
+
+
 def _iso(value):
     try:
         return date.fromisoformat(value[:10])
@@ -190,7 +207,7 @@ class ScholarSearch:
         )
         self.log = []
 
-    def _one(self, query, lower, page, *, fallback=False):
+    def _one(self, query, lower, page, *, fallback=False, review_venues=None):
         if self.remaining:
             self.remaining()
         client = _Requests(
@@ -204,7 +221,14 @@ class ScholarSearch:
                 from .public import public_results as retrieve
             else:
                 from .scholar import scholar_results as retrieve
-            papers = [entry for _, entry in retrieve(client, query, self.cutoff, lower, page)]
+            options = {}
+            if self.provider == "openalex_s2" and not fallback:
+                options["review_venues"] = review_venues
+            papers = [
+                entry for _, entry in retrieve(client, query, self.cutoff, lower, page, **options)
+            ]
+            if fallback and review_venues is not None:
+                papers = [entry for entry in papers if _review_source(entry, review_venues)]
             self.log.append(
                 {
                     "provider": "public" if fallback else self.provider,
@@ -265,7 +289,7 @@ class ScholarSearch:
         )
         return [papers[k] for k in ranked if k in papers]
 
-    def find(self, queries, *, minimum=1, recent=False, exclude=()):
+    def find(self, queries, *, minimum=1, recent=False, exclude=(), review_venues=None):
         lower = None
         if recent:
             try:
@@ -296,7 +320,9 @@ class ScholarSearch:
         for fallback in ([False, True] if self.provider == "openalex_s2" else [False]):
             for page in range(1, 4):
                 for query in dict.fromkeys(queries):
-                    for record in self._one(query, lower, page, fallback=fallback):
+                    for record in self._one(
+                        query, lower, page, fallback=fallback, review_venues=review_venues
+                    ):
                         title = normalize(record["title"])
                         if title and title not in seen:
                             if self.provider == "openalex_s2" and record["id"] in found:

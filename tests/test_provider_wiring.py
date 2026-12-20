@@ -184,7 +184,7 @@ def test_native_create_freezes_api_configuration_without_auth_or_calls(tmp_path,
     output = tmp_path / "api-manifest.json"
     monkeypatch.setattr(cli, "preflight", lambda spec: {"ready": True, "errors": []})
     monkeypatch.setattr(cli, "CodexBackend", forbidden)
-    result = CliRunner().invoke(cli.app, ["create", str(native), str(output),
+    result = CliRunner().invoke(cli.pilot_app, ["native-create", str(native), str(output),
         "--model", "configured-model", "--max-calls", "5", "--seconds", "60",
         "--provider", "openai", "--max-output-tokens", "128", "--token-stop-threshold", "1000"])
     assert result.exit_code == 0, result.exception or result.output

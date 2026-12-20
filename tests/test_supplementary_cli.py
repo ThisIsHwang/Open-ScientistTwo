@@ -35,8 +35,8 @@ def test_create_cli_freezes_exact_supplementary_seed_allowance_without_live_call
     monkeypatch.setattr(live_cli, "load_development", PreparedDevelopment)
     output = tmp_path / "live.json"
     args = [
-        "live",
-        "create",
+        "live-pilot",
+        "native-create",
         str(native),
         str(output),
         "--development",

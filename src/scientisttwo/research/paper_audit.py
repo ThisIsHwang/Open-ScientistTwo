@@ -14,9 +14,9 @@ from ..live.evaluation import metric_specs, observation_metrics
 from ..live.models import LiveSpec
 from ..models import Record
 from ..store import IntegrityError, Store, canonical, digest
-from . import paper_tools
-from .manuscript import verify_evidence_ledger
-from .paper import TableReading, approved_screen, executed_proposal
+from . import diagram, paper_tools
+from .manuscript import PUBLISHED_TARGET, verify_evidence_ledger
+from .paper import TableReading, ablation_reference, approved_screen, executed_proposal, reference_packet
 from .policy import PAPER_PROFILE, benchmark_titles
 from .scholarpeer.prompts import BUNDLE_SHA256
 from .scholarpeer.workflow import verify_reviews
@@ -37,9 +37,11 @@ def require(condition, message):
 
 def _verify_tool_calls(store, config):
     """Check every live specialist response, including rejected and corrected attempts."""
+    from ..integrations.paperorchestra.controller_writer import verify_writer_tool_routes
     from .live_pilot import paper_dispatches
 
     bindings = paper_dispatches(store, config, completed=True)
+    writer_calls = verify_writer_tool_routes(store)
     count = 0
     for row in store.db.execute("SELECT * FROM calls WHERE key LIKE 'live-agent/%'"):
         key = row["key"].removeprefix("live-agent/")
@@ -47,7 +49,10 @@ def _verify_tool_calls(store, config):
         require(ref, "missing specialist request")
         request = store.json(ref)
         require(row["input_hash"] == digest(canonical(request)), "request hash mismatch")
-        if not paper_tools.enabled(request["role"], request["inputs"]):
+        if request["role"] == "paperorchestra_model":
+            require(key in writer_calls, "unbound PaperOrchestra model call")
+        is_image = diagram.enabled(request["role"], request["inputs"])
+        if not is_image and not paper_tools.enabled(request["role"], request["inputs"]):
             continue
         ref = store.get("events/model/" + key + "/0")
         require(ref, "missing tool events")
@@ -58,7 +63,7 @@ def _verify_tool_calls(store, config):
             and isinstance(events, list)
             and events
             and all(isinstance(e, dict) and isinstance(e.get("item", {}), dict) for e in events)
-            and paper_tools.completed(events)
+            and (is_image or paper_tools.completed(events))
             and events[-1].get("type") == "scientisttwo.structured_output_codec"
             and events[-1].get("origin") == "local_backend"
             and events[-1].get("validated_payload_sha256")
@@ -66,18 +71,115 @@ def _verify_tool_calls(store, config):
             "invalid tool evidence or response binding",
         )
         codec = events[-1]
+        if is_image:
+            require(codec["wire_output_sha256"] == digest(canonical(response["payload"])),
+                    "diagram output differs from its verified image receipt")
         binding = (
             request["role"],
             digest(canonical(request["inputs"])),
             codec.get("prompt_sha256"),
             codec.get("wire_output_sha256"),
-            tuple(paper_tools.successful_tools(events)[:64]),
+            (diagram.MODEL_TOOL,) if is_image else tuple(paper_tools.successful_tools(events)[:64]),
         )
         require(bindings[binding] > 0, "missing matching dispatch receipt")
         bindings[binding] -= 1
         count += 1
     require(count, "missing specialist calls")
     return count
+
+
+def _verified_seed_order(store, config):
+    """Derive seed order from the independent assessments, including regeneration."""
+    from .audit import _agent, _metadata
+    from .contracts import SeedProposal, UnscoredHypothesis
+    from .literature import validate_novelty
+    from .paper import dated_query
+
+    integrated = store.json(store.get("paper/protocol")).get("seed_query") == "proposal"
+    if integrated:
+        require(not store.db.execute(
+            "SELECT 1 FROM calls WHERE key LIKE 'live-agent/seed/%/novelty/query%'"
+        ).fetchone(), "unexpected standalone seed query")
+    accepted = {}
+    for key, ref in _metadata(store, "novelty/"):
+        path = key.split("/")
+        require(
+            len(path) == 4 and path[0] == "seed" and path[3] == "novelty"
+            and path[1].isdigit() and path[2].isdigit()
+            and int(path[2]) < config.workflow.novelty_attempts,
+            "unexpected novelty assessment: " + key,
+        )
+        index = int(path[1])
+        generation, proposal = _agent(store, key.removesuffix("novelty") + "generate")
+        if integrated:
+            seed = SeedProposal.model_validate(proposal)
+            require(generation["schema"] == SeedProposal.model_json_schema(), "wrong seed schema")
+            idea, terms = seed.idea(), seed.public_query
+        else:
+            # Older campaigns recorded a separate keyword generator.
+            idea = UnscoredHypothesis.model_validate(proposal)
+            query, answer = _agent(store, key + "/query")
+            require(query["role"] == "paper_query", "wrong legacy search role")
+            terms = answer["query"]
+        request, answer = _agent(store, key)
+        inputs = request["inputs"]
+        bundle = inputs["literature"]
+        frozen = store.db.execute("SELECT output_ref FROM calls WHERE key=?",
+                                  (bundle["provenance"]["operation_key"],)).fetchone()
+        require(
+            bundle["query"] == dated_query(terms, config.workflow.paper.review_cutoff)
+            and len(bundle["sources"]) == 2 and frozen and store.json(frozen[0]) == bundle,
+            "seed query or retrieved literature changed: " + key,
+        )
+        result = validate_novelty(answer, bundle)
+        require(
+            generation["role"] in {"initial_idea", "additional_idea"}
+            and generation["inputs"]["index"] == index
+            and generation["inputs"]["attempt"] == int(path[2])
+            and request["role"] == "novelty_checker"
+            and inputs["idea"] == idea.model_dump(exclude={"novelty_score", "novelty_scope"})
+            and result.effective_status == "verified_scope"
+            and result.usable_reference_count == 2
+            and canonical(result) == canonical(store.json(ref)),
+            "invalid seed assessment: " + key,
+        )
+        if answer.get("seed_decision") == "Accept" and answer["score"] > 0:
+            require(index not in accepted, "repeated seed acceptance")
+            accepted[index] = (idea.title, answer["score"])
+    require(set(accepted) == set(range(config.workflow.seed_ideas)), "incomplete accepted seeds")
+    return sorted(accepted.values(), key=lambda item: (-item[1], item[0]))
+
+
+def _verify_repair(store, previous, current):
+    """Bind the critic strategy, revised hypothesis and executable to the same repair."""
+    from .audit import _agent
+    from .contracts import EngineeredCandidate, EngineeredPatch, engineered_idea, recorded_hypothesis
+
+    key = previous["id"] + "/repair"
+    request, response = _agent(store, key)
+    inputs = request["inputs"]
+    if "parent" in inputs:
+        repair = EngineeredPatch.model_validate(response)
+        proof = store.cached("parent-edit/" + key, {
+            "parent_ref": repair.parent_source_ref, "patch": repair.patch().model_dump(),
+        })
+        require(proof and proof["parent_trial_id"] == previous["id"], "wrong repair parent")
+        candidate = store.json(proof["candidate_ref"])
+    else:
+        repair = EngineeredCandidate.model_validate(response)
+        require(inputs["candidate"] == previous["candidate"], "wrong repair candidate")
+        candidate = repair.candidate().model_dump()
+    expected = engineered_idea(recorded_hypothesis(previous["idea"]), repair.revised_hypothesis)
+    require(
+        request["role"] == "engineer"
+        and inputs["idea"] == previous["idea"]
+        and inputs["feedback"]["observation"] == previous["result"]
+        and inputs["critique"] == previous["decision"]
+        and current["parents"] == [previous["id"]]
+        and current["candidate"] == candidate
+        and current["idea"] == expected.model_dump(),
+        "engineering handoff changed: " + key,
+    )
 
 
 def _verify_search(store, config):
@@ -87,10 +189,19 @@ def _verify_search(store, config):
     problem = config.workflow.paper
     sign = 1 if problem.direction == "maximize" else -1
     history, successes = [], []
+    protocol = store.json(store.get("paper/protocol"))
+    engineered = protocol.get("engineering") == "hypothesis_and_code"
+    ranked = _verified_seed_order(store, config) if protocol.get("novelty_stage") == "seed_only" else []
+    queue = iter(ranked)
+    offered = []
 
     def trial(key, phase, *, title=None, can_engineer=False):
         saved = store.cached("live-trial/" + key, {"key": key})
         require(saved and saved["id"] == key, "missing search trial " + key)
+        if engineered and history:
+            previous = store.cached("live-trial/" + history[-1], {"key": history[-1]})
+            if previous["decision"]["decision"] == "Engineer":
+                _verify_repair(store, previous, saved)
         result = _observation(store, key)
         require(
             result.id == key
@@ -106,6 +217,7 @@ def _verify_search(store, config):
                 store.get("paper/rules/" + key) and decision == "Bad", "unscreened trial " + key
             )
             return decision
+        offered.append(key)
         request, critique = _agent(store, key + "/critic")
         inputs = request["inputs"]
         expected = critique["decision"]
@@ -116,6 +228,7 @@ def _verify_search(store, config):
         require(
             request["role"] == "critic"
             and decision == expected
+            and (not engineered or inputs["idea"] == saved["idea"])
             and inputs["can_engineer"] is can_engineer
             and canonical(inputs["evidence"]["observation"]) == canonical(result),
             "search decision differs from the reviewed execution: " + key,
@@ -152,8 +265,31 @@ def _verify_search(store, config):
             and [p["kind"] for p in plan["proposals"]] == kinds,
             "round schedule changed: " + key,
         )
+        if ranked and k:
+            evolution, _ = _agent(store, f"evolve/{k}")
+            inputs = evolution["inputs"]
+            require(
+                evolution["role"] == "evolve"
+                and [t["id"] for t in inputs["attempts"]] == offered
+                and [d["trial_id"] for d in inputs["diagnostics"]] == offered,
+                "evolution history changed",
+            )
         for j, proposal in enumerate(plan["proposals"]):
             prefix = f"search/{k}/{j}"
+            if ranked:
+                request, _ = _agent(store, prefix + "/implement")
+                idea = request["inputs"]["idea"]
+                if proposal["kind"] == "seed":
+                    require(
+                        (proposal["title"], idea["novelty_score"]) == next(queue, None)
+                        and proposal["title"] == idea["title"],
+                        "seed novelty order changed",
+                    )
+                else:
+                    require(
+                        idea["novelty_score"] is None and idea["novelty_scope"] == "not_assessed",
+                        "unverified evolved novelty score",
+                    )
             if not evaluate(prefix, "subset", proposal["title"]):
                 continue
             handoff = prefix + "/full-handoff"
@@ -163,6 +299,9 @@ def _verify_search(store, config):
                 and request["inputs"]["subset_result"]["id"] == history[-1],
                 "full-set handoff differs from the screened trial",
             )
+            if engineered:
+                screened = store.cached("live-trial/" + history[-1], {"key": history[-1]})
+                require(request["inputs"]["idea"] == screened["idea"], "screened hypothesis changed")
             if (
                 change["action"] == "ScientificChange"
                 and trial(handoff + "/rescreen", "subset") != "Good"
@@ -192,6 +331,218 @@ def _verify_search(store, config):
             "selector did not receive all full-set successes",
         )
     return successes
+
+
+def _verify_control_review(store, control, context):
+    """A viable plan and an independent check of executed changes must both pass."""
+    from .audit import _agent
+    from .contracts import PaperAblationDesigns
+    from .paper import AblationFinding
+
+    group, index, _ = control.id.rsplit("/", 2)
+    request, plans = _agent(store, group + "/plans")
+    require(request["role"] == "ablation_planner", "missing ablation plan")
+    parsed = PaperAblationDesigns.model_validate(plans)
+    require(index.isdigit() and int(index) < len(parsed.plans), "invalid control plan")
+    plan = parsed.plans[int(index)]
+    request, answer = _agent(store, control.id + "/rules")
+    finding = AblationFinding.model_validate(answer)
+    record = store.json(context["control_record_ref"])
+    require(
+        request["role"] == "paper_rules"
+        and request["inputs"]["result"] == control.model_dump()
+        and request["inputs"]["ablation"]["plan"] == plan.model_dump(exclude={"design_review"})
+        and request["inputs"]["ablation"]["source_changes"] == context["changed_paths"]
+        and record["plan"] == plan.model_dump()
+        and record["execution_review_ref"] == approved_screen(store, control)
+        and store.json(record["execution_review_ref"])["decision"] == finding.model_dump()
+        and plan.design_review.decision == finding.control_review.decision == "Accept"
+        and not (plan.known_confounds or plan.design_review.confounds or finding.control_review.confounds)
+        and finding.supported,
+        "ablation design or execution review changed",
+    )
+
+
+def _verify_full_set_change(store, config, key, incumbent, feedback):
+    """Follow one ablation/meta critique through its single patch and strict comparison."""
+    from ..live.evaluation import compare_observations
+    from ..live.output_contracts import invocation_scope
+    from .audit import _agent, _observation
+    from .contracts import FullSetEngineering, ResultComparison
+    from .paper import published_comparison
+
+    engineer = key + "/full_set_engineer"
+    request, payload = _agent(store, engineer)
+    inputs = request["inputs"]
+    revision = FullSetEngineering.model_validate(payload)
+    scope = invocation_scope(store, "full_set_engineer", inputs, inputs["sources"])
+    parent = store.cached("live-trial/" + incumbent, {"key": incumbent})
+    proof = store.cached("parent-edit/" + engineer, {
+        "parent_ref": revision.patch.parent_source_ref, "patch": revision.patch.model_dump(),
+    })
+    trial = store.cached("live-trial/" + key, {"key": key})
+    result = _observation(store, key)
+    require(
+        request["role"] == "full_set_engineer"
+        and request["schema"] == FullSetEngineering.model_json_schema()
+        and parent and inputs["incumbent"] == parent and inputs["feedback"] == feedback
+        and revision.revises(parent["idea"])
+        and inputs["reference_contract"] == scope.prompt()
+        and set(revision.idea.evidence_ids) <= set(scope.evidence_ids)
+        and set(revision.idea.source_ids) <= set(scope.source_ids)
+        and proof and proof["parent_trial_id"] == inputs["parent"]["trial_id"] == incumbent
+        and proof["change_plan"] == revision.change_plan.model_dump()
+        and trial and trial["id"] == result.id == key and result.phase == "full"
+        and trial["parents"] == [incumbent] and trial["idea"] == revision.idea.model_dump()
+        and trial["candidate"] == store.json(proof["candidate_ref"])
+        and trial["result"] == result.model_dump()
+        and not any(store.get("request/" + key + "/" + part) for part in ("revision", "implement", "critic")),
+        "full-set engineering handoff changed: " + key,
+    )
+    if result.status == "success":
+        require(
+            executed_proposal(store, result).model_dump() == trial["candidate"]
+            and proof["candidate_source_ref"] == result.source_tree_ref,
+            "executed full-set patch changed: " + key,
+        )
+        rules, answer = _agent(store, key + "/rules")
+        require(
+            rules["role"] == "paper_rules" and rules["inputs"]["result"] == trial["result"]
+            and store.json(store.get("paper/rules/" + key))["decision"] == answer,
+            "full-set rule check changed: " + key,
+        )
+    comparison_key = key + "/result_comparison"
+    if result.status != "success" or not approved_screen(store, result):
+        require(trial["decision"]["decision"] == "Bad" and not store.get("request/" + comparison_key),
+                "invalid revision reached result comparison")
+        return incumbent
+    request, payload = _agent(store, comparison_key)
+    inputs = request["inputs"]
+    verdict = ResultComparison.model_validate(payload)
+    promote = verdict.decision == "Good" and inputs["comparison"]["improved"]
+    require(
+        request["role"] == "result_comparison" and request["schema"] == ResultComparison.model_json_schema()
+        and inputs["can_engineer"] is False and inputs["incumbent_result"] == parent["result"]
+        and inputs["incumbent_idea"] == parent["idea"] and inputs["idea"] == trial["idea"]
+        and inputs["candidate"] == trial["candidate"] and inputs["change_plan"] == proof["change_plan"]
+        and inputs["feedback"] == {k: v for k, v in feedback.items() if k != "evidence"}
+        and inputs["evidence"]["observation"] == trial["result"]
+        and trial["decision"]["decision"] == ("Good" if promote else "Bad"),
+        "full-set result comparison changed: " + key,
+    )
+    if promote:
+        measured = store.json(store.get("paper/baseline"))["reproduced"].get("full")
+        reference = compare_observations(config, result, _observation(store, measured["id"])) if measured else None
+        gain = compare_observations(config, result, _observation(store, incumbent))
+        require(
+            gain["valid"] and gain["delta"] > 0 and published_comparison(config, result, reference)["improved"],
+            "full-set promotion without strict improvement: " + key,
+        )
+    return key if promote else incumbent
+
+
+def _verify_ablation_reference(store, config, stage, incumbent):
+    """Check all controls against this cycle's selected execution, even before a revision."""
+    from .audit import _agent, _observation
+    from .contracts import PaperAblationDesigns
+
+    request, output = _agent(store, stage + "/plans")
+    best = request["inputs"]["incumbent"]
+    require(
+        request["role"] == "ablation_planner" and best["id"] == incumbent,
+        "ablation plan used a different incumbent",
+    )
+    matched = ablation_reference(store, config, best)
+    require(
+        not store.db.execute("SELECT 1 FROM live_operations WHERE key=?",
+                             ("experiment/" + stage + "/matched",)).fetchone()
+        and not store.get("request/" + stage + "/matched/rules"),
+        "duplicate full-set ablation reference",
+    )
+    controls = []
+    for index, plan in enumerate(PaperAblationDesigns.model_validate(output).plans):
+        if plan.design_review.decision == "Reject":
+            continue
+        key = f"{stage}/{index}"
+        control = _observation(store, key + "/control")
+        record = store.cached("control/" + key, {"plan": plan.model_dump()})
+        require(
+            record and record["shared_matched_execution"] == incumbent
+            and record["matched"] == matched.model_dump()
+            and record["control"] == control.model_dump()
+            and control.id == key + "/control" and control.phase == "full"
+            and control.protocol_ref == matched.protocol_ref
+            and control.protocol_hash == matched.protocol_hash,
+            "ablation control differs from the selected full-set execution",
+        )
+        if record["review"]["decision"] != "Reject":
+            controls.append(record["control"])
+    return controls
+
+
+def _verify_full_set_refinements(store, config, outcome):
+    """Replay only the changes authorized by the recorded ablation and meta decisions."""
+    from .audit import _agent
+
+    _, selection = _agent(store, "selection/review")
+    incumbent = selection["selected_id"]
+    previous = None
+    changes = set()
+    reuse = store.json(store.get("paper/protocol")).get("ablation_reference") == "selected_full_observation"
+    for method in range(config.meta_refinements + 1):
+        prefix = f"method/{method}"
+        for cycle in range(config.ablation_refinements + 1):
+            stage = f"{prefix}/ablation/{cycle}"
+            if reuse:
+                controls = _verify_ablation_reference(store, config, stage, incumbent)
+            ref = store.get("paper/attribution/" + stage)
+            if not ref:
+                supported = False
+                break
+            request, critique = _agent(store, stage + "/critique")
+            record = store.json(ref)
+            require(
+                request["role"] == "paper_attribution" and record["judgment"] == critique
+                and record["candidate_id"] == request["inputs"]["candidate"]["id"] == incumbent
+                and (not reuse or request["inputs"]["observations"] == controls),
+                "ablation critique used a different incumbent",
+            )
+            supported = critique["decision"] != "Reject" and bool(critique["supporting_control_ids"])
+            if critique["decision"] != "Refine" or cycle == config.ablation_refinements:
+                break
+            key = stage + "/revision"
+            changes.add(key)
+            incumbent = _verify_full_set_change(store, config, key, incumbent, {
+                "critique": critique, "evidence": request["inputs"]["observations"],
+            })
+            if incumbent != key:
+                break
+        if not supported:
+            require(outcome == "unsupported_contribution" or (
+                previous and store.get("paper/meta_rollback", {}).get("cycle") == method
+            ), "missing full-set attribution or rollback")
+            incumbent = previous
+            break
+        request, verdict = _agent(store, prefix + "/meta")
+        require(request["role"] == "paper_meta", "missing meta decision")
+        if verdict["decision"] == "Accept" or method == config.meta_refinements:
+            break
+        key = f"meta/{method}"
+        changes.add(key)
+        previous = incumbent
+        incumbent = _verify_full_set_change(store, config, key, incumbent, {
+            "meta": {"decision": "ReviseMethod", "reason": verdict["reason"]},
+            "evidence": request["inputs"]["evidence"],
+        })
+        if incumbent != key:
+            break
+    actual = {row[0].removeprefix("live-trial/") for row in store.db.execute(
+        "SELECT key FROM calls WHERE key LIKE 'live-trial/method/%' OR key LIKE 'live-trial/meta/%'"
+    )}
+    require(actual == changes, "unexpected full-set engineering trial")
+    if outcome == "development_improvement":
+        require(store.get("live_frozen")["best"]["id"] == incumbent, "wrong full-set incumbent frozen")
+    return len(changes)
 
 
 def verify_paper(store, config):
@@ -243,15 +594,21 @@ def verify_paper(store, config):
         )
         return [report]
     require(successes, "missing successful search")
+    if protocol.get("full_set_refinement") == "single_engineer_result_comparison":
+        report["full_set_refinements"] = _verify_full_set_refinements(store, config, outcome)
     if outcome == "unsupported_contribution":
         return [report]
 
     frozen = store.get("live_frozen")["best"]
     selected_id = frozen["id"]
     selected = _observation(store, selected_id)
-    baseline = _observation(
-        store, store.json(store.get("paper/baseline"))["reproduced"]["full"]["id"]
-    )
+    record = store.json(store.get("paper/baseline"))
+    require(record["published"] == problem.model_dump(), "altered published reference")
+    measured = record["reproduced"]
+    baseline = _observation(store, (measured.get("full") or measured["subset"])["id"])
+    for phase, row in measured.items():
+        obs = _observation(store, row["id"])
+        require(phase == obs.phase and canonical(obs) == canonical(row), "altered measured reference")
     sign = 1 if problem.direction == "maximize" else -1
     require(
         selected.phase == "full"
@@ -268,9 +625,20 @@ def verify_paper(store, config):
     )
     ledger = store.json(bundle["ledger_ref"])
     verify_evidence_ledger(store, ledger)
+    if "full" not in measured:
+        entries = ledger["entries"]
+        target = entries.get(PUBLISHED_TARGET, {})
+        require(
+            target.get("value") == problem.reported_value
+            and entries.get(target.get("selected_full_id"), {}).get("observation_id") == selected_id
+            and entries.get(target.get("reproduced_subset_id"), {}).get("observation_id") == baseline.id,
+            "manuscript and selected method comparison differ",
+        )
     measured = {k for k, v in ledger["observations"].items() if v["status"] == "success"}
+    legacy = "observed" not in integrity and "reexecuted" in integrity
+    observed = integrity["reexecuted"] if legacy else integrity.get("observed", {})
     require(
-        measured == integrity["reexecuted"].keys() == integrity.get("screens", {}).keys(),
+        measured == observed.keys() == integrity.get("screens", {}).keys(),
         "incomplete measurement screening or replay",
     )
     attribution = store.json(integrity["attribution"])
@@ -278,6 +646,17 @@ def verify_paper(store, config):
         integrity["candidate_id"] == attribution["candidate_id"] == selected_id,
         "attribution bound to a different candidate",
     )
+    if protocol.get("reference_review") == "retrieved_bibliography":
+        judgment_request, judgment = _agent(store, attribution["critic_key"])
+        inputs = judgment_request["inputs"]
+        require(
+            judgment_request["role"] == "paper_attribution"
+            and judgment == attribution["judgment"]
+            and inputs["candidate"]["id"] == selected_id
+            and inputs["eligible_controls"] == attribution["eligible_controls"]
+            and inputs["measured_controls"] == attribution["measured_controls"],
+            "attribution differs from the committed reviewer",
+        )
     controls = attribution["judgment"]["supporting_control_ids"]
     require(
         controls and set(controls) <= attribution["eligible_controls"].keys(),
@@ -285,7 +664,8 @@ def verify_paper(store, config):
     )
     for identifier in controls:
         group, _, _ = identifier.rsplit("/", 2)
-        matched = _observation(store, group + "/matched")
+        matched = (selected if protocol.get("ablation_reference") == "selected_full_observation"
+                   else _observation(store, group + "/matched"))
         control = _observation(store, identifier)
         context = next(
             (
@@ -301,10 +681,13 @@ def verify_paper(store, config):
             and matched.id in measured
             and identifier in measured
             and matched.code_ref == selected.code_ref
+            and matched.protocol_hash == selected.protocol_hash
             and control.protocol_hash == matched.protocol_hash
             and sign * (matched.value - control.value) > 0,
             "control comparison changed",
         )
+        if protocol.get("control_review") == "planner_and_executed_source":
+            _verify_control_review(store, control, context)
     compliance = store.json(integrity["specification"])
     require(
         compliance["decision"]["supported"]
@@ -317,6 +700,30 @@ def verify_paper(store, config):
         "alignment or mechanical check failed",
     )
     citations = integrity["citations"]
+    if protocol.get("reference_review") == "retrieved_bibliography":
+        latex = store.read(bundle["latex_ref"]).decode()
+        bibliography = store.read(bundle["bibliography_ref"]).decode()
+        packet = reference_packet(latex, bibliography, ledger["sources"])
+        review_request, review = _agent(store, citations["review_key"])
+        alignment_request, alignment = _agent(store, integrity["alignment_key"])
+        review_input = review_request["inputs"]
+        alignment_input = alignment_request["inputs"]
+        require(
+            review_request["role"] == "paper_references"
+            and review == citations["review"] and review["supported"] and not review["corrections"]
+            and sorted(review["checked_keys"]) == packet["cited_keys"]
+            and review_input["latex"] == latex
+            and all(review_input[k] == v for k, v in packet.items())
+            and review_input["lookup"] == {k: citations[k] for k in ("verified", "corrections", "cited_count")}
+            and sorted(row["key"] for row in citations["verified"]) == packet["cited_keys"]
+            and alignment_request["role"] == "paper_alignment"
+            and alignment == integrity["alignment"]
+            and alignment_input["citations"] == citations
+            and alignment_input["authoritative_manuscript"]["latex"] == latex
+            and alignment_input["published_target"] == ledger["entries"].get(PUBLISHED_TARGET)
+            and alignment_input["problem"]["reported_value"] == problem.reported_value,
+            "reference review or method-code alignment differs from the committed manuscript",
+        )
     require(
         not citations["corrections"]
         and citations["cited_count"]
@@ -324,10 +731,10 @@ def verify_paper(store, config):
         "incomplete citation checks",
     )
     require(
-        {selected_id, baseline.id, *controls} <= integrity["reexecuted"].keys(),
-        "missing re-execution",
+        {selected_id, baseline.id, *controls} <= observed.keys(),
+        "missing experiment observation",
     )
-    for obs_id, ref in integrity["reexecuted"].items():
+    for obs_id, ref in observed.items():
         check = store.json(ref)
         original = _observation(store, obs_id)
         screen = approved_screen(store, original)
@@ -346,6 +753,10 @@ def verify_paper(store, config):
             == canonical(executed_proposal(store, original)),
             "specification check differs from the reviewed execution",
         )
+        if not legacy:
+            require(original.phase != "final" and original.status == "success"
+                    and canonical(check) == canonical(original), "execution identity mismatch")
+            continue
         rerun = _observation(store, store.json(check["repeat"])["id"])
         require(
             rerun.id == "paper-recheck/" + digest(canonical(original))
@@ -364,36 +775,47 @@ def verify_paper(store, config):
             all(abs(a[k] - b[k]) <= m.tolerance for k, m in metric_specs(config).items()),
             "re-execution metrics changed",
         )
-    table = store.json(store.get("paper/table_summary"))
     require(
-        table["candidate_id"] == selected_id
-        and len(table["readings"]) == 10
-        and table["latex_ref"] == integrity["latex_ref"] == bundle["latex_ref"]
+        integrity["latex_ref"] == bundle["latex_ref"]
         and integrity["pdf_ref"] == bundle["pdf_ref"]
         and integrity["manuscript_ref"] == store.get("research_manuscript"),
-        "table or submission changed",
+        "submission changed",
     )
-    latex = store.read(table["latex_ref"]).decode()
-    gains = []
-    for i, raw in enumerate(table["readings"]):
-        request, response = _agent(store, f"paper/tables/{i}")
-        v = TableReading.model_validate(raw)
+    target = problem.reported_value
+    gain = None if target == 0 else sign * 100 * (selected.value - target) / abs(target)
+    if legacy:
+        table = store.json(store.get("paper/table_summary"))
         require(
-            response == raw
-            and request["inputs"]["latex"] == latex
-            and v.table_evidence in latex
-            and v.metric == problem.metric
-            and v.baseline != 0
-            and math.isclose(v.baseline, baseline.value, rel_tol=1e-3, abs_tol=1e-6)
-            and math.isclose(v.proposed, selected.value, rel_tol=1e-3, abs_tol=1e-6),
-            "unbound table reading",
+            table["candidate_id"] == selected_id
+            and len(table["readings"]) == 10
+            and table["latex_ref"] == integrity["latex_ref"] == bundle["latex_ref"]
+            and integrity["pdf_ref"] == bundle["pdf_ref"]
+            and integrity["manuscript_ref"] == store.get("research_manuscript"),
+            "table or submission changed",
         )
-        gains.append(100 * sign * (v.proposed - v.baseline) / abs(v.baseline))
-    require(math.isclose(fmean(gains), table["gain_percent"]), "changed gain estimate")
+        latex = store.read(table["latex_ref"]).decode()
+        gains = []
+        for i, raw in enumerate(table["readings"]):
+            request, response = _agent(store, f"paper/tables/{i}")
+            v = TableReading.model_validate(raw)
+            require(
+                response == raw
+                and request["inputs"]["latex"] == latex
+                and v.table_evidence in latex
+                and v.metric == problem.metric
+                and v.baseline != 0
+                and math.isclose(v.baseline, baseline.value, rel_tol=1e-3, abs_tol=1e-6)
+                and math.isclose(v.proposed, selected.value, rel_tol=1e-3, abs_tol=1e-6),
+                "unbound table reading",
+            )
+            gains.append(100 * sign * (v.proposed - v.baseline) / abs(v.baseline))
+        require(math.isclose(fmean(gains), table["gain_percent"]), "changed gain estimate")
+        gain = fmean(gains)
     review = store.json(store.get("live_review"))
     require(store.json(review["review_ref"])["score"] == review["score"], "score changed")
     report.update(
-        gain_percent=fmean(gains),
+        gain_percent=gain,
+        gain_source="legacy_table_readings" if legacy else "measured_development_vs_published",
         internal_score=review["score"],
         verified_reviews=verify_reviews(store, config),
         pdf_sha256=Path(integrity["pdf_ref"]).stem,
@@ -481,7 +903,7 @@ def summarize(rows, reviews=()):
     missing = sorted(set(roster) - runs.keys())
     incomplete = [k for k, v in runs.items() if v["outcome"] == "incomplete"]
     complete = not missing and not incomplete
-    gains = [v["gain_percent"] for v in successes.values()]
+    gains = [v["gain_percent"] for v in successes.values() if v["gain_percent"] is not None]
     return {
         "study": (
             "H100 oral papers 2026 with Codex max"
@@ -493,9 +915,9 @@ def summarize(rows, reviews=()):
         "n_supplied": len(runs),
         "missing": missing,
         "incomplete": incomplete,
-        "successes": len(gains),
-        "failures": len(runs) - len(incomplete) - len(gains),
-        "success_percent": 100 * len(gains) / len(roster) if complete else None,
+        "successes": len(successes),
+        "failures": len(runs) - len(incomplete) - len(successes),
+        "success_percent": 100 * len(successes) / len(roster) if complete else None,
         "by_venue": {
             v: {
                 "planned": sum(i.startswith(prefix + v + "-") for i in roster),
@@ -508,7 +930,7 @@ def summarize(rows, reviews=()):
             "mean_gain_percent": fmean(gains) if gains else None,
             "median_gain_percent": median(gains) if gains else None,
             "mean_internal_score": fmean(r["internal_score"] for r in successes.values())
-            if gains
+            if successes
             else None,
         },
         "held_out": {

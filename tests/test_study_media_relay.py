@@ -534,6 +534,52 @@ def test_media_matches_frozen_controller_prompt_identity():
         relay.validate_request(value, p)
 
 
+def test_missing_all_images_fails_before_dispatch_and_during_audit(tmp_path, fake_cli):
+    from scientisttwo.research.live_pilot import _validated_dispatches
+
+    cli, counter = fake_cli
+    p = policy()
+    service = relay.LocalService(tmp_path / "state", p, executable=cli, synthetic=True, paper_harness=True)
+    item = writer_request(p)
+    item["media"] = []
+    with pytest.raises(relay.RelayError, match="frozen media bindings"):
+        service.serve(item)
+    assert not counter.exists() and not list(service.claims.iterdir())
+    with pytest.raises(relay.RelayError, match="frozen media bindings"):
+        _validated_dispatches([({"request": item}, {}, {})], p, paper_harness=True)
+
+
+def test_writer_pdf_text_does_not_require_image_transport():
+    p = policy()
+    item = writer_request(p, media=[])
+    prompt = json.loads(item["prompt"])
+    prompt["inputs"]["media"] = [{"mime_type": "application/pdf", "sha256": "1" * 64,
+                                  "extracted_text": "Frozen manuscript"}]
+    item["prompt"] = json.dumps(prompt)
+    relay.validate_request(item, p, paper_harness=True)
+
+
+def test_audit_checks_dispatch_image_manifest_against_admitted_bytes(tmp_path, fake_cli):
+    from scientisttwo.research.live_pilot import _validated_dispatches
+    from scientisttwo.store import IntegrityError
+
+    cli, _ = fake_cli
+    p = policy()
+    service = relay.LocalService(tmp_path / "state", p, executable=cli, synthetic=True, paper_harness=True)
+    item = writer_request(p)
+    response = service.serve(item)
+    folder = service.claims / item["request_id"]
+    claim = relay.read_json(folder / "claim.json", relay.REQUEST_LIMIT + 4096)
+    receipt = relay.read_json(folder / "dispatch.json", 16384)
+    # Exercise the live provenance checks on the offline fake's otherwise identical receipt.
+    receipt["synthetic"] = False
+    records = [(claim, receipt, response)]
+    assert _validated_dispatches(records, p, paper_harness=True)["calls"] == 1
+    receipt["media"] = []
+    with pytest.raises(IntegrityError, match="admitted image attachments"):
+        _validated_dispatches(records, p, paper_harness=True)
+
+
 def test_restart_ceiling_does_not_extend_frozen_requests():
     old=policy(call_seconds=600, expires_at=time.time()+3600)
     with pytest.raises(relay.RelayError):

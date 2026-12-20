@@ -16,15 +16,37 @@ Neither path downloads or accepts restricted dataset terms automatically.
 Inspect the available commands and local preparation state:
 
 ```sh
-uv run scientisttwo benchmark --help
-uv run scientisttwo benchmark readiness --root .testbed
-uv run scientisttwo benchmark prepare-plan mlagentbench vectorization .upstream/MLAgentBench
+uv run --frozen scientisttwo benchmark --help
+uv run --frozen scientisttwo benchmark readiness --root .testbed
+uv run --frozen scientisttwo benchmark prepare-plan mlagentbench vectorization .upstream/MLAgentBench
 ```
 
 The last command requires the separately obtained pinned upstream checkout.
 Preparation, original starters, adapted references, development validation,
 protected final grading, and live workflow completion are tracked separately.
 Missing or failed tasks remain in the readiness denominator.
+
+## Check a native adapter
+
+For a [ScientistTwo research campaign](scientisttwo.md#prepare-a-run), use
+`live create` with a prepared baseline task, development adapter and source
+paper. It reads `problem.json` beside the native manifest unless you supply
+`--problem PATH` or an H100 topic. The compiler image is required.
+
+To check the older native adapter path without a source paper, prepare a test
+manifest with `live-pilot native-create`. The example assumes a prepared
+baseline and a [pinned PDF worker](paperorchestra.md#prepare-the-pdf-container).
+These preparation commands make no model calls.
+
+```sh
+uv run --frozen scientisttwo live-pilot native-create native.json adapter-test.json \
+  --mode research --model gpt-6.3-astra --development development.json \
+  --compiler-image "$SCIENTISTTWO_PDF_IMAGE" \
+  --max-calls 120 --seconds 7200 --token-stop-threshold 2000000
+uv run --frozen scientisttwo live check adapter-test.json
+```
+
+## Interpreting results
 
 Several adaptations materially affect comparison with upstream results:
 

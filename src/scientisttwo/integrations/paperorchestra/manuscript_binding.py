@@ -19,7 +19,7 @@ from pydantic import Field, model_validator
 from ...artifacts import safe_path
 from ...models import Record
 from ...research.manuscript import (
-    SECTIONS, CompilationResult, LedgerClaim, ManuscriptRecord, RenderedManuscript,
+    PUBLISHED_TARGET, SECTIONS, CompilationResult, LedgerClaim, ManuscriptRecord, RenderedManuscript,
     SectionRecord, _bib_key, _number_matches, _source_index,
     validate_manuscript, verify_evidence_ledger,
 )
@@ -86,7 +86,7 @@ class PaperOrchestraBindings(Record):
     sections: list[SourceSectionBinding] = Field(min_length=1, max_length=128)
     claims: list[SourceClaimBinding] = Field(default_factory=list, max_length=256)
     numeric_values: list[SourceNumericBinding] = Field(default_factory=list, max_length=2048)
-    source_ids: list[str] = Field(default_factory=list, max_length=128)
+    source_ids: list[str] = Field(default_factory=list)
     table_ids: list[str] = Field(default_factory=list, max_length=128)
     figure_ids: list[str] = Field(default_factory=list, max_length=128)
 
@@ -148,7 +148,7 @@ def _numeric_value(binding, ledger, diagnostic_values=None):
         return values[path]
     if binding.diagnostic_path is not None:
         raise ValueError("Only diagnostic numerical bindings can carry an aggregate field path")
-    if not entry or entry.get("kind") not in {"measured", "derived"}:
+    if not entry or entry.get("kind") not in {"measured", "derived", "published"}:
         raise ValueError("Numerical binding must reference recorded numerical evidence")
     if binding.location == "value":
         if binding.seed_index is not None:
@@ -161,7 +161,7 @@ def _numeric_value(binding, ledger, diagnostic_values=None):
 
 
 def _numeric_options(entry):
-    if entry.get("kind") in {"measured", "derived"}:
+    if entry.get("kind") in {"measured", "derived", "published"}:
         yield "value", None, None, entry["value"]
         for index, seed in enumerate(entry.get("per_seed", [])):
             yield "per_seed_value", index, None, seed["value"]
@@ -223,7 +223,7 @@ source is retained separately for reviewers; placeholders never alter it.
                 and claim.start <= bound.start and bound.end <= claim.end for claim in bindings.claims)
             supported_section = any(section.section in {"method", "protocol", "reproducibility"}
                 and section.start <= bound.start and bound.end <= section.end for section in ordered)
-            overlapping_result = any(claim.claim.kind in {"measured", "derived"}
+            overlapping_result = any(claim.claim.kind in {"measured", "derived", "published"}
                 and claim.start < bound.end and bound.start < claim.end for claim in bindings.claims)
             if not supported_claim or not supported_section or overlapping_result:
                 raise ValueError("Method metadata cannot validate an empirical result or an unclassified numeric span")
@@ -236,7 +236,8 @@ source is retained separately for reviewers; placeholders never alter it.
         covered_numbers.append((bound.start, bound.end))
         if not any(a <= bound.start and bound.end <= b for a, b, _ in replacements):
             replacements.append((bound.start, bound.end, "[Bound value " + bound.evidence_id + "]"))
-    numerical_claims = [(b.start, b.end) for b in bindings.claims if b.claim.kind in {"measured", "derived"}]
+    numerical_claims = [(b.start, b.end) for b in bindings.claims
+                        if b.claim.kind in {"measured", "derived", "published"}]
     for match in _required_numbers(latex):
         if not any(a <= match.start() and match.end() <= b for a, b in covered_numbers + numerical_claims):
             raise ValueError("Unbound rendered numerical statement or table cell: " + match[0])
@@ -317,6 +318,8 @@ def bind_controller_manuscript(bindings, latex, ledger, sources=(), *, synthetic
 
 def fixture_bindings(latex: str, ledger) -> PaperOrchestraBindings:
     """Explicit scripted fixture: exact slices and existing values, no new prose."""
+    from .fixtures import comparison_rows
+
     start, end = _body(latex)
     boundaries = [start, *[m.start() for m in re.finditer(r"\\section\*?\{", latex[start:end])]]
     # Matches above are relative to the document body.
@@ -333,11 +336,16 @@ def fixture_bindings(latex: str, ledger) -> PaperOrchestraBindings:
         section = next((name for word, name in names if word in heading), "abstract" if index == 0 else "discussion")
         sections.append(SourceSectionBinding(start=left, end=right, quote=quote, section=section))
     values = []
+    comparison = comparison_rows(ledger)
     numeric_options = {key: list(_numeric_options(entry)) for key, entry in sorted(ledger["entries"].items())}
     for match in _required_numbers(latex):
         found = None
+        prefix = latex[latex.rfind("\n", 0, match.start()) + 1:match.start()]
+        expected = comparison.get(prefix.removesuffix(" & "))
         for key, options in numeric_options.items():
             for location, index, path, number in options:
+                if expected and (key != expected or location != "value"):
+                    continue
                 if location == "method_metadata":
                     continue  # Synthetic value matching cannot infer a method claim.
                 if _number_matches(match[0].replace(r"\%", "%"), [number]):
@@ -406,6 +414,10 @@ helper does not turn the scripted fixture mapping into live ground truth.
             "Copy supplied offsets and literal quotes; do not calculate offsets or rewrite source prose.",
             "Assign each supplied section span a canonical section; preserve all body spans in order.",
             "Bind each required numeric span to its actual experiment and recorded field, not merely a convenient equal value.",
+            *(["Bind the original paper's reported aggregate to published:target at location=value. "
+               "Use kind=published for any associated numerical claim. The selected full and reproduced "
+               "subset results are distinct measurements, even when their values happen to match."]
+              if PUBLISHED_TARGET in ledger["entries"] else []),
             "Resolve each numeric span's candidate_group in numeric_candidate_groups; copy evidence_id, location and seed_index from the chosen candidate. Experiment labels and values are in the ledger.",
             "For location=diagnostic_value, also copy the exact diagnostic_path. It binds an aggregate confusion count, per-class statistic or matched-seed diagnostic value; individual examples and final labels are never supplied.",
             "For location=method_metadata, copy metadata_path and bind the span inside an explicit kind=method claim citing that evidence ID, within a method/protocol/reproducibility section. Metadata cannot support measured/derived claims or numbers in results/abstract sections. A source constructor literal absent from typed metadata is not a metric substitute; do not bind it merely because another recorded number is equal.",
@@ -594,7 +606,9 @@ def render_bound_manuscript(
     return RenderedManuscript(manifest_ref=manifest_ref, manuscript_ref=manuscript_ref,
         ledger_ref=ledger_ref, validation_ref=validation_ref, project_path=str(project),
         markdown_ref=file_manifest["manuscript.md"]["ref"], latex_ref=file_manifest["main.tex"]["ref"],
-        bibliography_ref=file_manifest["references.bib"]["ref"], figure_refs={},
+        bibliography_ref=file_manifest["references.bib"]["ref"],
+        figure_refs={item["figure_id"]: file_manifest["figures/" + item["name"]]["ref"]
+                     for item in report.get("plotting", {}).get("figures", [])},
         compilation=compiled, pdf_ref=pdf_ref)
 
 
@@ -644,6 +658,19 @@ def verify_bound_manifest(store, manifest, *, expected_image_digest=None):
         store, store.json(writer["runtime_ref"]), digest(latex), digest(pdf), image)
     if receipt_ref != writer["compilation_receipt_ref"] or source_name != writer["source_entrypoint"]:
         raise IntegrityError("PaperOrchestra compile provenance alias differs")
+    plotting = store.json(writer["runtime_ref"]).get("plotting")
+    if plotting:
+        from .plotting import plans_for
+        items = plotting["figures"]
+        plans = plans_for(plotting, required=not manuscript.synthetic_agents)
+        if [v["figure_id"] for v in plans] != [v["figure_id"] for v in items]:
+            raise IntegrityError("Figure plan and rendered manuscript disagree")
+        for item in items:
+            name = "figures/" + item["name"]
+            if (name != "figures/" + item["figure_id"] + ".png"
+                    or receipt["request"]["inputs"].get(name, {}).get("sha256") != item["sha256"]
+                    or item["sha256"] not in {r.get("sha256") for r in item["renders"]}):
+                raise IntegrityError("Plotting evidence differs from compiled input")
     for name, item in receipt["request"]["inputs"].items():
         member = manifest["files"].get(name)
         if not member or {k: member[k] for k in ("sha256", "bytes")} != item:

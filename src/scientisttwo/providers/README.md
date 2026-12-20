@@ -34,7 +34,7 @@ implements the three HTTP transports.
 ## Configure and run
 
 Run these commands from the repository root, after completing the
-[CPU setup](../../../README.md#start-with-the-cpu-example). Choose a template:
+[CPU setup](../../../README.md#offline-cpu-example). Choose a template:
 
 - [OpenAI](../../../examples/live-options.openai.example.json)
 - [Anthropic / Claude](../../../examples/live-options.anthropic.example.json)

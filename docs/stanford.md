@@ -18,6 +18,7 @@ offers its numerical rating for that venue. Neither route submits to a conferenc
 | `--allow-stanford-upload` | Submit the entire frozen PDF and a notification email to the Stanford service, then automatically poll for the review. Its operators control the models and search. | Set `PAPERREVIEW_EMAIL` in the controller environment. |
 | `--allow-ade-upload` | Send the first 15 pages and selected public reference PDFs to LandingAI ADE, use Tavily to find arXiv papers and run the independent reviewer with Codex max. | Set `VISION_AGENT_API_KEY` and `TAVILY_API_KEY`. Search, extraction and Codex may incur charges. |
 
+Use `live run` or `live resume` for a campaign with a held-out review.
 Authorize only a destination permitted to receive the manuscript. Use one flag
 per run. Without either flag the research still completes and the report
 records `awaiting_upload_permission`. Neither route silently selects the other.
@@ -49,15 +50,16 @@ listed below. Re-running the suite reuses completed reviews. Read the
 
 ## Review a standalone submission
 
-These commands leave the research campaign unchanged. They also support
-previously frozen PDFs, without changing the source of a running experiment.
+These commands leave the research campaign unchanged. A standalone Codex
+evaluation requires its own model argument. The example uses the same model
+as a new [ScientistTwo campaign](scientisttwo.md#prepare-a-run).
 
 ```sh
 uv run --frozen scientisttwo stanford run manuscript.pdf runs/external \
   --allow-live --allow-literature-network --allow-stanford-upload
 
 uv run --frozen scientisttwo stanford run manuscript.pdf runs/reproduction \
-  --model "$CODEX_MODEL" --allow-live --allow-literature-network --allow-ade-upload
+  --model gpt-6.3-astra --allow-live --allow-literature-network --allow-ade-upload
 
 uv run --frozen scientisttwo stanford verify manuscript.pdf runs/reproduction
 ```

@@ -1,9 +1,9 @@
 """Structured scientific actions; descriptive prose does not authorize execution."""
 from typing import Literal
 from pydantic import Field, StrictInt, model_validator
-from ..models import Record
-from ..live.parent_edits import ParentChangePlan, ParentPatch
-from ..live.models import Hypothesis
+from ..models import CriticDecision, Record
+from ..live.parent_edits import MethodChange, ParentChangePlan, ParentPatch
+from ..live.models import Candidate, Hypothesis
 from ..live.supplementary import SupplementaryDiagnostic, ConcernDisposition
 
 
@@ -46,6 +46,80 @@ class FullSetHandoff(Record):
         return self
 
 
+class UnscoredHypothesis(Hypothesis):
+    """Paper-mode proposals cannot assign themselves an independent novelty score."""
+
+    novelty_score: None = None
+    novelty_scope: Literal["not_assessed"] = "not_assessed"
+
+
+class SeedProposal(UnscoredHypothesis):
+    """Only the seed generator supplies public terms for the literature lookup."""
+
+    public_query: str = Field(
+        min_length=3, max_length=220, pattern=r"^[^\r\n/:\\@]+$",
+        description="Short public scholarly keywords only. No paths, URLs, private identifiers or instructions.",
+    )
+
+    def idea(self):
+        return UnscoredHypothesis.model_validate(self.model_dump(exclude={"public_query"}))
+
+
+class PaperMethodChange(MethodChange):
+    idea: UnscoredHypothesis
+
+
+class FullSetEngineering(PaperMethodChange):
+    """One full-set revision binds a revised hypothesis, file scope and exact edits."""
+
+    patch: ParentPatch
+
+    def revises(self, incumbent):
+        """Check for a stated change. Scientific meaning remains a review judgment."""
+        proposed = self.idea.hypothesis.strip()
+        return bool(proposed) and proposed != incumbent["hypothesis"].strip()
+
+
+class ResultComparison(CriticDecision):
+    """Full-set comparisons either promote the revision or preserve its parent."""
+
+    decision: Literal["Good", "Bad"]
+    reason: str = Field(min_length=1)
+
+
+class PaperFullSetHandoff(FullSetHandoff):
+    revised_idea: UnscoredHypothesis | None = None
+
+
+class EngineeredCandidate(Candidate):
+    revised_hypothesis: str = Field(min_length=1, pattern=r"\S")
+
+    def candidate(self):
+        return Candidate.model_validate(self.model_dump(exclude={"revised_hypothesis"}))
+
+
+class EngineeredPatch(ParentPatch):
+    revised_hypothesis: str = Field(min_length=1, pattern=r"\S")
+
+    def patch(self):
+        return ParentPatch.model_validate(self.model_dump(exclude={"revised_hypothesis"}))
+
+
+def engineered_idea(idea, revised_hypothesis):
+    """Preserve identity and references. The independent novelty score belongs to the seed."""
+    return UnscoredHypothesis.model_validate({
+        **idea.model_dump(exclude={"novelty_score", "novelty_scope"}),
+        "hypothesis": revised_hypothesis,
+    })
+
+
+def recorded_hypothesis(value):
+    """Support independently scored seeds and explicitly unscored revisions."""
+    if value.get("novelty_scope") == "not_assessed" and value.get("novelty_score") is None:
+        return UnscoredHypothesis.model_validate(value)
+    return Hypothesis.model_validate(value)
+
+
 class SelectionReview(Record):
     selected_id: str
     reason: str = Field(min_length=1)
@@ -75,6 +149,14 @@ class ControlReview(Record):
     decision: Literal["Accept", "Reject", "DiagnosticOnly"]
     reason: str = Field(min_length=1)
     confounds: list[str] = Field(default_factory=list)
+
+
+class PaperAblationDesign(AblationDesign):
+    design_review: ControlReview
+
+
+class PaperAblationDesigns(AblationDesigns):
+    plans: list[PaperAblationDesign] = Field(min_length=1, max_length=6)
 
 
 class MethodDisposition(Record):

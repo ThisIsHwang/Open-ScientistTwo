@@ -21,6 +21,7 @@ from scientisttwo.models import CriticDecision, Record, Refinement
 from scientisttwo.research.contracts import (
     AblationDesigns, BaselinePlan, ControlReview, FullSetHandoff, MethodDisposition,
     SelectionReview, SupplementaryDesigns, PaperSupplementaryDesigns, RepeatHandoff,
+    FullSetEngineering, ResultComparison, SeedProposal,
 )
 from scientisttwo.research.controller import PROMPTS
 from scientisttwo.research.literature import NoveltyAssessment, SeedNoveltyAssessment
@@ -33,23 +34,24 @@ from scientisttwo.store import canonical
 
 from scientisttwo.research.scholarpeer.workflow import SCHEMAS as PEER_SCHEMAS
 from scientisttwo.research.paper import (
-    Attribution, Finding, MetaVerdict, SearchTerms, TableReading,
+    Attribution, Finding, MetaVerdict, ReferenceFinding, TableReading,
 )
 
 
 ROLE_SCHEMAS = {
-    "paper_query": [SearchTerms], "paper_rules": [Finding], "paper_attribution": [Attribution],
-    "paper_alignment": [Finding], "paper_meta": [MetaVerdict], "paper_tables": [TableReading],
+    "paper_rules": [Finding], "paper_attribution": [Attribution],
+    "paper_references": [ReferenceFinding], "paper_alignment": [Finding], "paper_meta": [MetaVerdict], "paper_tables": [TableReading],
     **{"peer_" + k: [v] for k, v in PEER_SCHEMAS.items()},
     "limitations": [LimitationAssessment], "verify_limitations": [LimitationAssessment],
     "seeds": [Seeds], "implement": [Candidate, ParentPatch], "critic": [CriticDecision],
     "engineer": [Candidate, ParentPatch], "evolve": [MethodChange], "refine": [MethodChange],
     "ablations": [ControlPlans], "ablation_critic": [Refinement], "draft": [Draft],
     "review": [LiveReview], "rebuttal": [SupplementaryPlans], "meta": [LiveMetaReview],
-    "initial_idea": [Hypothesis], "additional_idea": [Hypothesis],
+    "initial_idea": [Hypothesis, SeedProposal], "additional_idea": [Hypothesis, SeedProposal],
     "novelty_checker": [NoveltyAssessment, SeedNoveltyAssessment], "baseline_plan": [BaselinePlan],
     "baseline_coder": [Candidate], "baseline_engineer": [Candidate],
     "full_set_coder": [FullSetHandoff], "selection_review": [SelectionReview],
+    "full_set_engineer": [FullSetEngineering], "result_comparison": [ResultComparison],
     "ablation_planner": [AblationDesigns], "ablation_coder": [ParentPatch],
     "control_reviewer": [ControlReview], "method_disposition": [MethodDisposition],
     "initial_drafter": [ManuscriptRecord], "writing_critic": [WritingCriticReview],

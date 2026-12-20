@@ -13,7 +13,7 @@ RUN python -c 'import re,sys; assert re.fullmatch(r"(?:public[.]ecr[.]aws/docker
     && apt-get -o Acquire::Check-Valid-Until=false update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         texlive-latex-base texlive-latex-recommended texlive-latex-extra \
-        texlive-fonts-recommended texlive-science poppler-utils \
+        texlive-fonts-recommended texlive-science poppler-utils python3-matplotlib \
     && dpkg-query -W > /usr/local/share/scientisttwo-paperorchestra-packages.txt \
     && rm -rf /var/lib/apt/lists/*
 ENV PYTHONDONTWRITEBYTECODE=1 HOME=/tmp TEXMFVAR=/tmp/texmf-var TEXMFCONFIG=/tmp/texmf-config

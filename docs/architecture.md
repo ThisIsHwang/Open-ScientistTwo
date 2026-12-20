@@ -5,6 +5,13 @@ The shared `ResearchController` persists stage decisions before moving through
 limitation analysis, hypothesis search, experiments, refinement, writing, review,
 and final evaluation. Scripted and live agents use the same structured contracts.
 
+`live create` prepares the [ScientistTwo workflow](scientisttwo.md) from a
+native task and a research problem. The controller uses Codex max and defaults
+to OpenAlex and Semantic Scholar for discovery. Coding and inspection roles
+use a [restricted MCP workspace](scientisttwo.md#codex-workspace). The offline
+CPU demonstration runs scripted agents. Native adapter tests have a separate
+[`live-pilot native-create` entry point](benchmarks.md#check-a-native-adapter).
+
 ```text
 Task + frozen policy + source evidence
                  |
@@ -30,7 +37,10 @@ Task + frozen policy + source evidence
 The task adapter defines candidate-visible inputs, data partitions, metrics,
 controls, and promotion rules. Candidate source is data until the runner executes
 it inside a constrained container. Trusted scoring consumes observations and
-checks the declared protocol; candidate-reported scores do not decide promotion.
+checks the declared protocol. Subset screening uses the reproduced subset
+reference. Full-set promotion uses the paper's published value and any
+declared metric constraints. A relative limit such as `max_degradation`
+also requires a measured full-set baseline.
 Installed adapters and evaluator code are part of the trusted computing base.
 
 The store combines SQLite state with content-addressed artifacts. Operation
@@ -42,23 +52,25 @@ not automatically safe to replay.
 Development results can influence hypothesis selection and revisions. Final
 evaluation occurs after method freeze. The writer receives frozen development
 evidence, while final results enter a deterministic appendix after the adaptive
-loops. An audit can check artifact integrity, recompute scores, and re-execute
-selected development code; these checks do not prove that a scientific claim is
-novel or that every implementation matches its description.
+loops. The offline audit checks the committed observations, screens and
+submission against the stored evidence. Re-executing an evaluator and
+reproducing a training run are distinct checks. None establishes novelty.
 
 ## Writers and review
 
-The default canonical writer uses scripted responses for the offline example.
-The optional [PaperOrchestra integration](paperorchestra.md) executes the bundled,
-pinned upstream writing agents through bounded services. It binds the authoritative
-LaTeX and PDF to an evidence index, preserving the previous manuscript across
-revisions. Writing calls and PDF operations share campaign accounting.
+Live ScientistTwo campaigns use [PaperOrchestra](paperorchestra.md) to prepare
+the outline, verified references, figures, manuscript and compiled PDF. The
+integration binds the authoritative TeX and PDF to an evidence index. Internal
+writing reviews, figure generation and PDF operations share the campaign
+budget. The offline CPU example uses a scripted canonical writer by default.
 
-Reviewers may request supported supplementary experiments or revisions.
-Manuscript-only revisions are routed separately from method revisions. A method
-change must pass the applicable experiments and comparisons before downstream
-writing continues. Internal acceptance is an implementation state, not a
-scientific certification.
+After integrity checks, [ScholarPeer](scholarpeer.md) reviews the manuscript.
+A score below 8 can trigger up to two rebuttal and re-review cycles. The
+enhancer receives the original report and supplementary coverage, including
+requests that failed or could not run. The meta-reviewer can accept the paper
+or request one method refinement. A strictly improved method returns to
+ablation and drafting. An optional [held-out review](stanford.md) evaluates
+the frozen submission separately.
 
 ## Extension points
 
