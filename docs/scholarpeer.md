@@ -8,8 +8,7 @@ Its model calls use the repository's restricted Codex backend with
 ## Choose a search provider
 
 Set `search_provider` in the paper problem or standalone input before creating
-a run. The setting, submission date and other inputs are frozen. The code never
-switches providers if a service fails or credits run out.
+a run. The setting, submission date and other inputs are frozen. Each setting fixes which services may be used, including any fallback.
 
 | Value | Search sources | What you need |
 | --- | --- | --- |
@@ -17,6 +16,7 @@ switches providers if a service fails or credits run out.
 | `vertex_google` | [Vertex Google Search](https://docs.cloud.google.com/gemini/platform/models/tools/grounding/grounding-with-google-search) as in [ScholarPeer Appendix C](https://arxiv.org/pdf/2601.22638v2#page=15). The tool supplies candidate links. arXiv and official proceedings provide the text. | `VERTEX_API_KEY` for express mode, or `GOOGLE_CLOUD_PROJECT` with OAuth. |
 | `google_scholar` | Google Scholar via the dedicated [Serper](https://serper.dev/) `/scholar` endpoint. Scholar result order, arXiv abstracts where resolvable and dated scholarly snippets. | `SERPER_API_KEY` in the controller environment. Searches can consume credits. |
 | `google` | General Google Search via Serper `/search`, arXiv metadata and selected conference proceedings. Serper ranks the results. | `SERPER_API_KEY` |
+| `openalex_s2` | [OpenAlex](https://help.openalex.org/api/) and [Semantic Scholar](https://api.semanticscholar.org/api-docs/graph) first. Uses arXiv and Crossref only for a shortfall. | `OPENALEX_API_KEY` and `SEMANTIC_SCHOLAR_API_KEY` |
 | `public` | [arXiv](https://info.arxiv.org/help/api/tou.html) and [Crossref](https://www.crossref.org/documentation/retrieve-metadata/rest-api/access-and-authentication/) directly | No search key. Public rate limits apply. No calls to Google or Serper. |
 
 The optional `vertex_google` provider uses the Vertex `googleSearch` REST tool with `gemini-3.1-pro-preview`
@@ -35,6 +35,34 @@ A key-free search still uses the network. Codex usage and computing resources
 are separate. The model receives the manuscript and reviews. Only use material
 you have permission to process with these services. Model-generated search terms
 can reveal topics from a manuscript. Standalone ScholarPeer does not submit a PDF to an external reviewer.
+
+## OpenAlex and Semantic Scholar
+
+Choose `"search_provider": "openalex_s2"` in the paper problem or standalone
+review input. Set both keys in the controller environment through your secret
+manager. Keep them out of the input JSON and source tree. The usual opt-in for
+literature networking still applies. A live run can use API quota. Offline
+replay reads recorded responses without credentials.
+
+For each query, the controller requests OpenAlex and then Semantic Scholar,
+interleaves their ranked results and filters by publication date, identifier,
+normalized title and abstract availability. OpenAlex uses up to six topical
+terms. Semantic Scholar gets the longer query. A year without an exact date
+qualifies only when its entire year is inside the requested window. The
+indexes return current abstracts, which may have changed since publication.
+
+ScholarPeer tries up to three pages of the two indexes before requesting
+arXiv and Crossref for a shortfall. For optional lookups the target is two
+papers. During paper discovery the controller checks the first page of each
+index against the configured minimum and source cap. The search log records
+which services actually responded. An incomplete search limits novelty claims.
+
+Semantic Scholar requests, including retries, share a 1.05-second minimum
+start interval across controller processes using the same home directory.
+The lock in `~/.cache/scientisttwo/` stores a timestamp. Other applications
+and hosts using the same API key must share the provider's one-request-per-second
+allowance separately. OpenAlex receives its key as a request parameter and
+Semantic Scholar receives its key in a header. Stored request URLs omit both.
 
 ## Codex Desktop browser
 

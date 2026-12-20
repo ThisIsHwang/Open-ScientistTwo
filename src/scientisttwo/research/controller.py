@@ -1254,11 +1254,14 @@ class ResearchController(ResearchStages):
         self.research_deferrals = []
         try:
             if self.paper_mode:
-                from .literature import google_available
+                from .literature import require_search_credentials
                 if not self.allow_network_literature:
                     raise EvidenceUnavailable("ScientistTwo requires --allow-literature-network")
-                if self.config.workflow.paper.search_provider not in ("public", "browser") and not self.literature_transport and not google_available(self.config.workflow.paper.search_provider):
-                    raise EvidenceUnavailable("Configure Vertex AI credentials for vertex_google or SERPER_API_KEY for Serper")
+                if not self.literature_transport:
+                    try:
+                        require_search_credentials(self.config.workflow.paper.search_provider)
+                    except ValueError as error:
+                        raise EvidenceUnavailable(str(error)) from error
                 self.store.set("paper/protocol", self.store.put_json({
                     "paper": "arXiv:2609.19644v1", "mode": self.config.workflow.profile,
                     "model": self.config.model, "effort": self.config.provider.reasoning_effort,

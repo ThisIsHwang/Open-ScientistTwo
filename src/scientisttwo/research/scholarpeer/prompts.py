@@ -79,6 +79,12 @@ def search_scope(provider):
         )
     if provider == "google_scholar":
         return "Use Google Scholar results supplied by the controller. Snippets provide partial context only."
+    if provider == "openalex_s2":
+        return (
+            "Use only the supplied dated OpenAlex and Semantic Scholar abstracts, with arXiv "
+            "and Crossref fallback where indicated. The search is not exhaustive. "
+            "Choose distinct source IDs. Never repeat or invent a source to fill a list."
+        )
     if provider == "public":
         return "Use only the supplied arXiv and Crossref results for all search instructions. This configuration never uses Google."
     return "Use Google rankings and scholarly metadata supplied by the controller."

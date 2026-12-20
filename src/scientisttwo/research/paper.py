@@ -298,7 +298,10 @@ class PaperStages:
                 )
                 and any(
                     p.get("url", "").startswith(
-                        ("https://export.arxiv.org/api/query?", "https://api.crossref.org/works?")
+                        ("https://api.openalex.org/works?", "https://api.semanticscholar.org/graph/v1/paper/search?",
+                         "https://export.arxiv.org/api/query?", "https://api.crossref.org/works?")
+                        if self.config.workflow.paper.search_provider == "openalex_s2"
+                        else ("https://export.arxiv.org/api/query?", "https://api.crossref.org/works?")
                         if self.config.workflow.paper.search_provider in ("public", "browser")
                         else "https://google.serper.dev/scholar?"
                         if self.config.workflow.paper.search_provider == "google_scholar"

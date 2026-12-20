@@ -13,7 +13,7 @@ from ..models import Record
 
 
 PAPER_PROFILE = "scientisttwo-codex-max"
-SearchProvider = Literal["browser", "vertex_google", "google_scholar", "google", "public"]
+SearchProvider = Literal["browser", "vertex_google", "google_scholar", "google", "public", "openalex_s2"]
 DEFAULT_SEARCH: SearchProvider = "browser"
 
 

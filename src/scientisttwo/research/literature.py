@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 
 from pydantic import Field, model_validator
 
-from . import browser_search, vertex
+from . import browser_search, index_transport, vertex
 from ..models import Record
 from ..store import Store, canonical, digest
 
@@ -39,7 +39,7 @@ _ARXIV = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$"
 
 class LiteratureConfig(Record):
     schema_version: Literal["research-literature-v1"] = SCHEMA_VERSION
-    providers: list[Literal["local", "arxiv", "crossref", "google", "google_scholar", "vertex_google", "browser", "public"]] = ["local"]
+    providers: list[Literal["local", "arxiv", "crossref", "google", "google_scholar", "vertex_google", "browser", "public", "openalex_s2"]] = ["local"]
     max_results_per_provider: int = Field(default=4, ge=1, le=20)
     max_sources: int = Field(default=8, ge=1, le=40)
     max_requests: int = Field(default=16, ge=1, le=600)
@@ -55,8 +55,10 @@ class LiteratureConfig(Record):
 
     @model_validator(mode="after")
     def unique_providers(self):
-        if self.max_requests > 200 and self.providers not in (["browser"], ["vertex_google"], ["google"], ["google_scholar"], ["crossref"], ["public"]):
+        if self.max_requests > 200 and self.providers not in (["browser"], ["vertex_google"], ["google"], ["google_scholar"], ["crossref"], ["public"], ["openalex_s2"]):
             raise ValueError("Extended search budgets are reserved for the review workflow")
+        if "openalex_s2" in self.providers and self.providers != ["openalex_s2"]:
+            raise ValueError("Use openalex_s2 as a standalone provider")
         if "browser" in self.providers and self.providers != ["browser"]:
             raise ValueError("Desktop links must be a separate retrieval condition")
         if self.providers == ["browser"]:
@@ -90,7 +92,7 @@ class SourceRecord(Record):
     doi: str | None = None
     arxiv_id: str | None = None
     url: str | None = None
-    provider: Literal["local", "arxiv", "crossref", "google_scholar", "google", "vertex_google"]
+    provider: Literal["local", "arxiv", "crossref", "google_scholar", "google", "vertex_google", "openalex", "semantic_scholar"]
     scholarly: bool = False
     retrieved_at: str
     version: str | None = None
@@ -174,6 +176,12 @@ def _validate_url(url: str) -> None:
         or parsed.fragment
     ):
         raise ValueError("Only public HTTPS provider endpoints are permitted")
+    if url.partition("?")[0] in index_transport.KEYS:
+        allowed = {"search", "filter", "page", "per_page", "select"} if parsed.hostname == "api.openalex.org" else {"query", "year", "offset", "limit", "fields"}
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        if not params or not params.keys() <= allowed:
+            raise ValueError("Unexpected index request parameters")
+        return
     permitted = (
         url.startswith(vertex.SEARCH) or vertex.venue_url(url)
         or parsed.hostname == "google.serper.dev" and parsed.path in ("/search", "/scholar")
@@ -200,7 +208,17 @@ def google_available(provider="google") -> bool:
     return bool(os.environ.get("SERPER_API_KEY", "").strip())
 
 
+def require_search_credentials(provider):
+    if provider == "openalex_s2":
+        if not index_transport.configured():
+            raise ValueError("Configure OPENALEX_API_KEY and SEMANTIC_SCHOLAR_API_KEY")
+    elif provider not in ("public", "browser") and not google_available(provider):
+        raise ValueError("Configure Vertex AI credentials for vertex_google or SERPER_API_KEY for Serper.")
+
+
 def search_readiness(provider):
+    if provider == "openalex_s2":
+        return {"openalex_s2_configured": index_transport.configured()}
     if provider == "browser":
         return {"browser_skill": "scientisttwo-browser", "requires_desktop_links": True}
     if provider == "public":
@@ -215,6 +233,9 @@ def public_transport(url: str, *, timeout: float, max_bytes: int) -> HTTPRespons
     request = Request(
         url, headers={"User-Agent": "ScientistTwo-research/1.0", "Accept-Encoding": "identity"}
     )
+    secret = None
+    if url.partition("?")[0] in index_transport.KEYS:
+        request, secret = index_transport.make_request(url)
     if urlsplit(url).hostname == "google.serper.dev":
         # Only the logical query is cached. The search credential never appears
         # in a URL, model prompt, frozen configuration or HTTP error body.
@@ -232,13 +253,15 @@ def public_transport(url: str, *, timeout: float, max_bytes: int) -> HTTPRespons
     # Disable ambient proxies and authentication handlers; credentials are never forwarded.
     opener = build_opener(ProxyHandler({}), _NoRedirect())
     try:
-        with opener.open(request, timeout=timeout) as response:
+        with index_transport.rate_slot(url), opener.open(request, timeout=timeout) as response:
             length = response.headers.get("Content-Length")
             if length and (not length.isdigit() or int(length) > max_bytes):
                 raise RetrievalLimitError("Document exceeds byte limit")
             data = response.read(max_bytes + 1)
             if len(data) > max_bytes:
                 raise RetrievalLimitError("Document exceeds byte limit")
+            if secret and (secret.encode() in data or quote(secret, safe="").encode() in data):
+                raise RetrievalLimitError("Provider echoed its access key")
             return HTTPResponse(
                 response.status, data, {"content-type": response.headers.get("Content-Type", "")}
             )
@@ -820,13 +843,16 @@ def retrieve_literature(
     requests = _Requests(
         store, config, transport or public_transport, replay_only=replay_only, remaining=remaining
     )
-    sources = ([] if config.providers in (["browser"], ["vertex_google"], ["google"], ["google_scholar"], ["public"]) else
+    sources = ([] if config.providers in (["browser"], ["vertex_google"], ["google"], ["google_scholar"], ["public"], ["openalex_s2"]) else
                LocalLiteratureProvider(store, config, local_sources).search(query))
     providers = {"browser": browser_search.BrowserLiteratureProvider, "arxiv": ArxivLiteratureProvider, "crossref": CrossrefLiteratureProvider,
                  "google": GoogleLiteratureProvider, "vertex_google": GoogleLiteratureProvider}
     if "google_scholar" in config.providers:
         from .scholarpeer.scholar import ScholarLiteratureProvider
         providers["google_scholar"] = ScholarLiteratureProvider
+    if "openalex_s2" in config.providers:
+        from .scholarpeer.indexes import IndexedLiteratureProvider
+        providers["openalex_s2"] = IndexedLiteratureProvider
     if "public" in config.providers:
         from .scholarpeer.public import PublicLiteratureProvider
         providers["public"] = PublicLiteratureProvider

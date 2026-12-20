@@ -23,6 +23,8 @@ New paper campaigns and ScholarPeer reviews default to **Codex Desktop browser
 links**. The [scientisttwo-browser skill](.agents/skills/scientisttwo-browser/SKILL.md)
 finds the papers. The worker looks up only submitted arXiv IDs and DOIs.
 This path needs an active desktop session and no Vertex or Serper key.
+To search [OpenAlex and Semantic Scholar first](docs/scholarpeer.md#openalex-and-semantic-scholar),
+set `search_provider` to `openalex_s2` in the paper or review input.
 See [desktop setup and remote workers](docs/scholarpeer.md#codex-desktop-browser)
 and [other search providers](docs/scholarpeer.md#choose-a-search-provider).
 

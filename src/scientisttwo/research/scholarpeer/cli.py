@@ -13,7 +13,7 @@ from ...live.output_contracts import AgentOutputError
 from ...live.runtime import Budget, LiveBudgetExhausted
 from ..review_dispatch import dispatcher
 from ...store import IntegrityError, canonical, digest
-from ..literature import google_available
+from ..literature import require_search_credentials
 from ..reviews import validate_live_review_scale
 from .evaluation import TASK, Gains, Submission, judge
 from .prompts import BUNDLE_SHA256, SOURCE, templates
@@ -153,10 +153,10 @@ def run(
     if not isinstance(job, Gains):
         if not allow_literature_network:
             raise typer.BadParameter("Provide --allow-literature-network")
-        if job.search_provider not in ("public", "browser") and not google_available(job.search_provider):
-            raise typer.BadParameter(
-                "Configure Vertex AI credentials for vertex_google or SERPER_API_KEY for Serper."
-            )
+        try:
+            require_search_credentials(job.search_provider)
+        except ValueError as error:
+            raise typer.BadParameter(str(error)) from error
     if not model.strip():
         raise typer.BadParameter("Provide a Codex model")
     if output.exists() and (

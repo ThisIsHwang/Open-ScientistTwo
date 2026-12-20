@@ -178,7 +178,7 @@ class ScholarSearch:
         self.cutoff = date.fromisoformat(cutoff)
         self.replay = replay
         self.transport, self.remaining = transport, remaining
-        if provider not in ("browser", "public", "google", "google_scholar", "vertex_google"):
+        if provider not in ("browser", "public", "google", "google_scholar", "vertex_google", "openalex_s2"):
             raise ValueError("Unknown ScholarPeer search provider")
         self.provider = provider
         self.config = LiteratureConfig(
@@ -190,22 +190,24 @@ class ScholarSearch:
         )
         self.log = []
 
-    def _one(self, query, lower, page):
+    def _one(self, query, lower, page, *, fallback=False):
         if self.remaining:
             self.remaining()
         client = _Requests(
             self.store, self.config, self.transport or public_transport, replay_only=self.replay
         )
 
-        if self.provider in ("public", "google_scholar"):
-            if self.provider == "public":
+        if self.provider in ("openalex_s2", "public", "google_scholar"):
+            if self.provider == "openalex_s2" and not fallback:
+                from .indexes import index_results as retrieve
+            elif self.provider == "public" or fallback:
                 from .public import public_results as retrieve
             else:
                 from .scholar import scholar_results as retrieve
             papers = [entry for _, entry in retrieve(client, query, self.cutoff, lower, page)]
             self.log.append(
                 {
-                    "provider": self.provider,
+                    "provider": "public" if fallback else self.provider,
                     "query": query,
                     "page": page,
                     "requests": [r["key"] for r in client.receipts],
@@ -291,14 +293,19 @@ class ScholarSearch:
         found = {}
         target = minimum or 2
         seen = {normalize(title) for title in exclude}
-        for page in range(1, 4):
-            for query in dict.fromkeys(queries):
-                for record in self._one(query, lower, page):
-                    title = normalize(record["title"])
-                    if title and title not in seen:
-                        found[record["id"]] = record
-                        seen.add(title)
-                if page > 1 and len(found) >= target:
+        for fallback in ([False, True] if self.provider == "openalex_s2" else [False]):
+            for page in range(1, 4):
+                for query in dict.fromkeys(queries):
+                    for record in self._one(query, lower, page, fallback=fallback):
+                        title = normalize(record["title"])
+                        if title and title not in seen:
+                            if self.provider == "openalex_s2" and record["id"] in found:
+                                continue
+                            found[record["id"]] = record
+                            seen.add(title)
+                    if (page > 1 or fallback) and len(found) >= target:
+                        break
+                if len(found) >= target:
                     break
             if len(found) >= target:
                 break
