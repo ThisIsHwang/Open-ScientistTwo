@@ -41,6 +41,7 @@ def require(condition, message):
 def _verify_tool_calls(store, config):
     """Check every live specialist response, including rejected and corrected attempts."""
     from ..integrations.paperorchestra.controller_writer import verify_writer_tool_routes
+    from .codex_retry import successful_operation
     from .live_pilot import paper_dispatches
 
     bindings = paper_dispatches(store, config, completed=True)
@@ -57,7 +58,8 @@ def _verify_tool_calls(store, config):
         is_image = diagram.enabled(request["role"], request["inputs"])
         if not is_image and not paper_tools.enabled(request["role"], request["inputs"]):
             continue
-        ref = store.get("events/model/" + key + "/0")
+        operation = successful_operation(store, key, request, row["output_ref"])
+        ref = store.get("events/" + operation)
         require(ref, "missing tool events")
         events = store.json(ref)
         response = store.json(row["output_ref"])

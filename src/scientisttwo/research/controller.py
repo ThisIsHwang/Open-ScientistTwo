@@ -107,6 +107,8 @@ class ResearchController(ResearchStages):
                  allow_network_literature=False, literature_transport=None):
         self.store, self.config, self.adapter = store, config, adapter
         self.backend, self.runner = backend, runner
+        self.paper_attempts = (getattr(getattr(backend, "executor", None), "paper_attempts", None)
+                               if not backend.synthetic else None)
         self.budget = budget or Budget(store, config)
         self.research_enabled = config.engine_version == "research-v2"
         self.allow_network_literature = allow_network_literature
@@ -290,6 +292,8 @@ class ResearchController(ResearchStages):
         if request_guard is not None:
             request_guard(raw_request)
         raw_ref = self.store.put_json(raw_request, "agent-raw-request")
+        if self.paper_attempts and self.store.get("raw_request/" + key) not in (None, raw_ref):
+            raise IntegrityError("Local Codex raw request changed on resume")
         self.store.set("raw_request/" + key, raw_ref)
         inputs, changes = present_inputs(
             role,
@@ -304,6 +308,8 @@ class ResearchController(ResearchStages):
         )
         request = {**raw_request, "inputs": inputs}
         request_ref = self.store.put_json(request, "agent-request")
+        if self.paper_attempts and self.store.get("request/" + key) not in (None, request_ref):
+            raise IntegrityError("Local Codex request changed on resume")
         self.store.set("request/" + key, request_ref)
         proof = {
             "raw_request_ref": raw_ref,
@@ -336,13 +342,15 @@ class ResearchController(ResearchStages):
         proof["status"] = "pass"
         self.store.set("context/" + key, self.store.put_json(proof, "agent-context-proof"))
         cached = self.store.cached("live-agent/" + key, request)
-        if cached:
+        if cached and not self.paper_attempts:
             return schema.model_validate(AgentResult.model_validate(cached).payload)
-        if (key.startswith(("limitations/", "verify/", "seed/"))
+        if (not cached and key.startswith(("limitations/", "verify/", "seed/"))
                 and self.paper_mode and self.config.workflow.novelty_attempts is None):
             # Rejections and contract corrections can consume the initial pool
             # estimate. Protect closing work again before each new dispatch.
             self.admit_block("dispatch/" + key, model_calls=1)
+        if self.paper_attempts:
+            return self.paper_attempts.invoke(self, key, request, schema)
         for attempt in range(self.config.model_retries + 1):
             operation = f"model/{key}/{attempt}"
             prior = self.budget.reserve(operation, "model", request)

@@ -64,6 +64,28 @@ threshold up to 60,000,000 tokens. The queue relay still caps the threshold at
 allow for the writing and review stages. A completed call can cross the
 threshold. Resuming preserves the original budget and the tokens already used.
 
+### Local Codex retries
+
+New direct local ScientistTwo runs allow an initial call and up to three
+automatic retries per identical model request. Each attempt consumes one
+call and its reported input and output tokens, including failed attempts.
+The original campaign deadline and per-call timeout apply throughout.
+Budget for these attempts when choosing limits.
+
+Recovery requires a zero CLI exit status, exactly one completed turn, known
+usage and a top-level error event that forces the relay to discard the
+response. The controller stops on
+unknown charges, incomplete or truncated output, timeouts, explicit refusals,
+authentication and quota errors, forbidden tool activity, or validation failures.
+The generic `model_retries` field stays at zero. API providers, remote queues,
+pilots, scripted runs and previously frozen implementations keep their own policies.
+
+Attempts use `model/<request>/0` through `model/<request>/3` in
+`live_operations`. Each has a separate claim, dispatch and response in
+`model-ledger`. Resume checks the request, schema, attached images, executable
+identity and prior receipts before retrying. It reuses a committed success
+and never resets the allowance. Tool audits follow the successful attempt.
+
 Explicitly authorize live model use and literature access when launching.
 
 ```sh

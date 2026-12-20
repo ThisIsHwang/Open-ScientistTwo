@@ -9,7 +9,7 @@ import typer
 from ..backends import CodexBackend
 from ..research.live_pilot_cli import app as pilot_app
 from ..process import run_process
-from ..store import Store
+from ..store import Store, canonical
 from .adapters import implementation_identity, load_development
 from .controller import LiveController
 from .models import DevelopmentSpec, LiveSpec
@@ -388,6 +388,10 @@ def execute(config, output, allow_live, allow_literature_network=False, *, execu
         )
     if config.provider.kind != "codex" and config.engine_version != "research-v2":
         raise ValueError("API providers require research-v2; legacy campaigns remain Codex-only")
+    if config.workflow.profile == PAPER_PROFILE:
+        # The checkpoint JSON orders nested settings by key. Use that same
+        # order on the first run so str(adapter.context()) replays exactly.
+        config = LiveSpec.model_validate_json(canonical(config))
     output = output.resolve()
     for path in (
         config.native.repository,

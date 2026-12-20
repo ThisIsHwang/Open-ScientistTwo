@@ -13,6 +13,7 @@ import pytest
 from scientisttwo.backends import BackendError, CodexBackend, structured_schema
 from scientisttwo.live.models import Candidate
 from scientisttwo.live.parent_edits import ParentPatch
+from scientisttwo.live.runtime import Budget
 from scientisttwo.process import ProcessResult
 from scientisttwo.research import paper_tools as tools
 from scientisttwo.research.contracts import FullSetEngineering, PaperScalingHandoff
@@ -192,6 +193,9 @@ def test_real_mcp_server_and_local_dispatch(tmp_path):
         store.set("live_deadline", direct.policy.expires_at)
         store.set("live_pilot_model_accounting", store.put_json(direct.accounting()))
         store.set("request/test", store.put_json(request))
+        budget = Budget(store, config)
+        budget.reserve("model/test/0", "model", request)
+        budget.finish("model/test/0", "success", result, 0.1, 34)
         store.cache("live-agent/test", request, result)
         store.set("events/model/test/0", store.put_json(backend.events))
         assert _verify_tool_calls(store, config) == 1

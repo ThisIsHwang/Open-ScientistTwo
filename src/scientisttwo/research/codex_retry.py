@@ -1,0 +1,353 @@
+"""Bounded, accounted transport recovery for direct local ScientistTwo runs."""
+
+import re
+import time
+
+from ..backends import (
+    BackendError, STRUCTURED_CODEC_VERSION, STRUCTURED_WIRE_CONTRACT_KEY, StructuredOutputCodec,
+    jsonl_lines, strict_json_loads,
+)
+from ..live.runtime import AmbiguousCall
+from ..models import AgentResult
+from ..store import IntegrityError, canonical, digest
+from ..studies import media_relay as relay
+from .policy import PAPER_PROFILE
+
+
+MAX_RETRIES = 3
+# The ordinary classifier intentionally emits only broad categories. Explicit
+# refusals must win even when a network error appears in the same event stream.
+_DENIED = re.compile(
+    r"authenticat|authori[sz]ation|unauthori[sz]ed|forbidden|permission|access.denied|sign.in|log.in|"
+    r"api.key|quota|usage.limit|rate.limit|billing|credits?|capacity.limit|limit.reached|"
+    r"policy|safety|refus|content.filter|moderat|guardrail|disallowed|not.allowed|"
+    r"validat|invalid|schema|sandbox|tool.denied|configuration|unsupported|"
+    r"context.(length|window)|token.limit|certificate|\b(?:400|401|402|403|413|422|429)\b",
+    re.I,
+)
+
+
+def enabled(store, config):
+    """The source fingerprint freezes this policy. Never upgrade prior epochs."""
+    return (
+        config.workflow.profile == PAPER_PROFILE
+        and "research/codex_retry.py" in config.implementation
+        and config.workflow.version == 2 and config.provider.kind == "codex"
+        and config.mode == "research" and config.engine_version == "research-v2"
+        and config.development.adapter != "bundled-pilot"
+        and not any(store.get(name) for name in (
+            "inherited_model_accounting_ref", "contract_repair_manifest_ref",
+            "live_pilot_options_ref", "seed_prefix_ref", "study_plan_ref",
+            "study_compute_budget", "native_binding_recovery_manifest_ref",
+        ))
+    )
+
+
+def transient_event(raw, diagnostic, *, tools, output, directory, schema):
+    """Classify before redaction. Never persist free text from a failed CLI.
+
+    A successful CLI with a top-level error can still report one completed
+    turn. Discard its answer. Inspect even events *after* the first error for
+    forbidden activity, since the normal relay rejects the stream immediately.
+    """
+    diagnostic = strict_json_loads(diagnostic)
+    if (not set(diagnostic["diagnostic_categories"]) <= {"network", "unknown"}
+            or _DENIED.search(raw.stderr)):
+        return None
+    clean = []
+    for line in jsonl_lines(raw.stdout):
+        event = strict_json_loads(line)
+        kind, item = event["type"], event.get("item", {})
+        if kind == "error" or (isinstance(item, dict) and item.get("type") == "error"):
+            if _DENIED.search(str(event)):
+                return None
+        if kind == "error":
+            if "item" in event:
+                return None
+            continue
+        clean.append(line)
+    safe, problem = relay.safe_events("\n".join(clean), paper_tools_enabled=tools)
+    if problem or relay.usage_tokens(safe) is None:
+        return None
+    # An error event must not hide a malformed structured answer or a forged
+    # tool submission. No answer from a failed stream is ever delivered.
+    if output and output.strip():
+        try:
+            if tools:
+                from .paper_tools import resolve
+                output, _ = resolve(directory, output, safe)
+            StructuredOutputCodec(schema).decode_json(output)
+        except (OSError, ValueError, TypeError):
+            return None
+    usage = next(event["usage"] for event in map(strict_json_loads, jsonl_lines(safe))
+                 if event["type"] == "turn.completed")
+    return {"kind": "completed_cli_error", "usage": usage}
+
+
+def _require(condition, message):
+    if not condition:
+        raise IntegrityError("Local Codex attempt: " + message)
+
+
+def _identifier(policy, operation):
+    # Never derive the ID from the prompt, time or generated data. A different
+    # input must collide with the original claim rather than buy a new one.
+    return digest(canonical([policy.run_id, operation]))[:32]
+
+
+def _wire_identity(wire, executable):
+    return digest(canonical({
+        "prompt": wire["prompt"], "schema": wire["schema"], "model": wire["model"],
+        "media": [part["sha256"] for part in wire["media"]], "executable": executable,
+    }))
+
+
+def _tokens(usage):
+    return sum(usage[name] for name in ("input_tokens", "output_tokens"))
+
+
+def _retryable(dispatch, process):
+    info = dispatch.get("cli_diagnostics") or {}
+    marker = info.get("paper_transient")
+    if not marker:
+        return False
+    raw, log = info["original_process"], info["jsonl"]
+    usage = marker["usage"]
+    diagnostic = strict_json_loads(process["stderr"])
+    _require(
+        marker["kind"] == "completed_cli_error" and raw["code"] == 0
+        and not any(raw[k] or process[k] for k in ("timed_out", "stdout_truncated", "stderr_truncated"))
+        and not raw["limit_exceeded"] and process["limit_exceeded"] == relay.FAILED_EVENT
+        and process["code"] == 125 and not process["stdout"]
+        and log["usage_error"] is None and log["completed_count"] == 1
+        and log["event_counts"].get("error", 0) > 0 and not log["event_counts"].get("turn.failed")
+        and log["event_counts"].get("turn.completed") == 1
+        and set(diagnostic["diagnostic_categories"]) <= {"network", "unknown"}
+        and all(type(usage.get(k)) is int and usage[k] >= 0 for k in ("input_tokens", "output_tokens"))
+        and dispatch["observed_tokens"] == _tokens(usage),
+        "inconsistent completed-error receipt",
+    )
+    return True
+
+
+def _wire_binding(request, wire, *, before_dispatch=False):
+    # The wire schema's required arrays preserve Pydantic field order. Loading
+    # canonical JSON sorts object keys, so compiling a stored domain schema
+    # again can change those arrays. Verify the actual pair as sent instead.
+    if before_dispatch:
+        compiled = StructuredOutputCodec(request["schema"])
+        _require(compiled.wire_schema == wire["schema"], "changed wire schema before dispatch")
+    identity = digest(canonical({"version": STRUCTURED_CODEC_VERSION,
+                                 "domain_schema": request["schema"], "wire_schema": wire["schema"]}))
+    inputs = strict_json_loads(wire["prompt"])["inputs"]
+    contract = inputs.pop(STRUCTURED_WIRE_CONTRACT_KEY)
+    _require(wire["role"] == request["role"] and contract["version"] == STRUCTURED_CODEC_VERSION
+             and contract["codec_identity"] == identity and canonical(inputs) == canonical(request["inputs"]),
+             "prompt or schema mismatch")
+    return {"codec_identity": identity, "domain_schema_sha256": digest(canonical(request["schema"])),
+            "wire_schema_sha256": digest(canonical(wire["schema"]))}
+
+
+def _proof(policy, operation, request, claim, dispatch, response):
+    wire = claim["request"]
+    identity = relay.validate_request(wire, policy, paper_harness=True)
+    process, output = relay.validate_response(response, wire)
+    _require(
+        wire["request_id"] == _identifier(policy, operation)
+        and claim["status"] == "dispatch_claimed" and claim["request_sha256"] == identity
+        and dispatch["request_sha256"] == identity and dispatch["status"] == "completed"
+        and dispatch["synthetic"] is False and dispatch["model"] == request["model"] == policy.model
+        and dispatch["source_sha256"] == policy.source_sha256 and dispatch["relay_sha256"] == policy.relay_sha256
+        and dispatch["returncode"] == process["code"] and dispatch["timed_out"] == process["timed_out"]
+        and wire["created_at"] <= claim["claimed_at"] <= dispatch["started_at"] <= wire["deadline"]
+        and dispatch["started_at"] <= dispatch["completed_at"],
+        "unbound dispatch or completion",
+    )
+    known = dispatch["usage_status"] == "known"
+    tokens = dispatch["observed_tokens"]
+    _require((known and type(tokens) is int and tokens >= 0) or
+             (dispatch["usage_status"] == "unknown" and tokens is None), "invalid usage")
+    return {
+        "operation": operation, "request_id": wire["request_id"], "request_sha256": identity,
+        "codec": _wire_binding(request, wire),
+        "wire": _wire_identity(wire, claim["local_executable_sha256"]),
+        "claim_sha256": digest(canonical(claim)), "dispatch_sha256": digest(canonical(dispatch)),
+        "response_sha256": digest(canonical(response)),
+        "prompt_sha256": digest(wire["prompt"].encode()), "output_sha256": response["response_sha256"],
+        "cli_success": process["code"] == 0 and not process["timed_out"] and output is not None,
+        "observed_tokens": tokens, "retryable": known and _retryable(dispatch, process),
+    }
+
+
+def _attempt_rows(store, key):
+    prefix = "model/" + key + "/"
+    rows = list(store.db.execute(
+        "SELECT * FROM live_operations WHERE substr(key,1,?)=? AND instr(substr(key,?),'/')=0 ORDER BY rowid",
+        (len(prefix), prefix, len(prefix) + 1)))
+    for number, row in enumerate(rows):
+        _require(number <= MAX_RETRIES and row["key"] == prefix + str(number)
+                 and row["kind"] == "model", "attempts are missing, reordered or exceed the retry limit")
+        if row["status"] == "running" or not row["result_ref"]:
+            raise AmbiguousCall("Uncommitted local Codex attempt: " + row["key"])
+        _require(row["status"] == "failed" or
+                 (row["status"] == "success" and number == len(rows) - 1),
+                 "unexpected operation after success")
+    return rows
+
+
+def _check_rows(store, request, rows, *, output_ref=None):
+    previous = None
+    for row in rows:
+        operation = row["key"]
+        proof = store.cached("paper-dispatch/" + operation, request)
+        _require(proof and proof["operation"] == operation and row["request_hash"] == digest(canonical(request))
+                 and row["tokens"] == proof["observed_tokens"], "missing evidence or inconsistent model cost")
+        _require(previous is None or (previous["retryable"] and previous["wire"] == proof["wire"]),
+                 "unauthorized retry or changed wire request")
+        result = store.json(row["result_ref"])
+        if row["status"] == "success":
+            events = store.json(store.get("events/" + operation))
+            _require(isinstance(events, list) and events and isinstance(events[-1], dict),
+                     "missing successful Codex events")
+            codec = events[-1]
+            _require(proof["cli_success"] and not proof["retryable"]
+                     and (output_ref is None or row["result_ref"] == output_ref)
+                     and result["synthetic"] is False and result["model"] == request["model"]
+                     and result["backend"] == "codex" and _tokens(result["usage"]) == row["tokens"]
+                     and codec.get("type") == "scientisttwo.structured_output_codec"
+                     and codec.get("origin") == "local_backend"
+                     and all(codec.get(k) == v for k, v in proof["codec"].items())
+                     and codec["prompt_sha256"] == proof["prompt_sha256"]
+                     and codec["wire_output_sha256"] == proof["output_sha256"]
+                     and codec["validated_payload_sha256"] == digest(canonical(result["payload"])),
+                     "successful receipt does not match model output")
+        else:
+            _require(result.get("dispatch_id") == proof["request_id"] and result.get("usage_known") is True
+                     and result.get("observed_tokens") == row["tokens"]
+                     and result.get("retryable") is proof["retryable"], "inconsistent failure accounting")
+        previous = proof
+    if output_ref is not None:
+        _require(rows and rows[-1]["status"] == "success", "no successful receipt for cached output")
+    return previous
+
+
+def successful_operation(store, key, request, output_ref):
+    rows = _attempt_rows(store, key)
+    _require(rows and rows[-1]["status"] == "success" and rows[-1]["result_ref"] == output_ref
+             and rows[-1]["request_hash"] == digest(canonical(request)), "missing matching success")
+    if len(rows) > 1:
+        _check_rows(store, request, rows, output_ref=output_ref)
+    return rows[-1]["key"]
+
+
+def reconcile(store, policy, *, completed):
+    """Map every physical dispatch to one exact controller operation, including failures."""
+    expected = {}
+    operations = {row[0] for row in store.db.execute("SELECT key FROM live_operations WHERE kind='model'")}
+    logical = {name.removeprefix("model/").rsplit("/", 1)[0] for name in operations}
+    calls = {row["key"].removeprefix("live-agent/"): row for row in store.db.execute(
+        "SELECT * FROM calls WHERE key LIKE 'live-agent/%'")}
+    _require(calls.keys() <= logical, "cached response without a model operation")
+    for key in logical:
+        request = store.json(store.get("request/" + key))
+        rows = _attempt_rows(store, key)
+        call = calls.get(key)
+        if call:
+            _require(call["input_hash"] == digest(canonical(request)), "cached request changed")
+        _check_rows(store, request, rows, output_ref=call["output_ref"] if call else None)
+        if completed:
+            _require(call, "unresolved model invocation")
+        for row in rows:
+            op = row["key"]
+            expected[_identifier(policy, op)] = op
+    links = {row[0].removeprefix("paper-dispatch/") for row in store.db.execute(
+        "SELECT key FROM calls WHERE key LIKE 'paper-dispatch/%'")}
+    _require(links == set(expected.values()) == operations, "dispatch inventory changed")
+    return expected
+
+
+def reconcile_dispatch(store, policy, expected, claim, dispatch, response):
+    operation = expected.pop(claim["request"]["request_id"], None)
+    _require(operation, "unmatched physical dispatch")
+    key = operation.removeprefix("model/").rsplit("/", 1)[0]
+    request = store.json(store.get("request/" + key))
+    _require(store.cached("paper-dispatch/" + operation, request)
+             == _proof(policy, operation, request, claim, dispatch, response), "changed ledger receipt")
+
+
+class LocalPaperAttempts:
+    """One synchronous controller thread, even when a writer attaches staged images."""
+
+    def __init__(self, store, service):
+        self.store, self.service = store, service
+        self.active = None
+
+    def serve(self, wire):
+        _require(self.active is not None, "missing controller reservation")
+        operation, request, previous = self.active
+        _wire_binding(request, wire, before_dispatch=True)
+        wire["request_id"] = _identifier(self.service.policy, operation)
+        if previous:
+            _require(previous["wire"] == _wire_identity(wire, self.service.executable_sha256),
+                     "retry changed the prompt, schema, executable or attachments")
+        folder = self.service.claims / wire["request_id"]
+        _require(not folder.exists(), "attempt already claimed")
+        response = self.service.serve(wire)
+        if not folder.exists():  # Request expired before service dispatch.
+            raise AmbiguousCall("No committed dispatch for local Codex attempt")
+        claim = relay.read_json(folder / "claim.json", relay.REQUEST_LIMIT + 4096)
+        dispatch = relay.read_json(folder / "dispatch.json", 16384)
+        saved = relay.read_json(folder / "response.json", relay.RESPONSE_LIMIT)
+        _require(response == saved and wire == claim["request"], "changed local dispatch")
+        proof = _proof(self.service.policy, operation, request, claim, dispatch, saved)
+        _require(self.store.cache("paper-dispatch/" + operation, request, proof) == proof,
+                 "attempt already bound to another dispatch")
+        return response
+
+    def invoke(self, controller, key, request, schema):
+        store, budget = self.store, controller.budget
+        call_key = "live-agent/" + key
+        rows = _attempt_rows(store, key)
+        call = store.db.execute("SELECT * FROM calls WHERE key=?", (call_key,)).fetchone()
+        previous = _check_rows(store, request, rows, output_ref=call["output_ref"] if call else None)
+        if rows and rows[-1]["status"] == "success":
+            result = store.json(rows[-1]["result_ref"])
+            _require(store.cache(call_key, request, result) == result, "cached output changed")
+            return schema.model_validate(AgentResult.model_validate(result).payload)
+        if previous and not previous["retryable"]:
+            raise BackendError("Local Codex failure is not eligible for automatic retry: " + key)
+        for ordinal in range(len(rows), MAX_RETRIES + 1):
+            operation = f"model/{key}/{ordinal}"
+            if ordinal and store.get("research-admission/dispatch/" + key):
+                controller.admit_block("retry-dispatch/" + operation, model_calls=1)
+            _require(not budget.reserve(operation, "model", request), "duplicate model reservation")
+            controller.backend.timeout = min(controller.config.call_seconds, budget.remaining())
+            started = time.monotonic()
+            _require(self.active is None, "nested model attempt")
+            self.active = (operation, request, previous)
+            try:
+                result = controller.backend.invoke(request["role"], request["inputs"], schema)
+                parsed = schema.model_validate(result.payload)
+            except (BackendError, ValueError, OSError) as error:
+                proof = store.cached("paper-dispatch/" + operation, request)
+                tokens = proof["observed_tokens"] if proof else None
+                retryable = bool(proof and proof["retryable"] and isinstance(error, BackendError))
+                failure = {"error": str(error), "usage_known": tokens is not None, "observed_tokens": tokens,
+                           "dispatch_id": proof["request_id"] if proof else None, "retryable": retryable}
+                budget.finish(operation, "failed", failure, time.monotonic() - started, tokens or 0)
+                store.event(operation + "/failure", store.get("live_state", {}).get("stage", "created"), str(error))
+                if not retryable:
+                    raise
+                previous = proof
+                continue
+            finally:
+                self.active = None
+            proof = store.cached("paper-dispatch/" + operation, request)
+            _require(proof and proof["cli_success"] and not proof["retryable"]
+                     and not result.synthetic and result.model == controller.config.model
+                     and _tokens(result.usage) == proof["observed_tokens"], "unexpected result provenance or usage")
+            store.set("events/" + operation, store.put_json(controller.backend.events, "model-events"))
+            budget.finish(operation, "success", result, time.monotonic() - started, proof["observed_tokens"])
+            store.cache(call_key, request, result)
+            return parsed
+        raise BackendError("Local Codex retry limit exhausted: " + key)

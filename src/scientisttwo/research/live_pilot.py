@@ -25,7 +25,7 @@ from ..store import IntegrityError, canonical, digest, file_digest
 from ..studies import media_relay as relay
 from .literature import LiteratureConfig, SourceRecord
 from .policy import LOCAL_PAPER_MAX_TOKENS, PAPER_PROFILE, ResearchPolicy
-from . import paper_tools
+from . import codex_retry, paper_tools
 from ..providers.config import ModelProvider
 
 
@@ -120,6 +120,8 @@ def paper_dispatches(store, config, *, completed=False):
                 raise IntegrityError("Changed paper dispatch identity")
             dispatch = relay.read_json(folder / "dispatch.json", 16384)
             response = relay.read_json(folder / "response.json", relay.RESPONSE_LIMIT)
+            if expected is not None:
+                codex_retry.reconcile_dispatch(store, policy, expected, claim, dispatch, response)
             from . import diagram
             req = claim["request"]
             if diagram.enabled(req["role"], json.loads(req["prompt"])["inputs"]):
@@ -141,7 +143,11 @@ def paper_dispatches(store, config, *, completed=False):
                 or policy.call_seconds != config.call_seconds
                 or policy.token_stop_threshold != config.token_stop_threshold):
             raise IntegrityError("Paper ledger does not match the frozen policy")
+        expected = (codex_retry.reconcile(store, policy, completed=completed)
+                    if codex_retry.enabled(store, config) else None)
         totals = _validated_dispatches(records(), policy, paper_harness=True, tool_bindings=bindings)
+        if expected:
+            raise IntegrityError("Missing physical Codex dispatches")
         if completed:
             summary = store.json(store.get("live_pilot_model_accounting"))
             if (canonical(summary["policy"]) != canonical(asdict(policy))
@@ -344,6 +350,9 @@ class DirectPilotExecutor:
         self.service = relay.LocalService(Path(root), self.policy, executable=command,
                                           executor=executor, allow_live=True,
                                           paper_harness=self.paper_harness)
+        self.paper_attempts = (codex_retry.LocalPaperAttempts(accounting_store, self.service)
+                               if accounting_store is not None and codex_retry.enabled(accounting_store, config)
+                               else None)
 
     def __call__(self, argv, timeout, *, stdin=None):
         if self.accounting_store is not None:
@@ -377,7 +386,7 @@ class DirectPilotExecutor:
                    "model": self.policy.model, "role": role, "created_at": now,
                    "deadline": deadline, "timeout": timeout, "prompt": stdin, "schema": schema,
                    "source_sha256": self.policy.source_sha256, "media": media}
-        response = self.service.serve(request)
+        response = (self.paper_attempts or self.service).serve(request)
         process, output = relay.validate_response(response, request)
         if output is not None:
             with (directory / "response.json").open("x") as stream:
@@ -453,6 +462,7 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
         return state
     if config.workflow.profile == PAPER_PROFILE and (
         (store.root / "model-ledger").exists() or store.get("live_pilot_model_accounting")
+        or store.db.execute("SELECT 1 FROM calls WHERE key LIKE 'paper-dispatch/%' LIMIT 1").fetchone()
     ):
         paper_dispatches(store, config)
     if config.provider.kind != "codex":

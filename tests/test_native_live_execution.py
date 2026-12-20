@@ -162,3 +162,32 @@ def test_legacy_native_execution_preserves_its_existing_backend(tmp_path, monkey
         "run": lambda self: {"status": "complete", "outcome": "no_improvement"}})())
     cli.execute(config, tmp_path / "campaign", True)
     assert len(called) == 1 and called[0]["allow_live"] is True
+
+
+def test_paper_run_and_resume_present_identical_nested_adapter_settings(tmp_path, monkeypatch):
+    from scientisttwo.research.policy import profile_updates
+    from test_scientisttwo_v1 import PROBLEM
+
+    spec = native_config(tmp_path).model_dump()
+    changes = profile_updates(problem=PROBLEM.model_copy(update={"metric": "process_seconds"}))
+    workflow = changes.pop("workflow").model_dump()
+    workflow.update(writer_backend="paperorchestra", compiler_image="sha256:" + "1" * 64)
+    spec["development"]["settings"] = {"z": {"two": 2, "one": 1}, "a": ["z", "a"]}
+    config = LiveSpec.model_validate({**spec, **changes, "workflow": workflow})
+    manifest, output = tmp_path / "paper.json", tmp_path / "paper-run"
+    manifest.write_text(config.model_dump_json())
+    presented = []
+
+    def record(native, development):
+        presented.append(str(development.settings))
+        raise RuntimeError("adapter captured before any model dispatch")
+
+    monkeypatch.setattr(cli, "load_development", record)
+    with pytest.raises(RuntimeError, match="adapter captured"):
+        cli.run(manifest, output, allow_live=True)
+    with closing(Store(output)) as store:
+        store.set("live_spec_ref", store.put_json(config))
+    with pytest.raises(RuntimeError, match="adapter captured"):
+        cli.resume(output, allow_live=True)
+    assert len(presented) == 2 and presented[0] == presented[1]
+    assert "['z', 'a']" in presented[0]

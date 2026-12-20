@@ -46,6 +46,7 @@ RESPONSE_LIMIT = 24 * 1024 * 1024
 SCHEMA_LIMIT = 512 * 1024
 PROMPT_LIMIT = 1_200_000
 OUTPUT_LIMIT = 4 * 1024 * 1024
+FAILED_EVENT = "Codex reported a failed event; raw output retained only by hash"
 REQUEST_KEYS = {"schema_version", "request_id", "policy_sha256", "run_id", "model", "role",
                 "created_at", "deadline", "timeout", "prompt", "schema", "source_sha256", "media"}
 MEDIA_BYTES = 20_000_000
@@ -600,6 +601,14 @@ class LocalService:
                         except (OSError, ValueError, TypeError):
                             event_error = "Missing or invalid ScientistTwo tool receipt"
                     if event_error:
+                        if (self.paper_harness and not self.synthetic and event_error == FAILED_EVENT
+                                and usage_status == "known" and not output_path.is_symlink()
+                                and result["limit_exceeded"] is None):
+                            from ..research.codex_retry import transient_event
+                            marker = transient_event(raw, result["stderr"], tools=use_tools, output=output,
+                                                     directory=directory, schema=request["schema"])
+                            if marker:
+                                cli_diagnostics["paper_transient"] = marker
                         result.update(code=125, limit_exceeded=event_error)
                         output = None
                 if usage_status == "unknown":
@@ -608,6 +617,8 @@ class LocalService:
         result["seconds"] = time.time() - started
         if time.time() >= request["deadline"]:
             result.update(code=124, timed_out=True)
+            if cli_diagnostics:
+                cli_diagnostics.pop("paper_transient", None)
         response = response_envelope(request, result, output)
         if len(canonical(response)) > RESPONSE_LIMIT:
             result.update(code=125, stdout="", limit_exceeded="Serialized relay response exceeded its byte bound")
@@ -756,7 +767,7 @@ def safe_events(stdout, *, paper_tools_enabled=False):
             return "", "Malformed Codex JSONL; raw output retained only by hash"
         if (not isinstance(event, dict) or not isinstance(event.get("type"), str)
                 or event.get("type") in {"turn.failed", "error"}):
-            return "", "Codex reported a failed event; raw output retained only by hash"
+            return "", FAILED_EVENT
         kind = event.get("type", "")
         item = event.get("item", {})
         item_type = item.get("type") if isinstance(item, dict) else None

@@ -561,6 +561,7 @@ def _seal_attempt(store, output):
 
 def failed_writer_receipts(store, key):
     """A discarded initial draft can still contain paid diagram and code-generation calls."""
+    from ...research.codex_retry import successful_operation
     records = []
     probes = "paperorchestra/" + key + "/pdf/"
     for row in store.db.execute(
@@ -576,12 +577,21 @@ def failed_writer_receipts(store, key):
             "SELECT * FROM live_operations WHERE substr(key,1,?)=? ORDER BY key", (len(prefix), prefix)):
         if row["status"] == "running" or not row["result_ref"]:
             raise AmbiguousCall("Unknown writer completion cannot authorize a fresh attempt")
-        name = row["key"].removeprefix("model/").removesuffix("/0")
+        name = row["key"].removeprefix("model/").rsplit("/", 1)[0]
         request_ref = store.get("request/" + name)
         inventory_ref = store.get("paperorchestra-evidence-inventory/" + name)
-        if row["status"] != "success" or not request_ref or not inventory_ref:
+        if not request_ref or not inventory_ref:
             raise IntegrityError("Unconfirmed writer operation cannot authorize a fresh attempt")
         request, proof = store.json(request_ref), store.json(inventory_ref)
+        if row["status"] != "success":
+            # A transport failure is only recoverable within this same logical
+            # call. It cannot itself authorize a fresh whole-manuscript attempt.
+            accepted = store.db.execute("SELECT output_ref FROM calls WHERE key=?",
+                                        ("live-agent/" + name,)).fetchone()
+            if not accepted:
+                raise IntegrityError("Unconfirmed writer operation cannot authorize a fresh attempt")
+            successful_operation(store, name, request, accepted["output_ref"])
+            continue
         sent = request["inputs"]
         if (row["request_hash"] != digest(canonical(request))
                 or store.cached("live-agent/" + name, request) != store.json(row["result_ref"])
