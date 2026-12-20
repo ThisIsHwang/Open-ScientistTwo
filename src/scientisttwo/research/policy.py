@@ -13,6 +13,7 @@ from ..models import Record
 
 
 PAPER_PROFILE = "scientisttwo-codex-max"
+LOCAL_PAPER_MAX_TOKENS = 60_000_000
 SearchProvider = Literal["browser", "vertex_google", "google_scholar", "google", "public", "openalex_s2"]
 DEFAULT_SEARCH: SearchProvider = "openalex_s2"
 

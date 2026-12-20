@@ -25,7 +25,7 @@ import stat
 import tempfile
 import time
 import uuid
-from typing import TypedDict
+from typing import ClassVar, TypedDict
 
 from ..backends import jsonl_lines, strict_json_loads
 from ..providers.config import CODEX_REASONING_CONFIG, REASONING_EFFORT
@@ -208,6 +208,7 @@ def _stage_request_media(paths, directory):
 
 @dataclass(frozen=True)
 class RelayPolicy:
+    MAX_TOKEN_THRESHOLD: ClassVar[int] = 10_000_000
     run_id: str
     expires_at: float
     model: str
@@ -231,7 +232,7 @@ class RelayPolicy:
                 or not 1 <= self.max_calls <= 1000
                 or not isinstance(self.token_stop_threshold, int)
                 or isinstance(self.token_stop_threshold, bool)
-                or not 1 <= self.token_stop_threshold <= 10_000_000
+                or not 1 <= self.token_stop_threshold <= self.MAX_TOKEN_THRESHOLD
                 or not _finite(self.call_seconds) or not 0 < self.call_seconds <= 1800):
             raise RelayError("Invalid explicitly bounded live relay policy")
 

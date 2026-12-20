@@ -201,3 +201,24 @@ def test_unpinned_worker_image_and_network_literature_are_rejected(tmp_path):
         create_pilot_campaign(Store(tmp_path), TaskSpec(), Profile(), live_options=options())
     with pytest.raises(ValueError, match="frozen local"):
         options(workflow=ResearchPolicy(network_literature=True))
+
+
+def test_large_local_paper_budget_keeps_the_queue_schema_and_limits():
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    original = relay_tests.policy(token_stop_threshold=10_000_000)
+    values = asdict(original)
+    local = live.LocalPaperPolicy.from_mapping(values)
+    assert local.identity == original.identity and asdict(local) == values
+    assert live.direct_policy_type(options()) is live.relay.RelayPolicy
+    paper = SimpleNamespace(workflow=SimpleNamespace(profile=live.PAPER_PROFILE))
+    values["token_stop_threshold"] = 60_000_000
+    assert live.direct_policy_type(paper).from_mapping(values).token_stop_threshold == 60_000_000
+    with pytest.raises(live.relay.RelayError):
+        live.relay.RelayPolicy.from_mapping(values)
+    for change in ({"token_stop_threshold": 60_000_001}, {"token_stop_threshold": True},
+                   {"token_stop_threshold": 0}, {"max_calls": 1_001}, {"call_seconds": 1_801},
+                   {"MAX_TOKEN_THRESHOLD": 90_000_000}):
+        with pytest.raises(live.relay.RelayError):
+            live.LocalPaperPolicy.from_mapping({**values, **change})

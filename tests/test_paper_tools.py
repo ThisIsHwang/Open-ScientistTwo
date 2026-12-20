@@ -156,7 +156,7 @@ def test_real_mcp_server_and_local_dispatch(tmp_path):
         workflow=SimpleNamespace(profile=PAPER_PROFILE),
         model="local-test",
         max_calls=10,
-        token_stop_threshold=10000,
+        token_stop_threshold=60_000_000,
         call_seconds=30,
         implementation={"research/paper_tools.py": file_digest(Path(tools.__file__))},
     )

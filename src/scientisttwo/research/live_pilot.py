@@ -24,12 +24,21 @@ from ..process import ProcessResult, run_process
 from ..store import IntegrityError, canonical, digest, file_digest
 from ..studies import media_relay as relay
 from .literature import LiteratureConfig, SourceRecord
-from .policy import PAPER_PROFILE, ResearchPolicy
+from .policy import LOCAL_PAPER_MAX_TOKENS, PAPER_PROFILE, ResearchPolicy
 from . import paper_tools
 from ..providers.config import ModelProvider
 
 
 INHERITED_ACCOUNTING_VERSION = "scientisttwo-inherited-model-accounting-v1"
+
+
+class LocalPaperPolicy(relay.RelayPolicy):
+    """Direct paper campaigns only. Queue policies retain their own ceiling."""
+    MAX_TOKEN_THRESHOLD = LOCAL_PAPER_MAX_TOKENS
+
+
+def direct_policy_type(config):
+    return LocalPaperPolicy if config.workflow.profile == PAPER_PROFILE else relay.RelayPolicy
 
 
 def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=None):
@@ -126,7 +135,7 @@ def paper_dispatches(store, config, *, completed=False):
             yield claim, dispatch, response
 
     try:
-        policy = relay.RelayPolicy.from_mapping(relay.read_json(root / "policy.json", 4096))
+        policy = direct_policy_type(config).from_mapping(relay.read_json(root / "policy.json", 4096))
         if (policy.model != config.model or policy.source_sha256 != digest(canonical(config.implementation))
                 or policy.expires_at != store.get("live_deadline") or policy.max_calls != config.max_calls
                 or policy.call_seconds != config.call_seconds
@@ -325,7 +334,7 @@ class DirectPilotExecutor:
             tokens -= history["recorded_tokens"]
             require(calls==history["max_new_calls"] and tokens==history["stop_after_new_tokens"], "budget drift")
             self.seed_history = history
-        self.policy = relay.RelayPolicy(
+        self.policy = direct_policy_type(config)(
             run_id="pilot-" + digest(str(Path(root).resolve()).encode())[:32],
             expires_at=deadline, model=config.model, allowed_models=(config.model,),
             source_sha256=digest(canonical(config.implementation)),

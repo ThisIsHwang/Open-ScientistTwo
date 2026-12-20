@@ -335,16 +335,18 @@ def test_cli_and_immutable_protocol(tmp_path, monkeypatch):
             "--compiler-image",
             IMAGE,
             "--token-stop-threshold",
-            "9000000",
+            "60000000",
         ],
     )
     assert result.exit_code == 0, (result.output, result.exception)
     cfg = LiveSpec.model_validate_json(output.read_text())
+    assert cfg.token_stop_threshold == 60_000_000
     assert cfg.provider.kind == "codex" and cfg.provider.reasoning_effort == "max"
     assert cfg.workflow.profile == PAPER_PROFILE and cfg.workflow.seed_ideas == 6
     assert cfg.workflow.paperorchestra_literature == "hybrid"
     assert cfg.workflow.require_pdf and cfg.workflow.writer_backend == "paperorchestra"
-    for name, value in [("search_rounds", 3), ("review_rounds", 0), ("mode", "smoke")]:
+    for name, value in [("search_rounds", 3), ("review_rounds", 0), ("mode", "smoke"),
+                        ("token_stop_threshold", 60_000_001)]:
         with pytest.raises(ValidationError):
             LiveSpec.model_validate({**cfg.model_dump(), name: value})
 

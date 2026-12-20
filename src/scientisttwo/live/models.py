@@ -275,7 +275,7 @@ class LiveSpec(Record):
     def valid(self):
         from ..providers.config import assert_credential_free
         assert_credential_free(self.provider, self.model_dump(mode="json"))
-        from ..research.policy import PAPER_PROFILE, profile_updates
+        from ..research.policy import LOCAL_PAPER_MAX_TOKENS, PAPER_PROFILE, profile_updates
         if self.workflow.profile == PAPER_PROFILE:
             problem = self.workflow.paper
             if not problem:
@@ -285,6 +285,8 @@ class LiveSpec(Record):
             if (self.provider.kind != "codex" or self.mode != "research" or self.model_retries
                     or self.token_stop_threshold is None):
                 raise ValueError("ScientistTwo requires budgeted Codex max research with model_retries=0")
+            if self.token_stop_threshold > LOCAL_PAPER_MAX_TOKENS:
+                raise ValueError(f"Local ScientistTwo token_stop_threshold cannot exceed {LOCAL_PAPER_MAX_TOKENS}")
             if (any(getattr(self, k) != v for k, v in expected.items())
                     or any(getattr(self.workflow, k) != getattr(workflow, k)
                            for k in ("seed_ideas", "baseline_mode", "max_ablation_plans",

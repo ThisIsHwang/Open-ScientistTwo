@@ -168,6 +168,7 @@ def _roles(store, config):
 
 
 def _model_accounting(store, config):
+    from .live_pilot import direct_policy_type
     if _backend_name(config) != "codex":
         from ..providers.audit import verify_api_accounting
         return verify_api_accounting(store, config)
@@ -175,7 +176,7 @@ def _model_accounting(store, config):
         return _composite_model_accounting(store, config)
     root = store.root / "model-ledger"
     summary = store.json(store.get("live_pilot_model_accounting"))
-    policy = relay.RelayPolicy.from_mapping(relay.read_json(root / "policy.json", 4096))
+    policy = direct_policy_type(config).from_mapping(relay.read_json(root / "policy.json", 4096))
     if (summary["ledger"] != str(root) or summary["transport"] != "direct_local_no_queue"
             or canonical(summary["policy"]) != canonical(asdict(policy))
             or policy.model != config.model or policy.source_sha256 != digest(canonical(config.implementation))
@@ -222,11 +223,11 @@ def _model_accounting(store, config):
 
 def _composite_model_accounting(store, config):
     """Keep old receipts under the old source epoch, charge each dispatch once."""
-    from .live_pilot import validate_inherited_model_accounting, _validated_dispatches
+    from .live_pilot import direct_policy_type, validate_inherited_model_accounting, _validated_dispatches
     inherited = validate_inherited_model_accounting(store, config)
     root = store.root / "model-ledger"
     _ledger_files(root)
-    policy = relay.RelayPolicy.from_mapping(relay.read_json(root / "policy.json", 4096))
+    policy = direct_policy_type(config).from_mapping(relay.read_json(root / "policy.json", 4096))
     if (policy.model != config.model or policy.allowed_models != (config.model,)
             or policy.source_sha256 != digest(canonical(config.implementation))
             or policy.relay_sha256 != config.implementation.get("studies/media_relay.py")

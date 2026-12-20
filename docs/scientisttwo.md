@@ -58,7 +58,11 @@ limits allow 180 experiment operations and 1,800 seconds per model call.
 Use `--max-experiments` and `--call-seconds` to change them. Allow for
 model calls inside the writer, figure generation, repeated reviews and
 matched experiments. Inspect the experiment and per-call limits before
-launching a large benchmark. A completed call can cross the token threshold.
+launching a large benchmark. Direct local ScientistTwo runs accept an explicit
+threshold up to 60,000,000 tokens. The queue relay still caps the threshold at
+10,000,000. Estimate usage from similar tool calls in the model ledger and
+allow for the writing and review stages. A completed call can cross the
+threshold. Resuming preserves the original budget and the tokens already used.
 
 Explicitly authorize live model use and literature access when launching.
 
