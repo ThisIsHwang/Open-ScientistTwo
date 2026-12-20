@@ -16,7 +16,7 @@ import uuid
 
 from pydantic import ConfigDict, Field, model_validator
 
-from ..backends import CodexBackend
+from ..backends import BackendError, CodexBackend
 from ..live.adapters import implementation_identity
 from ..live.models import Source, LiveSpec
 from ..models import Profile, Record, TaskSpec
@@ -41,7 +41,8 @@ def direct_policy_type(config):
     return LocalPaperPolicy if config.workflow.profile == PAPER_PROFILE else relay.RelayPolicy
 
 
-def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=None):
+def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=None,
+                          verified_timeouts=None):
     """Validate immutable dispatch triplets under their actual source epoch."""
     records, identifiers = [], set()
     for claim, receipt, response in items:
@@ -78,10 +79,13 @@ def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=N
         if identifier in identifiers:
             raise IntegrityError("Duplicate inherited/current model dispatch identity")
         identifiers.add(identifier)
+        unknown = (verified_timeouts is not None and identifier in verified_timeouts
+                   and receipt.get("usage_status") == "unknown" and receipt.get("observed_tokens") is None)
+        known = (receipt.get("usage_status") == "known" and type(receipt.get("observed_tokens")) is int
+                 and receipt["observed_tokens"] >= 0)
         if (claim.get("request_sha256") != identity or receipt.get("request_sha256") != identity
-                or receipt.get("status") != "completed" or receipt.get("usage_status") != "known"
+                or receipt.get("status") != "completed" or not (known or unknown)
                 or receipt.get("synthetic") is not False or receipt.get("model") != policy.model
-                or type(receipt.get("observed_tokens")) is not int or receipt["observed_tokens"] < 0
                 or receipt.get("returncode") != process["code"]
                 or receipt.get("source_sha256", policy.source_sha256) != policy.source_sha256
                 or receipt.get("relay_sha256", policy.relay_sha256) != policy.relay_sha256
@@ -92,21 +96,31 @@ def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=N
         # Known failed CLI costs remain receipt-backed, never silently zeroed.
         if process["code"] == 0 and relay.usage_tokens(process["stdout"]) != receipt["observed_tokens"]:
             raise IntegrityError("Model dispatch usage differs from its completed response")
-        records.append(receipt)
-    records.sort(key=lambda row: row["started_at"])
-    tokens = 0
-    for receipt in records:
+        records.append((identifier, receipt))
+    records.sort(key=lambda row: row[1]["started_at"])
+    tokens, missing = 0, []
+    for identifier, receipt in records:
         if tokens >= policy.token_stop_threshold:
             raise IntegrityError("A model call started after its source epoch token threshold")
         if receipt.get("prior_observed_tokens", tokens) != tokens:
             raise IntegrityError("Model dispatch prior usage does not reconcile")
-        tokens += receipt["observed_tokens"]
+        if verified_timeouts is not None and (
+            receipt["prior_unknown_calls"] != len(missing)
+            or receipt["prior_unknown_sha256"] != digest(canonical(sorted(missing)))
+            or missing and receipt["allow_timeout_retries"] is not True
+        ):
+            raise IntegrityError("Prior unknown timeout usage or approval does not reconcile")
+        if receipt["usage_status"] == "unknown":
+            missing.append(identifier)
+        else:
+            tokens += receipt["observed_tokens"]
     if len(records) > policy.max_calls:
         raise IntegrityError("Model dispatch count exceeds its source epoch policy")
-    return {"calls": len(records), "tokens": tokens, "request_ids": sorted(identifiers)}
+    return {"calls": len(records), "tokens": tokens, "request_ids": sorted(identifiers),
+            **({"unknown_calls": sorted(missing)} if missing else {})}
 
 
-def paper_dispatches(store, config, *, completed=False):
+def paper_dispatches(store, config, *, completed=False, allow_timeout_retries=False):
     """Validate local paper dispatches without starting a model or retaining large prompts."""
     root = store.root / "model-ledger"
     bindings = Counter()
@@ -121,7 +135,9 @@ def paper_dispatches(store, config, *, completed=False):
             dispatch = relay.read_json(folder / "dispatch.json", 16384)
             response = relay.read_json(folder / "response.json", relay.RESPONSE_LIMIT)
             if expected is not None:
-                codex_retry.reconcile_dispatch(store, policy, expected, claim, dispatch, response)
+                proof = codex_retry.reconcile_dispatch(store, policy, expected, claim, dispatch, response)
+                if proof["timeout"]:
+                    verified_timeouts.add(proof["request_id"])
             from . import diagram
             req = claim["request"]
             if diagram.enabled(req["role"], json.loads(req["prompt"])["inputs"]):
@@ -145,13 +161,21 @@ def paper_dispatches(store, config, *, completed=False):
             raise IntegrityError("Paper ledger does not match the frozen policy")
         expected = (codex_retry.reconcile(store, policy, completed=completed)
                     if codex_retry.enabled(store, config) else None)
-        totals = _validated_dispatches(records(), policy, paper_harness=True, tool_bindings=bindings)
+        verified_timeouts = set() if expected is not None else None
+        totals = _validated_dispatches(records(), policy, paper_harness=True, tool_bindings=bindings,
+                                       verified_timeouts=verified_timeouts)
         if expected:
             raise IntegrityError("Missing physical Codex dispatches")
+        unknown = totals.get("unknown_calls", [])
+        if unknown and not (completed or allow_timeout_retries):
+            raise BackendError("A verified timeout has unknown usage. Resume with --allow-timeout-retries "
+                               "only if accepting possible additional charges.")
         if completed:
             summary = store.json(store.get("live_pilot_model_accounting"))
             if (canonical(summary["policy"]) != canonical(asdict(policy))
-                    or summary["usage_complete"] is not True or summary["unknown_calls"]
+                    or summary["usage_complete"] is not (not unknown) or summary["unknown_calls"] != unknown
+                    or (verified_timeouts is not None
+                        and summary["total_tokens"] != (None if unknown else totals["tokens"]))
                     or summary["claimed_calls"] != totals["calls"]
                     or summary["completed_receipts"] != totals["calls"]
                     or summary["known_observed_tokens"] != totals["tokens"]):
@@ -304,7 +328,7 @@ class LivePilotOptions(Record):
 class DirectPilotExecutor:
     """Synchronous LocalService transport with durable call/usage receipts."""
     def __init__(self, root, config, deadline, *, executable="codex", executor=run_process,
-                 allow_live=False, accounting_store=None):
+                 allow_live=False, accounting_store=None, allow_timeout_retries=False):
         if not allow_live:
             raise ValueError("Direct live pilot execution requires explicit allow_live=True")
         command = shutil.which(str(executable))
@@ -350,9 +374,11 @@ class DirectPilotExecutor:
         self.service = relay.LocalService(Path(root), self.policy, executable=command,
                                           executor=executor, allow_live=True,
                                           paper_harness=self.paper_harness)
-        self.paper_attempts = (codex_retry.LocalPaperAttempts(accounting_store, self.service)
-                               if accounting_store is not None and codex_retry.enabled(accounting_store, config)
-                               else None)
+        local_paper = accounting_store is not None and codex_retry.enabled(accounting_store, config)
+        if type(allow_timeout_retries) is not bool or (allow_timeout_retries and not local_paper):
+            raise ValueError("Timeout retries are restricted to new direct local ScientistTwo paper runs")
+        self.paper_attempts = (codex_retry.LocalPaperAttempts(
+            accounting_store, self.service, allow_timeout_retries=allow_timeout_retries) if local_paper else None)
 
     def __call__(self, argv, timeout, *, stdin=None):
         if self.accounting_store is not None:
@@ -409,6 +435,8 @@ class DirectPilotExecutor:
                 "known_observed_tokens": sum(r["observed_tokens"] for r in receipts if r.get("usage_status") == "known"),
                 "usage_complete": not unknown, "policy": asdict(self.policy),
                 "transport": "direct_local_no_queue"}
+        if self.paper_attempts:
+            summary["total_tokens"] = None if unknown else summary["known_observed_tokens"]
         if self.seed_history is not None:
             h=self.seed_history
             summary.update(local_usage_complete=summary["usage_complete"], usage_complete=False,
@@ -431,7 +459,8 @@ class DirectPilotExecutor:
 
 
 def run_prepared_live(store, config, adapter, runner, *, allow_live=False, executable="codex",
-                      process_executor=run_process, allow_network_literature=False):
+                      process_executor=run_process, allow_network_literature=False,
+                      allow_timeout_retries=False):
     """Run a prepared research-v2 campaign through durable local model accounting.
 
     Native benchmark and bundled-pilot entrypoints share this dispatch boundary.
@@ -439,6 +468,8 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
     """
     if not allow_live:
         raise ValueError("Live research calls require explicit allow_live=True")
+    if type(allow_timeout_retries) is not bool or (allow_timeout_retries and not codex_retry.enabled(store, config)):
+        raise ValueError("Timeout retries are restricted to new direct local ScientistTwo paper runs")
     if config.engine_version != "research-v2":
         raise ValueError("Durable prepared execution requires research-v2")
     if config.token_stop_threshold is None or config.model_retries != 0:
@@ -464,7 +495,7 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
         (store.root / "model-ledger").exists() or store.get("live_pilot_model_accounting")
         or store.db.execute("SELECT 1 FROM calls WHERE key LIKE 'paper-dispatch/%' LIMIT 1").fetchone()
     ):
-        paper_dispatches(store, config)
+        paper_dispatches(store, config, allow_timeout_retries=allow_timeout_retries)
     if config.provider.kind != "codex":
         if executable != "codex":
             raise ValueError("Selecting a CLI executable applies only to the Codex provider")
@@ -487,7 +518,7 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
     runner.budget.remaining()  # Commit the one campaign deadline before dispatch.
     executor = DirectPilotExecutor(store.root / "model-ledger", config, store.get("live_deadline"),
                                    executable=executable, executor=process_executor, allow_live=True,
-                                   accounting_store=store)
+                                   accounting_store=store, allow_timeout_retries=allow_timeout_retries)
     backend = CodexBackend(store.root / "agent", config.model, allow_live=True,
                            timeout=config.call_seconds, executor=executor,
                            paper_harness=config.workflow.profile == PAPER_PROFILE)

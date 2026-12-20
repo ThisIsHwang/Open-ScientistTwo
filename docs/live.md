@@ -19,6 +19,9 @@ token stop threshold, campaign and per-call deadlines, and experiment limit.
 The threshold stops new calls after recorded usage reaches it; an in-flight call
 may cross it. It is not a guaranteed billing cap. If completion or usage is
 unknown, preserve the evidence and resolve that state before authorizing a retry.
+Direct local ScientistTwo studies can explicitly opt into
+[verified timeout recovery](scientisttwo.md#optional-timeout-recovery) with
+unknown charges. This permission does not extend to pilots or API providers.
 
 ## A bounded pilot configuration
 

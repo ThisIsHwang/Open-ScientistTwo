@@ -174,6 +174,7 @@ def clean_environment() -> dict[str, str]:
 def _kill_group(proc):
     try:
         os.killpg(proc.pid, signal.SIGKILL)
+        return True
     except ProcessLookupError:
         pass
     except PermissionError:
@@ -182,6 +183,23 @@ def _kill_group(proc):
         # remove their owned daemon-side container after any resource violation.
         if proc.poll() is None:
             raise
+    return False
+
+
+def _group_gone(pgid):
+    # Give the OS a brief opportunity to reap any children of the CLI.
+    # EPERM or an inconclusive probe cannot authorize a second invocation.
+    until = time.monotonic() + 0.25
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        if time.monotonic() >= until:
+            return False
+        time.sleep(0.01)
 
 
 def _write_input(pipe, payload):
@@ -208,6 +226,7 @@ def run_process(
     output_limits: OutputLimits | None = None,
     monitor: Callable[[], str | None] | None = None,
     poll_interval: float = 0.1,
+    on_timeout_reaped: Callable[[int], None] | None = None,
 ) -> ProcessResult:
     """Run argv with bounded capture and process-group cancellation.
 
@@ -247,7 +266,7 @@ def run_process(
         return ProcessResult(-1, "", "", time.monotonic() - started, limit_exceeded=initial)
     captures = [BoundedOutputCapture(max_output_bytes), BoundedOutputCapture(max_output_bytes)]
     proc, threads = None, []
-    timed_out, limit_exceeded = False, None
+    timed_out, limit_exceeded, killed = False, None, False
     try:
         proc = subprocess.Popen(
             argv,
@@ -287,7 +306,7 @@ def run_process(
                 break
             if now - started >= timeout:
                 timed_out = True
-                _kill_group(proc)
+                killed = _kill_group(proc)
                 break
             threading.Event().wait(min(poll_interval, max(0.001, timeout - (now - started))))
         proc.wait(timeout=10)
@@ -295,6 +314,10 @@ def run_process(
             thread.join(timeout=5)
         if any(thread.is_alive() for thread in threads):
             limit_exceeded = limit_exceeded or "Output streams remained open after cancellation"
+        if (on_timeout_reaped is not None and timed_out and killed and not limit_exceeded
+                and proc.returncode == -signal.SIGKILL and not any(c.error for c in captures)
+                and _group_gone(proc.pid)):
+            on_timeout_reaped(proc.pid)
         return ProcessResult(
             proc.returncode,
             captures[0].text(),

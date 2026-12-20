@@ -9,17 +9,14 @@ import pytest
 
 from scientisttwo.backends import BackendError, FixtureBackend, StructuredOutputCodec
 from scientisttwo.integrations.paperorchestra.controller_writer import failed_writer_receipts
-from scientisttwo.live.models import LiveSpec
 from scientisttwo.live.runtime import AmbiguousCall, Budget, LiveBudgetExhausted
 from scientisttwo.process import ProcessResult
 from scientisttwo.research import codex_retry, live_pilot
 from scientisttwo.research.controller import ResearchController
 from scientisttwo.research.paper import AblationFinding
 from scientisttwo.research.paper_audit import _verify_tool_calls
-from scientisttwo.research.policy import profile_updates
 from scientisttwo.store import IntegrityError, Store, canonical, digest
-from test_native_live_execution import native_config
-from test_scientisttwo_v1 import PROBLEM
+from test_native_live_execution import paper_config
 from test_study_media_relay import Answer
 
 
@@ -60,16 +57,13 @@ class MockCLI:
 
 @pytest.fixture
 def campaign(tmp_path, monkeypatch):
-    spec = native_config(tmp_path).model_dump()
-    changes = profile_updates(problem=PROBLEM.model_copy(update={"metric": "process_seconds"}))
-    workflow = changes.pop("workflow").model_dump()
-    workflow.update(writer_backend="paperorchestra", compiler_image="sha256:" + "1" * 64)
-    config = LiveSpec.model_validate({**spec, **changes, "workflow": workflow})
+    config = paper_config(tmp_path)
     store = Store(tmp_path / "campaign")
     cli = MockCLI()
     runner = SimpleNamespace(budget=Budget(store, config))
 
-    def run(*, inputs=None, role="verify_limitations", key=KEY, schema=Answer):
+    def run(*, inputs=None, role="verify_limitations", key=KEY, schema=Answer,
+            executable=None, allow_timeout_retries=False):
         def one_role(self):
             self.store.set("live_spec_ref", self.store.put_json(self.config))
             return self.ask(key, role, inputs or {"evidence": "same"}, schema)
@@ -77,7 +71,9 @@ def campaign(tmp_path, monkeypatch):
         monkeypatch.setattr(ResearchController, "run", one_role)
         return live_pilot.run_prepared_live(
             store, config, SimpleNamespace(context=dict), runner, allow_live=True,
-            executable=sys.executable, process_executor=cli)
+            allow_timeout_retries=allow_timeout_retries,
+            **({"executable": str(executable)} if executable else
+               {"executable": sys.executable, "process_executor": cli}))
 
     try:
         yield SimpleNamespace(store=store, cli=cli, config=config, run=run, budget=runner.budget)

@@ -72,7 +72,7 @@ call and its reported input and output tokens, including failed attempts.
 The original campaign deadline and per-call timeout apply throughout.
 Budget for these attempts when choosing limits.
 
-Recovery requires a zero CLI exit status, exactly one completed turn, known
+Default recovery requires a zero CLI exit status, exactly one completed turn, known
 usage and a top-level error event that forces the relay to discard the
 response. The controller stops on
 unknown charges, incomplete or truncated output, timeouts, explicit refusals,
@@ -85,6 +85,42 @@ Attempts use `model/<request>/0` through `model/<request>/3` in
 `model-ledger`. Resume checks the request, schema, attached images, executable
 identity and prior receipts before retrying. It reuses a committed success
 and never resets the allowance. Tool audits follow the successful attempt.
+
+#### Optional timeout recovery
+
+Only pass `--allow-timeout-retries` if you accept **additional charges of
+unknown size**. Killing a local process cannot establish how much work the
+remote service performed. Without this permission a timeout stops the run.
+The flag applies only to the current direct local ScientistTwo invocation.
+Repeat it on resume to continue past an unknown timeout charge. You can also
+grant it for the first time on resume for a verified timeout in a study
+created with this implementation.
+
+```sh
+uv run --frozen scientisttwo live run study.json runs/study \
+  --allow-live --allow-literature-network --allow-timeout-retries
+uv run --frozen scientisttwo live resume runs/study \
+  --allow-live --allow-literature-network --allow-timeout-retries
+```
+
+The short `scientisttwo run` command also accepts the flag for paper studies.
+Each retry requires the same input and the original time and call limits.
+Timeout and error retries **share the three-retry allowance**. The local
+runner must have sent SIGKILL to its isolated process group, reaped the CLI,
+closed all streams and confirmed that the group no longer exists. Each error
+event preceding cancellation must independently indicate a network failure. A missing
+receipt, other uncertain termination, malformed stream, explicit refusal,
+permission error or forbidden tool activity still blocks retry.
+
+Each timeout consumes a call. Known token charges count toward the original
+stop threshold. A verified cancellation without a usage event leaves
+`observed_tokens` in its receipt and the operation's `tokens` field null.
+The accounting report lists `unknown_calls`. The campaign summary lists
+`unknown_usage_operations`. Both retain `known_observed_tokens`, report
+`usage_complete: false` and leave `total_tokens` null while any usage is
+unknown. Actual charges can exceed the observed-token threshold.
+
+### Launch a study
 
 Explicitly authorize live model use and literature access when launching.
 

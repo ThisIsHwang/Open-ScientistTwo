@@ -52,10 +52,16 @@ def validate_prepared(prepared, destination):
 class Budget:
     def __init__(self, store, config, shared=None):
         self.store, self.config, self.shared = store, config, shared
-        store.db.execute("""CREATE TABLE IF NOT EXISTS live_operations(
+        # A killed direct Codex process can leave an unknown (NULL) usage
+        # receipt. Keep the non-null column for other transports and pilots.
+        from ..research.policy import PAPER_PROFILE
+        local_paper = (getattr(getattr(config, "workflow", None), "profile", None) == PAPER_PROFILE
+                       and "research/codex_retry.py" in getattr(config, "implementation", {}))
+        nullability = "" if local_paper else "NOT NULL"
+        store.db.execute(f"""CREATE TABLE IF NOT EXISTS live_operations(
             key TEXT PRIMARY KEY, kind TEXT NOT NULL, request_hash TEXT NOT NULL,
             status TEXT NOT NULL, seconds REAL NOT NULL DEFAULT 0,
-            tokens INTEGER NOT NULL DEFAULT 0, result_ref TEXT)""")
+            tokens INTEGER {nullability} DEFAULT 0, result_ref TEXT)""")
         store.db.commit()
 
     def remaining(self):

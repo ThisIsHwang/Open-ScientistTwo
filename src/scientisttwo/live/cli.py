@@ -376,7 +376,10 @@ def check_provider(provider):
 
 
 def execute(config, output, allow_live, allow_literature_network=False, *, executable="codex",
-            allow_ade_upload=False, allow_stanford_upload=False, stanford_calibration=None):
+            allow_ade_upload=False, allow_stanford_upload=False, stanford_calibration=None,
+            allow_timeout_retries=False):
+    if allow_timeout_retries and config.workflow.profile != PAPER_PROFILE:
+        raise ValueError("--allow-timeout-retries requires a direct local ScientistTwo paper run")
     if allow_ade_upload or allow_stanford_upload or stanford_calibration:
         if config.workflow.profile != PAPER_PROFILE or not allow_literature_network:
             raise ValueError("Held-out review needs a paper profile and --allow-literature-network")
@@ -414,7 +417,8 @@ def execute(config, output, allow_live, allow_literature_network=False, *, execu
             if config.engine_version == "research-v2":
                 from ..research.live_pilot import run_prepared_live
                 state = run_prepared_live(store, config, adapter, runner, allow_live=True,
-                    executable=executable, allow_network_literature=allow_literature_network)
+                    executable=executable, allow_network_literature=allow_literature_network,
+                    **({"allow_timeout_retries": True} if allow_timeout_retries else {}))
             else:
                 if executable != "codex":
                     raise ValueError("Selecting a Codex executable requires research-v2")
@@ -455,10 +459,12 @@ def execute(config, output, allow_live, allow_literature_network=False, *, execu
 @app.command("run")
 def run(manifest: Path, output: Path, allow_live: bool = False, allow_literature_network: bool = False,
         executable: str = "codex", allow_ade_upload: bool = False,
-        allow_stanford_upload: bool = False, stanford_calibration: Path | None = None):
-    """Start/resume only with explicit live authorization and frozen budgets."""
+        allow_stanford_upload: bool = False, stanford_calibration: Path | None = None,
+        allow_timeout_retries: bool = False):
+    """Start with frozen budgets. Timeout retries can incur additional charges of unknown size."""
     execute(LiveSpec.model_validate_json(manifest.read_text()), output, allow_live,
             allow_literature_network, executable=executable, allow_ade_upload=allow_ade_upload,
+            allow_timeout_retries=allow_timeout_retries,
             allow_stanford_upload=allow_stanford_upload, stanford_calibration=stanford_calibration)
 
 
@@ -475,7 +481,9 @@ def workspace_freeze(definition: Path, output: Path):
 @app.command("resume")
 def resume(output: Path, allow_live: bool = False, allow_literature_network: bool = False,
            executable: str = "codex", allow_ade_upload: bool = False,
-           allow_stanford_upload: bool = False, stanford_calibration: Path | None = None):
+           allow_stanford_upload: bool = False, stanford_calibration: Path | None = None,
+           allow_timeout_retries: bool = False):
+    """Resume the original budget. Approve unknown timeout charges again to continue after one."""
     if not allow_live:
         raise ValueError("Resume requires --allow-live; original budget remains in force")
     if not (output / "campaign.sqlite").is_file():
@@ -486,6 +494,7 @@ def resume(output: Path, allow_live: bool = False, allow_literature_network: boo
     finally:
         store.close()
     execute(config, output, allow_live, allow_literature_network, executable=executable, allow_ade_upload=allow_ade_upload,
+            allow_timeout_retries=allow_timeout_retries,
             allow_stanford_upload=allow_stanford_upload, stanford_calibration=stanford_calibration)
 
 

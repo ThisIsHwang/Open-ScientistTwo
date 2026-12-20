@@ -413,17 +413,13 @@ def test_live_dispatch_reviews_the_frozen_submission_once(tmp_path, monkeypatch)
     from scientisttwo.live import cli, reporting
     from scientisttwo.research import live_pilot
     from scientisttwo.research.stanford import jobs
+    from test_native_live_execution import paper_config
 
     output = tmp_path / "study"
     calls, reports = [], []
+    config = paper_config(tmp_path)
     with closing(Store(output)) as store:
-        config = campaign(store)
-        config.native = SimpleNamespace(
-            repository=None, public_dir=None, private_dir=None, candidate_dir=None
-        )
-        config.development = None
-        config.provider = SimpleNamespace(kind="codex")
-        config.engine_version = "research-v2"
+        campaign(store)
     model_calls = []
 
     def prepared(store, *args, **kwargs):

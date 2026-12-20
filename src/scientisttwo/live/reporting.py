@@ -63,7 +63,7 @@ def write_report(store, config, synthetic):
         "synthetic_agents": synthetic,
         "model_attempts": len(calls),
         "live_model_calls": 0 if synthetic else len(calls),
-        "observed_tokens": sum(r["tokens"] for r in calls),
+        "observed_tokens": sum(r["tokens"] for r in calls if r["tokens"] is not None),
         "unknown_usage_attempts": sum(r["status"] != "success" for r in calls),
         "experiment_attempts": sum(r["kind"] == "experiment" for r in operations),
         "selected": store.get("live_best"),
@@ -93,6 +93,12 @@ def write_report(store, config, synthetic):
     summary["engine_version"] = getattr(config, "engine_version", "legacy-live-v1")
     summary["workflow_profile"] = config.workflow.profile if summary["engine_version"] == "research-v2" else "legacy"
     if getattr(getattr(config, "workflow", None), "paper", None) is not None:
+        if not synthetic:
+            unknown = [r["key"] for r in calls if r["tokens"] is None or r["status"] == "running"]
+            summary.update(known_observed_tokens=summary["observed_tokens"],
+                           unknown_usage_attempts=len(unknown), unknown_usage_operations=unknown,
+                           usage_complete=not unknown,
+                           total_tokens=None if unknown else summary["observed_tokens"])
         def paper_record(key):
             reference = store.get("paper/" + key)
             return store.json(reference) if reference else None
@@ -134,7 +140,9 @@ def write_report(store, config, synthetic):
         review_status_text,
         "",
         f"Mode: {config.mode}. Model: {config.model}. Synthetic agents: {synthetic}.",
-        f"Model attempts: {len(calls)}. Observed tokens: {summary['observed_tokens']}. Failed/interrupted call usage can be unknown.",
+        f"Model attempts: {len(calls)}. Observed tokens: {summary['observed_tokens']}. " +
+        (f"Attempts with unknown usage: {summary['unknown_usage_attempts']}."
+         if "usage_complete" in summary else "Failed/interrupted call usage can be unknown."),
         "",
         f"Data provenance: {config.native.data_provenance}. Leaderboard eligible: false.",
         "",

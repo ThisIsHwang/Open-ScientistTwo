@@ -1,6 +1,7 @@
 """Bounded, accounted transport recovery for direct local ScientistTwo runs."""
 
 import re
+import signal
 import time
 
 from ..backends import (
@@ -9,7 +10,7 @@ from ..backends import (
 )
 from ..live.runtime import AmbiguousCall
 from ..models import AgentResult
-from ..store import IntegrityError, canonical, digest
+from ..store import IntegrityError, canonical, digest, file_digest
 from ..studies import media_relay as relay
 from .policy import PAPER_PROFILE
 
@@ -106,6 +107,79 @@ def _tokens(usage):
     return sum(usage[name] for name in ("input_tokens", "output_tokens"))
 
 
+def timeout_evidence(raw, reaped, diagnostic, *, tools):
+    """Record an observed local process-group cancellation, never infer remote cost."""
+    if (not raw.timed_out or raw.code != -signal.SIGKILL or len(reaped) != 1
+            or raw.limit_exceeded is not None or raw.stdout_truncated or raw.stderr_truncated
+            or not set(strict_json_loads(diagnostic)["diagnostic_categories"]) <= {"network", "unknown"}
+            or _DENIED.search(raw.stderr)):
+        return None
+    tokens, log = relay.usage_diagnostic(raw.stdout)
+    if (log["usage_error"] and log["usage_error"]["code"] != "missing_completed_turn"
+            or log["item_counts"].get("error") or log["item_counts"].get("unknown")):
+        return None
+    # A transport disconnect may be reported several times before a hard
+    # timeout. Classify each error independently, then inspect the rest of
+    # the stream for disallowed activity. A partial answer is never accepted.
+    from ..backends import failure_diagnostic
+    clean, disconnects = [], 0
+    for line in jsonl_lines(raw.stdout):
+        event = strict_json_loads(line)
+        if event["type"] != "error":
+            clean.append(line)
+            continue
+        categories = strict_json_loads(failure_diagnostic(line, ""))["diagnostic_categories"]
+        if "item" in event or _DENIED.search(str(event)) or categories != ["network"]:
+            return None
+        disconnects += 1
+    safe, problem = relay.safe_events("\n".join(clean), paper_tools_enabled=tools)
+    if problem:
+        return None
+    usage = next((event["usage"] for event in map(strict_json_loads, jsonl_lines(safe))
+                  if event["type"] == "turn.completed"), None)
+    return {"kind": "local_group_reaped", "pgid": reaped[0], "signal": "SIGKILL",
+            "group_gone": True, "usage": usage, "observed_tokens": tokens,
+            "transport_error_events": disconnects}
+
+
+def _timeout(dispatch, process, output):
+    info = dispatch.get("cli_diagnostics") or {}
+    marker = info.get("paper_timeout")
+    if marker is None:
+        return False
+    raw, log = info["original_process"], info["jsonl"]
+    _require(
+        marker["kind"] == "local_group_reaped" and marker["signal"] == "SIGKILL"
+        and marker["group_gone"] is True and type(marker["pgid"]) is int and marker["pgid"] > 0
+        and raw["code"] == -signal.SIGKILL and process["code"] in (-signal.SIGKILL, 124)
+        and raw["timed_out"] is True and process["timed_out"] is True
+        and not any(raw[k] or process[k] for k in ("stdout_truncated", "stderr_truncated", "limit_exceeded"))
+        and not process["stdout"] and output is None and "paper_transient" not in info
+        and set(strict_json_loads(process["stderr"])["diagnostic_categories"]) <= {"network", "unknown"}
+        and not log["malformed_count"] and log["record_count"] == log["parsed_count"]
+        and not any(log["event_counts"].get(k) for k in ("turn.failed", "unknown"))
+        and type(marker["transport_error_events"]) is int
+        and marker["transport_error_events"] == log["event_counts"].get("error", 0)
+        and (not marker["transport_error_events"] or
+             strict_json_loads(process["stderr"])["diagnostic_categories"] == ["network"])
+        and not any(log["item_counts"].get(k) for k in ("error", "unknown", "command_execution",
+                                                         "web_search", "file_change"))
+        and marker["observed_tokens"] == dispatch["observed_tokens"],
+        "invalid timeout or cancellation evidence",
+    )
+    usage = marker["usage"]
+    if usage is None:
+        _require(dispatch["usage_status"] == "unknown" and dispatch["observed_tokens"] is None
+                 and log["completed_count"] == 0 and not log["event_counts"].get("turn.completed")
+                 and log["usage_error"]["code"] == "missing_completed_turn", "unverified timeout usage")
+    else:
+        _require(dispatch["usage_status"] == "known" and log["usage_error"] is None
+                 and log["completed_count"] == log["event_counts"]["turn.completed"] == 1
+                 and all(type(usage.get(k)) is int and usage[k] >= 0 for k in ("input_tokens", "output_tokens"))
+                 and _tokens(usage) == dispatch["observed_tokens"], "inconsistent timeout usage")
+    return True
+
+
 def _retryable(dispatch, process):
     info = dispatch.get("cli_diagnostics") or {}
     marker = info.get("paper_transient")
@@ -167,6 +241,8 @@ def _proof(policy, operation, request, claim, dispatch, response):
     tokens = dispatch["observed_tokens"]
     _require((known and type(tokens) is int and tokens >= 0) or
              (dispatch["usage_status"] == "unknown" and tokens is None), "invalid usage")
+    _require(type(dispatch.get("allow_timeout_retries")) is bool, "missing timeout permission record")
+    timeout = _timeout(dispatch, process, output)
     return {
         "operation": operation, "request_id": wire["request_id"], "request_sha256": identity,
         "codec": _wire_binding(request, wire),
@@ -175,7 +251,10 @@ def _proof(policy, operation, request, claim, dispatch, response):
         "response_sha256": digest(canonical(response)),
         "prompt_sha256": digest(wire["prompt"].encode()), "output_sha256": response["response_sha256"],
         "cli_success": process["code"] == 0 and not process["timed_out"] and output is not None,
-        "observed_tokens": tokens, "retryable": known and _retryable(dispatch, process),
+        "timeout": timeout,
+        "allow_timeout_retries": dispatch["allow_timeout_retries"],
+        "observed_tokens": tokens,
+        "retryable": (dispatch["allow_timeout_retries"] if timeout else known and _retryable(dispatch, process)),
     }
 
 
@@ -202,7 +281,8 @@ def _check_rows(store, request, rows, *, output_ref=None):
         proof = store.cached("paper-dispatch/" + operation, request)
         _require(proof and proof["operation"] == operation and row["request_hash"] == digest(canonical(request))
                  and row["tokens"] == proof["observed_tokens"], "missing evidence or inconsistent model cost")
-        _require(previous is None or (previous["retryable"] and previous["wire"] == proof["wire"]),
+        _require(previous is None or (previous["wire"] == proof["wire"] and
+                 (proof["allow_timeout_retries"] if previous["timeout"] else previous["retryable"])),
                  "unauthorized retry or changed wire request")
         result = store.json(row["result_ref"])
         if row["status"] == "success":
@@ -222,8 +302,11 @@ def _check_rows(store, request, rows, *, output_ref=None):
                      and codec["validated_payload_sha256"] == digest(canonical(result["payload"])),
                      "successful receipt does not match model output")
         else:
-            _require(result.get("dispatch_id") == proof["request_id"] and result.get("usage_known") is True
-                     and result.get("observed_tokens") == row["tokens"]
+            _require(result.get("dispatch_id") == proof["request_id"]
+                     and (row["tokens"] is not None or proof["timeout"])
+                     and result.get("usage_known") is (row["tokens"] is not None)
+                     and result["observed_tokens"] == row["tokens"]
+                     and result.get("timeout") is proof["timeout"]
                      and result.get("retryable") is proof["retryable"], "inconsistent failure accounting")
         previous = proof
     if output_ref is not None:
@@ -271,16 +354,55 @@ def reconcile_dispatch(store, policy, expected, claim, dispatch, response):
     _require(operation, "unmatched physical dispatch")
     key = operation.removeprefix("model/").rsplit("/", 1)[0]
     request = store.json(store.get("request/" + key))
-    _require(store.cached("paper-dispatch/" + operation, request)
-             == _proof(policy, operation, request, claim, dispatch, response), "changed ledger receipt")
+    proof = _proof(policy, operation, request, claim, dispatch, response)
+    _require(store.cached("paper-dispatch/" + operation, request) == proof, "changed ledger receipt")
+    return proof
 
 
 class LocalPaperAttempts:
     """One synchronous controller thread, even when a writer attaches staged images."""
 
-    def __init__(self, store, service):
+    def __init__(self, store, service, *, allow_timeout_retries=False):
         self.store, self.service = store, service
         self.active = None
+        self.allow_timeout_retries = allow_timeout_retries
+        self.unknown = {}
+        for row in store.db.execute("SELECT key FROM live_operations WHERE kind='model' AND tokens IS NULL"):
+            key = row["key"].removeprefix("model/").rsplit("/", 1)[0]
+            proof = store.cached("paper-dispatch/" + row["key"], store.json(store.get("request/" + key)))
+            _require(proof and proof["timeout"] and proof["observed_tokens"] is None,
+                     "unverified unknown model usage")
+            self.unknown[proof["request_id"]] = proof
+        service.paper_timeouts = self
+
+    def accept_unknown(self, folder, receipt):
+        """Recheck the exact prior claim under the relay lock before spending."""
+        proof = self.unknown.get(folder.name)
+        if not (self.allow_timeout_retries and proof and proof["timeout"]
+                and digest(canonical(receipt)) == proof["dispatch_sha256"]):
+            return False
+        for name in ("claim", "response"):
+            path = folder / (name + ".json")
+            if path.is_symlink() or not path.is_file() or file_digest(path) != proof[name + "_sha256"]:
+                return False
+        return True
+
+    def _authorized(self, proof):
+        if proof["timeout"] and not self.allow_timeout_retries:
+            raise BackendError("Stopped after verified local timeout. Retrying can incur additional "
+                               "charges with unknown usage. Resume with --allow-timeout-retries to opt in.")
+        return proof["timeout"] or proof["retryable"]
+
+    def _verify_retry(self, proof):
+        folder = self.service.claims / proof["request_id"]
+        _require(not folder.is_symlink() and folder.is_dir(), "missing prior attempt")
+        for name in ("claim", "dispatch", "response"):
+            path = folder / (name + ".json")
+            _require(not path.is_symlink() and path.is_file() and file_digest(path) == proof[name + "_sha256"],
+                     "prior receipt changed before retry")
+        claim = relay.read_json(folder / "claim.json", relay.REQUEST_LIMIT + 4096)
+        _require(claim["local_executable_sha256"] == self.service.executable_sha256,
+                 "local executable changed before retry")
 
     def serve(self, wire):
         _require(self.active is not None, "missing controller reservation")
@@ -302,6 +424,8 @@ class LocalPaperAttempts:
         proof = _proof(self.service.policy, operation, request, claim, dispatch, saved)
         _require(self.store.cache("paper-dispatch/" + operation, request, proof) == proof,
                  "attempt already bound to another dispatch")
+        if proof["timeout"] and proof["observed_tokens"] is None:
+            self.unknown[proof["request_id"]] = proof
         return response
 
     def invoke(self, controller, key, request, schema):
@@ -314,10 +438,12 @@ class LocalPaperAttempts:
             result = store.json(rows[-1]["result_ref"])
             _require(store.cache(call_key, request, result) == result, "cached output changed")
             return schema.model_validate(AgentResult.model_validate(result).payload)
-        if previous and not previous["retryable"]:
+        if previous and not self._authorized(previous):
             raise BackendError("Local Codex failure is not eligible for automatic retry: " + key)
         for ordinal in range(len(rows), MAX_RETRIES + 1):
             operation = f"model/{key}/{ordinal}"
+            if previous:
+                self._verify_retry(previous)
             if ordinal and store.get("research-admission/dispatch/" + key):
                 controller.admit_block("retry-dispatch/" + operation, model_calls=1)
             _require(not budget.reserve(operation, "model", request), "duplicate model reservation")
@@ -333,10 +459,11 @@ class LocalPaperAttempts:
                 tokens = proof["observed_tokens"] if proof else None
                 retryable = bool(proof and proof["retryable"] and isinstance(error, BackendError))
                 failure = {"error": str(error), "usage_known": tokens is not None, "observed_tokens": tokens,
+                           "timeout": bool(proof and proof["timeout"]),
                            "dispatch_id": proof["request_id"] if proof else None, "retryable": retryable}
-                budget.finish(operation, "failed", failure, time.monotonic() - started, tokens or 0)
+                budget.finish(operation, "failed", failure, time.monotonic() - started, tokens)
                 store.event(operation + "/failure", store.get("live_state", {}).get("stage", "created"), str(error))
-                if not retryable:
+                if not (proof and isinstance(error, BackendError) and self._authorized(proof)):
                     raise
                 previous = proof
                 continue

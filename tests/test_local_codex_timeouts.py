@@ -1,0 +1,238 @@
+"""Use a disposable local executable with a real CLI process and child. No models."""
+
+import json
+import os
+import sys
+
+import pytest
+from typer.testing import CliRunner
+
+from scientisttwo.backends import BackendError
+from scientisttwo.live import cli, reporting
+from scientisttwo.live.runtime import LiveBudgetExhausted
+from scientisttwo.research import live_pilot
+from scientisttwo.store import IntegrityError, canonical
+from test_local_codex_retries import KEY, campaign as campaign
+
+
+def executable(c, results):
+    c.config.call_seconds = 2.6  # Relay leaves 2 s for returning the receipt.
+    directory = c.store.root.parent
+    command = directory / "offline-cli"
+    counter = directory / "calls"
+    command.write_text("#!" + sys.executable + "\n" + f"directory={str(directory)!r}\nresults={results!r}\n" + '''
+import json,os,pathlib,sys,subprocess,time
+directory=pathlib.Path(directory)
+counter=directory/"calls"
+prompt=sys.stdin.read()
+with counter.open("a") as f:
+    f.write(str(os.getpid())+"\\n")
+mode=results[len(counter.read_text().splitlines())-1]
+completed={"type":"turn.completed","usage":{"input_tokens":9,"output_tokens":3}}
+def send(event):
+    print(json.dumps(event),flush=True)
+if mode=="success":
+    pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text('{"answer":"ok"}')
+    send(completed)
+    sys.exit(0)
+if mode=="error":
+    send({"type":"error","message":"stream disconnected"})
+    send(completed)
+    sys.exit(0)
+if mode=="child":
+    process=subprocess.Popen([sys.executable,"-I","-S","-c","import time;time.sleep(8)"])
+    (directory/"child").write_text(str(process.pid))
+if mode=="known":
+    send(completed)
+elif mode in ("disconnect", "mixed", "unclassified"):
+    send({"type":"thread.started"})
+    send({"type":"turn.started"})
+    send({"type":"error","message":"stream disconnected"})
+    second={"mixed":"safety refusal","unclassified":"unknown problem"}.get(mode,"connection closed")
+    send({"type":"error","message":second})
+elif mode=="auth":
+    print("authentication failed",file=sys.stderr,flush=True)
+elif mode=="unsafe":
+    send({"type":"item.completed","item":{"type":"command_execution"}})
+elif mode=="refusal":
+    send({"type":"error","message":"safety refusal"})
+elif mode=="ambiguous":
+    print("{",flush=True)
+elif mode=="policy":
+    print("permission denied",file=sys.stderr,flush=True)
+elif mode=="truncated":
+    print("X"*4300000,flush=True)
+elif mode=="invalid":
+    send({"type":"turn.completed","usage":{"input_tokens":5}})
+elif mode=="output":
+    pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text("partial")
+else:
+    send({"type":"turn.started"})
+time.sleep(8)
+''')
+    command.chmod(0o700)
+
+    def run(*, approved=True, **kwargs):
+        return c.run(executable=command, allow_timeout_retries=approved, **kwargs)
+
+    run.counter = counter
+    run.command = command
+    return run
+
+
+def test_reaped_group_unknown_usage_and_audited_resume(campaign):
+    c = campaign
+    run = executable(c, ["child", "success", "success"])
+    with pytest.raises(BackendError, match="--allow-timeout-retries"):
+        run(approved=False)
+    pid = int(run.counter.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.killpg(pid, 0)
+    assert (run.counter.parent / "child").is_file()
+    rows = c.budget.summary()
+    assert len(rows) == 1 and rows[0]["tokens"] is None
+    failed = c.store.json(rows[0]["result_ref"])
+    assert failed["timeout"] and not failed["usage_known"] and failed["observed_tokens"] is None
+    with pytest.raises(BackendError, match="--allow-timeout-retries"):
+        run(approved=False)
+    assert run().answer == "ok"
+    assert run(key="next").answer == "ok"
+    assert run().answer == "ok"
+    assert len(run.counter.read_text().splitlines()) == 3
+    assert [r["tokens"] for r in c.budget.summary()] == [None, 12, 12]
+    summary = c.store.json(c.store.get("live_pilot_model_accounting"))
+    assert summary["unknown_calls"] == [failed["dispatch_id"]]
+    assert summary["known_observed_tokens"] == 24 and summary["total_tokens"] is None
+    assert not summary["usage_complete"] and summary["claimed_calls"] == 3
+    live_pilot.paper_dispatches(c.store, c.config, completed=True)
+    c.store.set("live_state", {"outcome": "fixture", "status": "complete", "reason": "offline"})
+    reporting.write_report(c.store, c.config, synthetic=False)
+    report = c.store.json(c.store.get("live_summary_ref"))
+    assert report["unknown_usage_operations"] == ["model/" + KEY + "/0"]
+    assert report["unknown_usage_attempts"] == 1 and report["total_tokens"] is None
+    assert report["known_observed_tokens"] == 24 and not report["usage_complete"]
+    summary.update(usage_complete=True, unknown_calls=[], total_tokens=24)
+    c.store.set("live_pilot_model_accounting", c.store.put_json(summary))
+    with pytest.raises(IntegrityError):
+        live_pilot.paper_dispatches(c.store, c.config, completed=True)
+
+
+def test_mixed_failures_share_exact_cap(campaign):
+    c = campaign
+    run = executable(c, ["error", "timeout", "known", "error", "success"])
+    for _ in range(2):
+        with pytest.raises(BackendError, match="retry limit"):
+            run()
+    assert [r["tokens"] for r in c.budget.summary()] == [12, None, 12, 12]
+    assert len(run.counter.read_text().splitlines()) == 4
+
+
+@pytest.mark.parametrize("mode", ["auth", "policy", "refusal", "ambiguous", "truncated", "invalid", "unsafe", "output",
+                                  "mixed", "unclassified"])
+def test_nonrecoverable_timeout_does_not_dispatch(campaign, mode):
+    c = campaign
+    run = executable(c, [mode, "success"])
+    with pytest.raises(BackendError):
+        run()
+    with pytest.raises(IntegrityError):
+        run()
+    assert len(run.counter.read_text().splitlines()) == 1
+
+
+def test_missing_group_proof_fails_closed(campaign, monkeypatch):
+    c = campaign
+    run = executable(c, ["timeout", "success"])
+    monkeypatch.setattr("scientisttwo.process._group_gone", lambda _: False)
+    with pytest.raises(BackendError):
+        run()
+    assert len(run.counter.read_text().splitlines()) == 1
+    with pytest.raises(IntegrityError):
+        run()
+
+
+@pytest.mark.parametrize("damage", ["pgid", "usage", "approval", "changed-input", "executable", "deadline"])
+def test_authenticity_and_binding_required(campaign, damage, monkeypatch):
+    c = campaign
+    run = executable(c, ["timeout", "success"])
+    with pytest.raises(BackendError):
+        run(approved=False)
+    folder, = (c.store.root / "model-ledger/claims").iterdir()
+    path = folder / "dispatch.json"
+    info = json.loads(path.read_text())
+    kwargs = {}
+    expected = IntegrityError
+    if damage == "pgid":
+        info["cli_diagnostics"]["paper_timeout"]["pgid"] += 1
+    elif damage == "usage":
+        info["observed_tokens"] = 0
+        info["usage_status"] = "known"
+    elif damage == "approval":
+        info["allow_timeout_retries"] = True
+    elif damage == "changed-input":
+        kwargs = {"inputs": {"evidence": "altered"}}
+    elif damage == "executable":
+        run.command.write_text(run.command.read_text() + "\n")
+    elif damage == "deadline":
+        expected = LiveBudgetExhausted
+        deadline = c.store.get("live_deadline")
+        monkeypatch.setattr("time.time", lambda: deadline + 1)
+    path.write_bytes(canonical(info))
+    with pytest.raises(expected):
+        run(**kwargs)
+    assert len(run.counter.read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("limit", ["max_calls", "token_stop_threshold"])
+def test_known_timeout_consumes_call_and_token_budgets(campaign, limit):
+    c = campaign
+    setattr(c.config, limit, 1 if limit == "max_calls" else 12)
+    run = executable(c, ["known", "success"])
+    with pytest.raises(LiveBudgetExhausted):
+        run()
+    assert c.budget.summary()[0]["tokens"] == 12 and len(run.counter.read_text().splitlines()) == 1
+
+
+def test_failed_timeout_harness_cannot_supply_its_own_termination_proof(campaign):
+    c = campaign
+    c.cli.options = {"timed_out": True}
+    c.cli.code = -9
+    c.cli.events = [{"type": "turn.started"}]
+    with pytest.raises(BackendError):
+        c.run(allow_timeout_retries=True)
+    assert len(c.cli.calls) == 1
+
+
+def test_explicit_run_and_resume_cli_opt_in(campaign, monkeypatch):
+    from scientisttwo.cli import app
+
+    c = campaign
+    manifest = c.store.root.parent / "manifest.json"
+    manifest.write_bytes(canonical(c.config))
+    c.store.set("live_spec_ref", c.store.put_json(c.config))
+    seen = []
+    monkeypatch.setattr(cli, "execute", lambda *args, **kwargs: seen.append(kwargs["allow_timeout_retries"]))
+    for args in (["run", str(manifest)], ["resume"]):
+        for options in ([], ["--allow-timeout-retries"]):
+            result = CliRunner().invoke(cli.app, args + [str(c.store.root), "--allow-live", *options])
+            assert result.exit_code == 0, result.exception
+    result = CliRunner().invoke(app, ["run", str(manifest), "--allow-live", "--allow-timeout-retries"])
+    assert result.exit_code == 0, result.exception
+    assert seen == [False, True, False, True, True]
+
+
+def test_timeout_permission_rejected_outside_local_paper(campaign):
+    c = campaign
+    c.config.development.adapter = "bundled-pilot"
+    with pytest.raises(ValueError, match="direct local"):
+        c.run(allow_timeout_retries=True)
+    assert not c.cli.calls and not c.budget.summary()
+
+def test_two_disconnects_before_reaped_timeout_are_audited(campaign):
+    run = executable(campaign, ["disconnect", "success"])
+    assert run().answer == "ok"
+    assert [row["tokens"] for row in campaign.budget.summary()] == [None, 12]
+    root = campaign.store.root / "model-ledger/claims"
+    receipts = [json.loads(path.read_text()) for path in root.glob("*/dispatch.json")]
+    failed, = [r for r in receipts if r["timed_out"]]
+    assert failed["cli_diagnostics"]["paper_timeout"]["transport_error_events"] == 2
+    live_pilot.paper_dispatches(campaign.store, campaign.config, completed=True)

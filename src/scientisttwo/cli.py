@@ -149,6 +149,7 @@ def run(
     paperorchestra_root: Path | None = None,
     max_prompt_chars: int = typer.Option(200_000, min=1000,
         help="Frozen input-character ceiling for offline agent roles; this is not a model token limit."),
+    allow_timeout_retries: bool = False,
 ):
     """Run a frozen study. An explicit pilot or TaskSpec starts an offline fixture."""
     if task != "pilot":
@@ -160,8 +161,9 @@ def run(
             from .live.cli import run as live_run
 
             root = runs_dir / ("study-" + uuid.uuid4().hex[:12])
-            return live_run(manifest, root, allow_live, allow_literature_network)
-    if allow_live or allow_literature_network:
+            return live_run(manifest, root, allow_live, allow_literature_network,
+                            **({"allow_timeout_retries": True} if allow_timeout_retries else {}))
+    if allow_live or allow_literature_network or allow_timeout_retries:
         raise typer.BadParameter("Live permissions require a frozen study manifest")
     spec = TaskSpec() if task == "pilot" else TaskSpec.model_validate_json(Path(task).read_text())
     settings = Profile.named(profile)

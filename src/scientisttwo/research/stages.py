@@ -164,7 +164,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
             return self.store.json(prior)
         used = self.budget.summary()
         calls = sum(row["kind"] == "model" for row in used)
-        tokens = sum(row["tokens"] for row in used)
+        tokens = sum(row["tokens"] for row in used if row["tokens"] is not None)
         exp = sum(row["kind"] == "experiment" for row in used)
         fraction = 0 if closing else self.config.workflow.closing_fraction
         reserve_calls = max(math.ceil(self.config.max_calls * fraction),

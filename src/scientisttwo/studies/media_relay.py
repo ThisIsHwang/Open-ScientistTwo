@@ -448,6 +448,9 @@ class LocalService:
     def __init__(self, state, policy, *, executable, executor=None, allow_live=False, synthetic=False,
                  paper_harness=False):
         self.paper_harness = paper_harness
+        # Installed only by a direct paper controller. Queue requests cannot
+        # enable the exception or provide their own termination evidence.
+        self.paper_timeouts = None
         from scientisttwo.process import run_process
         if not allow_live and not synthetic:
             raise RelayError("Live relay dispatch requires explicit allow_live=True")
@@ -499,7 +502,8 @@ class LocalService:
                 return result
             raise UnknownDispatch("Claim exists without completion; no automatic redispatch")
         previous = sorted(self.claims.iterdir())
-        tokens = 0
+        tokens, unknown = 0, []
+        timeouts = self.paper_timeouts if self.paper_harness and not self.synthetic else None
         for item in previous:
             if not item.is_dir() or item.is_symlink():
                 raise RelayError("Unexpected claim ledger entry")
@@ -507,8 +511,13 @@ class LocalService:
                 raise UnknownDispatch("An earlier dispatch has unknown completion; no further paid calls")
             receipt = read_json(item / "dispatch.json", 16 * 1024)
             if receipt.get("usage_status") != "known":
+                if timeouts is not None and timeouts.accept_unknown(item, receipt):
+                    unknown.append(item.name)
+                    continue
                 raise UnknownDispatch("Earlier token usage is unknown; no further automatic dispatch")
             tokens += receipt["observed_tokens"]
+        if timeouts is not None and set(unknown) != timeouts.unknown.keys():
+            raise UnknownDispatch("An earlier timeout receipt changed or disappeared")
         if len(previous) >= self.policy.max_calls or tokens >= self.policy.token_stop_threshold:
             raise RelayError("Local model-call or observed-token stop threshold reached")
         if time.time() >= min(request["deadline"], self.policy.expires_at):
@@ -553,7 +562,12 @@ class LocalService:
                         argv[argv.index("image_generation") - 1] = "--enable"
                     elif use_tools:
                         argv = paper_tools.prepare(directory, argv, prompt["inputs"], request["schema"])
-                raw = self.executor(argv, remaining, stdin=request["prompt"], max_output_bytes=OUTPUT_LIMIT)
+                from ..process import run_process
+                reaped = []
+                options = ({"on_timeout_reaped": reaped.append}
+                           if timeouts is not None and self.executor is run_process else {})
+                raw = self.executor(argv, remaining, stdin=request["prompt"], max_output_bytes=OUTPUT_LIMIT,
+                                    **options)
                 observed_tokens, jsonl_diagnostic = usage_diagnostic(raw.stdout)
                 cli_diagnostics = {
                     "schema_version": "codex-dispatch-diagnostic-v1",
@@ -584,6 +598,12 @@ class LocalService:
                 # diagnostics and hashes, following the core backend's failure policy.
                 from scientisttwo.backends import failure_diagnostic
                 result["stderr"] = failure_diagnostic(raw.stdout, raw.stderr)
+                if (reaped and not output_path.is_symlink() and
+                        (not output_path.exists() or output_path.is_file() and not output_path.stat().st_size)):
+                    from ..research.codex_retry import timeout_evidence
+                    marker = timeout_evidence(raw, reaped, result["stderr"], tools=use_tools)
+                    if marker:
+                        cli_diagnostics["paper_timeout"] = marker
                 if raw.code or raw.timed_out or raw.limit_exceeded or raw.stdout_truncated or raw.stderr_truncated:
                     result["stdout"] = ""
                 else:
@@ -611,7 +631,7 @@ class LocalService:
                                 cli_diagnostics["paper_transient"] = marker
                         result.update(code=125, limit_exceeded=event_error)
                         output = None
-                if usage_status == "unknown":
+                if usage_status == "unknown" and "paper_timeout" not in cli_diagnostics:
                     result.update(code=125, stdout="", limit_exceeded="Completed token usage is unknown; automatic dispatch halted")
                     output = None
         result["seconds"] = time.time() - started
@@ -627,6 +647,9 @@ class LocalService:
         publish_new(entry / "dispatch.json", {
             "request_sha256": request_hash, "started_at": started, "completed_at": time.time(),
             "observed_tokens": observed_tokens, "prior_observed_tokens": tokens,
+            **({"allow_timeout_retries": timeouts.allow_timeout_retries,
+                "prior_unknown_calls": len(unknown), "prior_unknown_sha256": sha(canonical(sorted(unknown)))}
+               if timeouts is not None else {}),
             "usage_status": usage_status, "source_sha256": self.policy.source_sha256,
             "cli_diagnostics": cli_diagnostics,
             "relay_sha256": self.policy.relay_sha256,

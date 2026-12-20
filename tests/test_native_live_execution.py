@@ -164,7 +164,7 @@ def test_legacy_native_execution_preserves_its_existing_backend(tmp_path, monkey
     assert len(called) == 1 and called[0]["allow_live"] is True
 
 
-def test_paper_run_and_resume_present_identical_nested_adapter_settings(tmp_path, monkeypatch):
+def paper_config(tmp_path):
     from scientisttwo.research.policy import profile_updates
     from test_scientisttwo_v1 import PROBLEM
 
@@ -172,8 +172,12 @@ def test_paper_run_and_resume_present_identical_nested_adapter_settings(tmp_path
     changes = profile_updates(problem=PROBLEM.model_copy(update={"metric": "process_seconds"}))
     workflow = changes.pop("workflow").model_dump()
     workflow.update(writer_backend="paperorchestra", compiler_image="sha256:" + "1" * 64)
-    spec["development"]["settings"] = {"z": {"two": 2, "one": 1}, "a": ["z", "a"]}
-    config = LiveSpec.model_validate({**spec, **changes, "workflow": workflow})
+    return LiveSpec.model_validate({**spec, **changes, "workflow": workflow})
+
+
+def test_paper_run_and_resume_present_identical_nested_adapter_settings(tmp_path, monkeypatch):
+    config = paper_config(tmp_path)
+    config.development.settings = {"z": {"two": 2, "one": 1}, "a": ["z", "a"]}
     manifest, output = tmp_path / "paper.json", tmp_path / "paper-run"
     manifest.write_text(config.model_dump_json())
     presented = []
