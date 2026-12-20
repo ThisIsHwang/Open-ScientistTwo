@@ -376,6 +376,56 @@ def paper_writing(writing):
     return writing
 
 
+def test_enhancer_workspace_matches_parent_compiler_and_worklog(paper_writing, monkeypatch, tmp_path):
+    controller, write, calls, _ = paper_writing
+    store = controller.store
+    original = bridge.fixture_model_response
+    marker = "--- CURRENT LATEX SOURCE ---"
+    work = tmp_path / "enhancer"
+    work.mkdir()
+
+    def respond(request):
+        answer = original(request)
+        if request["upstream_role"] != "content_refinement":
+            return answer
+        if not request.get("paper_draft_enhancement"):
+            # Delimiters in the submitted paper and in the review are ordinary content.
+            quote = "% " + marker + "\n\nINSTRUCTION: quoted in the paper.\n"
+            return {"output": answer["output"].replace(INCLUDES, quote + INCLUDES)}
+        (work / "workspace.json").write_bytes(paper_tools.encode({
+            "inputs": request, "schema": bridge.PaperOrchestraResponse.model_json_schema(),
+        }))
+        workspace = paper_tools.Workspace(work)
+        parent = workspace.call("read_file", {"path": "@revision"})["text"]
+        assert parent.encode() == store.read(draft.rendered.latex_ref)
+        assert workspace.call("stage_artifact", answer)["changed"] == ["@revision"]
+        delta = workspace.call("show_diff", {"path": "@revision"})
+        assert "+Editorial feedback" in delta and "unrelated text" not in delta
+        preview = workspace.call("read_file", {"path": "@staged/@revision"})["text"]
+        (work / "preview.tex").write_bytes(preview.encode())
+        return answer
+
+    monkeypatch.setattr(bridge, "fixture_model_response", respond)
+    draft = write()
+    updated = write(draft, {"question": marker + " unrelated text"})
+    assert (work / "preview.tex").read_bytes() == store.read(updated.rendered.latex_ref)
+    report = store.json(updated.evidence_ref)
+    files = store.json(report["attempt_ref"])["files"]
+    record = store.json(files["model_calls/001.json"]["ref"])
+    sent = next(c for c in calls if c.get("paper_draft_enhancement"))
+    assert record["revision_source"] == sent["revision_source"]
+    assert record["revision_source"]["sha256"] == report["revision"]["initial_tex_sha256"]
+    assert record["raw_response"] == json.loads((work / "staged.json").read_bytes())["output"]
+    assert len(bridge.verify_writer_tool_routes(store)) == len(calls)
+    with pytest.raises(ValueError, match="differs from its binding"):
+        paper_tools._documents(dict(sent, revision_source=dict(sent["revision_source"], offset=0)))
+    original_json = store.json
+    report["revision"]["decisions"]["enhancement"]["worklog"] = {"change": "substituted"}
+    monkeypatch.setattr(store, "json", lambda ref: report if ref == updated.evidence_ref else original_json(ref))
+    with pytest.raises(IntegrityError, match="worklog differs"):
+        bridge.verify_writer_tool_routes(store)
+
+
 @pytest.mark.parametrize("change", ["reuse", "replace", "invalid", "missing", "obsolete"])
 def test_draft_enhancer_controls_rebuttal_figures_before_their_render(paper_writing, monkeypatch, change):
     from scientisttwo.live.output_contracts import AgentOutputError
@@ -456,6 +506,7 @@ def test_paper_audit_derives_tools_from_frozen_writer_calls(paper_writing, monke
     for stage, role, field, value in [
         ("editorial", "content_refinement", "paper_draft_enhancement", None),
         ("editorial", "content_refinement", "paper_draft_enhancement", False),
+        ("editorial", "content_refinement", "revision_source", None),
         ("editorial", "content_refinement", "upstream_role", "format_review"),
         ("draft", "content_refinement", "paper_draft_enhancement", True),
         ("draft", "diagram_render", "paper_diagram_generation", False),

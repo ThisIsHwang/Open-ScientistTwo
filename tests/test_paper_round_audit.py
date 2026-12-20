@@ -95,3 +95,57 @@ def test_repaired_full_success_preserves_hypothesis_until_full_critique(tmp_path
                          (store.put_json(trial), "live-trial/" + key))
         with pytest.raises(IntegrityError, match="scaling handoff changed"):
             verify_paper(store, controller.config)
+
+
+def test_evolution_replaces_duplicates_before_coding_and_audits_pool(tmp_path):
+    controller, store, roles = make(tmp_path)
+    scripted = controller.backend.responder
+
+    def respond(role, inputs):
+        value = scripted(role, inputs)
+        if role == "evolve" and roles.count(role) == 1:
+            value["idea"].update(title="Renamed proposal", hypothesis="  SYNTHETIC  offset mechanism 2  ")
+        elif role == "evolve":
+            assert inputs["duplicate_hypothesis"].strip() == "SYNTHETIC  offset mechanism 2"
+        if role == "paper_attribution":
+            value.update(decision="Reject", supporting_control_ids=[])
+        return value
+
+    controller.backend.responder = respond
+    with closing(store):
+        assert controller.run()["outcome"] == "unsupported_contribution"
+        assert roles.count("evolve") == 2 and roles.count("implement") == 4
+        assert roles.count("novelty_checker") == 6
+        assert verify_paper(store, controller.config)[0]["full_good"] == 4
+        plan = store.json(store.get("paper/round/1"))
+        assert plan["evolution_replacements"] == 1
+        assert plan["proposals"][1]["title"] == "Evolution 2"
+        store.set("paper/round/1", store.put_json(dict(plan, evolution_replacements=0)))
+        with pytest.raises(IntegrityError, match="evolution duplicate"):
+            verify_paper(store, controller.config)
+
+
+def test_engineers_converging_on_same_hypothesis_count_once_for_early_stop(tmp_path):
+    controller, store, roles = make(tmp_path)
+    scripted = controller.backend.responder
+
+    def respond(role, inputs):
+        if role == "engineer":
+            return {**with_offset(inputs["candidate"], 0.4).model_dump(),
+                    "revised_hypothesis": "Shared repaired offset hypothesis"}
+        value = scripted(role, inputs)
+        if role == "critic" and inputs["evidence"]["observation"]["id"] in (
+                "search/0/0/full/0", "search/0/1/full/0"):
+            value["decision"] = "Engineer"
+        if role == "paper_attribution":
+            value.update(decision="Reject", supporting_control_ids=[])
+        return value
+
+    controller.backend.responder = respond
+    with closing(store):
+        assert controller.run()["outcome"] == "unsupported_contribution"
+        report = verify_paper(store, controller.config)[0]
+        assert report["full_good"] == 4
+        assert report["full_good_trials"] == 5
+        assert roles.count("evolve") == 2
+        assert len(store.get("paper/successes")) == 5

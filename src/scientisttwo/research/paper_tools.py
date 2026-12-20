@@ -125,9 +125,57 @@ def catalog(schema):
     ]
 
 
+def revision_text(prompt, span):
+    """Read the exact character range fixed before adding feedback and captions."""
+    if not isinstance(span, dict) or set(span) != {"offset", "length", "sha256"}:
+        raise ValueError("Invalid manuscript source binding")
+    start, length = span["offset"], span["length"]
+    if (type(start) is not int or type(length) is not int or start < 0 or length <= 0
+            or start + length > len(prompt)):
+        raise ValueError("Invalid manuscript source range")
+    text = prompt[start:start + length]
+    if sha256(text.encode()).hexdigest() != span["sha256"]:
+        raise ValueError("Manuscript source differs from its binding")
+    return text
+
+
+def extract_latex(text):
+    """One deterministic source for the isolated workspace and writer runtime."""
+    fence = "```latex"
+    if text.count(fence) > 1:
+        raise ValueError("Multiple LaTeX blocks in a single manuscript response")
+    if fence in text:
+        text, closing, _ = text.partition(fence)[2].partition("```")
+        if not closing:
+            raise ValueError("Unclosed LaTeX block in manuscript response")
+    if text.count(r"\begin{document}") > 1 or text.count(r"\end{document}") > 1:
+        raise ValueError("Multiple LaTeX documents in a single manuscript response")
+    return text.strip()
+
+
+def public_source_documents(context):
+    """Expose only adapter-declared public code. Never resolve names against a tree."""
+    if not isinstance(context, dict):
+        return {}
+    execution = context.get("execution_contract")
+    study = context.get("study_contract")
+    execution = execution if isinstance(execution, dict) else {}
+    study = study if isinstance(study, dict) else {}
+    docs = {}
+    for files in (execution.get("read_only_sources", {}), study.get("fixed_sources", {})):
+        for path, text in files.items():
+            docs["@readonly/" + path] = text
+    for excerpt in execution.get("source_excerpts", []):
+        for fragment in excerpt["fragments"]:
+            lines = f"L{fragment['start_line']}-L{fragment['end_line']}"
+            docs[f"@excerpt/{excerpt['path']}#{lines}"] = fragment["text"]
+    return docs
+
+
 def _documents(inputs):
     docs = {}
     for name in ("task", "contract", "full_contract"):
+        docs.update(public_source_documents(inputs.get(name)))
         editable = (
             inputs.get(name, {}).get("editable_source")
             if isinstance(inputs.get(name), dict)
@@ -147,6 +195,9 @@ def _documents(inputs):
     # Make the incumbent inspectable without shadowing the executed ablation.
     for entry in inputs.get("ablation", {}).get("reference_files", []):
         docs["@reference/" + entry["path"]] = entry.get("materialized_content", entry["content"])
+    for path, text in inputs.get("public_sources", {}).items():
+        if path.startswith(("@readonly/", "@excerpt/")):
+            docs[path] = text
     for name in (
         "authoritative_manuscript",
         "feedback",
@@ -162,8 +213,14 @@ def _documents(inputs):
         if value:
             docs["@" + name] = value if isinstance(value, str) else json.dumps(value, indent=2)
     marker = "--- CURRENT LATEX SOURCE ---"
-    if marker in docs.get("@prompt", ""):
-        tex = docs["@prompt"].rsplit(marker, 1)[1]
+    if "revision_source" in inputs:
+        docs["@revision"] = revision_text(docs["@prompt"], inputs["revision_source"])
+    elif (inputs.get("paper_draft_enhancement") is True
+          and marker in docs.get("@prompt", "")):
+        # Legacy requests lacked the exact range. Never guess between markers.
+        if docs["@prompt"].count(marker) != 1:
+            raise ValueError("Ambiguous legacy manuscript source")
+        tex = docs["@prompt"].partition(marker)[2]
         docs["@revision"] = (
             tex.partition("\n\nINSTRUCTION:")[0]
             .partition("\n\nOutput the Full Revised LaTeX")[0]
@@ -259,8 +316,11 @@ class Workspace:
             )
         elif "output" in artifact:
             output = artifact["output"]
-            if "@revision" in self.original and "```latex" in output:
-                output = output.rsplit("```latex", 1)[1].partition("```")[0].strip()
+            if "@revision" in self.original:
+                output = extract_latex(output)
+                if "revision_source" in self.inputs:
+                    # Match the direct enhancer's compiler input byte for byte.
+                    output += "\n"
             if self.inputs.get("upstream_role") == "plot_code":
                 output = output.partition("```python")[2].partition("```")[0] if "```python" in output else output
                 changes["plot.py"] = output.strip()

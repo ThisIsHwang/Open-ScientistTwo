@@ -171,6 +171,17 @@ class PaperAblationDesigns(AblationDesigns):
     plans: list[PaperAblationDesign] = Field(min_length=1, max_length=6)
 
 
+class PaperAblationBatch(PaperAblationDesigns):
+    """Section 3.4 chooses the number of plans for the selected method."""
+
+    plans: list[PaperAblationDesign] = Field(min_length=1)
+
+
+def paper_ablation_schema(workflow):
+    # Retain the exact capped schema for previously frozen writer campaigns.
+    return PaperAblationBatch if workflow.version == 2 else PaperAblationDesigns
+
+
 class MethodDisposition(Record):
     action: Literal["ChangeMethod", "NoMethodChange"]
     reason: str = Field(min_length=1)

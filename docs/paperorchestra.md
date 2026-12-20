@@ -22,13 +22,20 @@ adds `booktabs` when necessary to support the table commands requested by the
 pinned section prompt. `template-compatibility.json` records the source and
 staged digests. The upstream template stays unchanged.
 
-The local campaign allows up to 54 writer model calls per writing pass, plus
-one evidence-binding call. It configures a three-reviewer internal ensemble
-and up to three content refinements. These operating limits share the campaign
-budget. PaperOrchestra's internal reviews guide editing. The independent
+The local campaign reserves an estimated 54 writer calls and one evidence
+binding call when deciding whether to start writing. A pass with many figures
+can exceed that estimate within the campaign's call, token and time budgets.
+For example, the nine-figure test uses 68 writer calls. Archived workflows with
+a fixed allowance retain it. New campaigns use three internal reviewers and
+allow up to three content refinements. PaperOrchestra's internal reviews guide editing. The independent
 [ScholarPeer assessment](scientisttwo.md#review-evidence-and-stopping)
 provides the score that governs rebuttal. There is no additional editorial
 critic between writing and ScholarPeer.
+
+The enhancer identifies the manuscript by its recorded character range and
+SHA-256 digest. Review text containing a source marker cannot substitute a
+different draft. The workspace diff and compilation use a shared LaTeX parser
+that rejects ambiguous manuscripts.
 
 ## Literature review on a new ScientistTwo draft
 

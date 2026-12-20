@@ -12,11 +12,18 @@ from test_research_workflow import with_offset
 from test_scientisttwo_v1 import make
 
 
+def use_archived_seed_policy(controller):
+    # The two-attempt seed policy belongs to manifests with a fixed writer allowance.
+    frozen = controller.config.model_dump()
+    frozen["workflow"].update(version=1, novelty_attempts=2, paperorchestra_max_calls=54)
+    controller.config.workflow = LiveSpec.model_validate(frozen).workflow
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_seed_query_is_public_scoped_and_bound_to_the_frozen_lookup(tmp_path, legacy):
     controller, store, roles = make(tmp_path, reject=True)
     if legacy:
-        controller.config.workflow.novelty_attempts = 2
+        use_archived_seed_policy(controller)
     respond = controller.backend.responder
     searches = []
 
@@ -113,7 +120,7 @@ def test_seed_coverage_is_not_novelty_and_duplicates_get_feedback(tmp_path):
 
 def test_legacy_zero_novelty_obeys_frozen_attempt_limit(tmp_path):
     controller, store, roles = make(tmp_path)
-    controller.config.workflow.novelty_attempts = 2
+    use_archived_seed_policy(controller)
     assert LiveSpec.model_validate_json(controller.config.model_dump_json()) == controller.config
     respond = controller.backend.responder
 

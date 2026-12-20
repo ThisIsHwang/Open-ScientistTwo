@@ -9,7 +9,7 @@ verified records to the writing agents. Offline exports use frozen literature.
 from __future__ import annotations
 
 import builtins
-from dataclasses import asdict, dataclass, field
+from dataclasses import InitVar, asdict, dataclass, field
 import hashlib
 import json
 from pathlib import Path
@@ -18,6 +18,8 @@ import shutil
 import time
 from types import ModuleType, SimpleNamespace
 from typing import Protocol
+
+from ...research.paper_tools import extract_latex
 
 
 UPSTREAM_REVISION = "ca1b3fa01c2970fc7cda32d16245db38d57b3f56"
@@ -89,12 +91,34 @@ class RuntimeConfig:
     allow_live: bool = False
     allow_synthetic_pdf: bool = False
 
-    def __post_init__(self):
+    # This input is not serialized into the report. The controller continues
+    # reserving every operation individually, including those from failed drafts.
+    campaign: InitVar[object | None] = None
+
+    @classmethod
+    def from_controller(cls, controller, **options):
+        cfg = controller.config
+        limit = cfg.workflow.paperorchestra_max_calls
+        tokens = cfg.token_stop_threshold or 2_000_000
+        seconds = controller.budget.remaining()
+        return cls(
+            model_name=cfg.model,
+            max_model_calls=cfg.max_calls if limit is None else limit,
+            max_tokens=tokens if limit is None else min(tokens, 2_000_000),
+            timeout_seconds=seconds if limit is None else min(seconds, 14_400),
+            campaign=cfg if limit is None else None,
+            allow_live=not controller.backend.synthetic,
+            **options,
+        )
+
+    def __post_init__(self, campaign):
+        calls, tokens, seconds = (120, 2_000_000, 14_400) if campaign is None else (
+            campaign.max_calls, campaign.token_stop_threshold, campaign.campaign_seconds)
         if (not self.model_name or not 0 <= self.max_reflections <= 3
                 or not 1 <= self.review_ensemble <= 3
-                or not 1 <= self.max_model_calls <= 120
-                or not 1 <= self.max_tokens <= 2_000_000
-                or not 1 <= self.timeout_seconds <= 14_400):
+                or not 1 <= self.max_model_calls <= calls
+                or not 1 <= self.max_tokens <= tokens
+                or not 1 <= self.timeout_seconds <= seconds):
             raise ValueError("Invalid bounded PaperOrchestra runtime configuration")
 
 
@@ -113,6 +137,7 @@ class ModelRequest:
     response_kind: str
     media: tuple[MediaPart, ...] = ()
     timeout_seconds: float = 120
+    revision_source: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -262,8 +287,7 @@ def _parse_json(text: str):
 
 
 def _parse_latex(text: str):
-    match = re.search(r"```latex\s*(.*?)```", text, re.DOTALL)
-    result = (match[1] if match else text).strip()
+    result = extract_latex(text)
     if not result or r"\begin{document}" not in result or r"\end{document}" not in result:
         raise ValueError("Expected a complete LaTeX document")
     return result
@@ -324,7 +348,7 @@ class _Runtime:
         return MediaPart(path, mime_type, _sha(path.read_bytes()))
 
     def call(self, *, prompt="", contents=(), images=(), model_name=None,
-             generation_configs=None, result_parsing_func=None, **kwargs):
+             generation_configs=None, result_parsing_func=None, revision_source=None, **kwargs):
         self.remaining()
         if len(self.calls) >= self.config.max_model_calls:
             raise _Abort("PaperOrchestra model-call budget exhausted")
@@ -379,7 +403,7 @@ class _Runtime:
                              ]))
         request = ModelRequest(role, "\n\n".join(text for text in texts if text),
                                model_name or self.config.model_name, kind, tuple(media),
-                               self.remaining())
+                               self.remaining(), revision_source)
         if len(request.prompt.encode()) > 4_000_000:
             raise _Abort("PaperOrchestra prompt exceeds the bounded input limit")
         record = {"index": len(self.calls) + 1, "role": role, "status": "started",
@@ -387,6 +411,8 @@ class _Runtime:
                   "synthetic": self.transport.synthetic, "prompt": request.prompt,
                   "media": [{"path": str(x.path.relative_to(self.output)),
                              "mime_type": x.mime_type, "sha256": x.sha256} for x in media]}
+        if revision_source is not None:
+            record["revision_source"] = dict(revision_source)
         self.calls.append(record)
         log = self.output / "model_calls" / f"{record['index']:03d}.json"
         log.parent.mkdir(exist_ok=True)
@@ -550,7 +576,7 @@ def write_outline(runtime, materials, writeup, output, *, cutoff=None):
 
 def _enhance_submission(runtime, materials, writeup, raw_tex, plotting):
     """§3.5 gives an existing submission to the enhancer, followed by ScholarPeer."""
-    prompt = (
+    prefix = (
         "Revise the supplied manuscript in place. Follow the frozen review and supplemental "
         "evidence, preserving all unsupported or failed requests as limitations. Update the "
         "text, affected tables, figures and captions consistently. Preserve the format. "
@@ -562,13 +588,17 @@ def _enhance_submission(runtime, materials, writeup, raw_tex, plotting):
         + (writeup / "guidelines.md").read_text()
         + "\n--- EXPERIMENT LOG ---\n" + (materials / "experimental_log.md").read_text()
         + "\n--- BIBLIOGRAPHY ---\n" + (writeup / "references.bib").read_text()
-        + "\n--- CURRENT LATEX SOURCE ---\n" + raw_tex.read_text()
-        + "\n\nINSTRUCTION: Supply the full revised source and a worklog."
+        + "\n--- CURRENT LATEX SOURCE ---\n"
     )
-    response = runtime.call(prompt=prompt, result_parsing_func=_parse_refinement)
+    source = raw_tex.read_bytes().decode()
+    response = runtime.call(
+        prompt=prefix + source + "\n\nINSTRUCTION: Supply the full revised source and a worklog.",
+        revision_source={"offset": len(prefix), "length": len(source), "sha256": _sha(source.encode())},
+        result_parsing_func=_parse_refinement,
+    )
     revised = json.loads(response["parsed_response"])
     tex = revised["latex"]
-    if tex.strip() == raw_tex.read_text().strip():
+    if tex.strip() == source.strip():
         raise _Abort("The draft enhancer did not revise the submission")
     return revised
 

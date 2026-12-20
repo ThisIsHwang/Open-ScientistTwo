@@ -35,6 +35,8 @@ def test_default_study(tmp_path, monkeypatch):
     assert config.workflow.paper == PROBLEM and config.call_seconds == 1800
     assert config.max_experiments == 180 and config.development.epsilon == 0
     assert config.workflow.writer_backend == "paperorchestra" and config.workflow.require_pdf
+    assert config.workflow.version == 2
+    assert config.workflow.paperorchestra_max_calls is None
     assert config.workflow.paperorchestra_reflections == 3
     assert config.workflow.paperorchestra_plotting == "paperbanana"
     assert config.workflow.paperorchestra_discovery == "outline"
@@ -42,7 +44,7 @@ def test_default_study(tmp_path, monkeypatch):
     for name, value in [
         ("paperorchestra_reflections", 1), ("paperorchestra_plotting", "supplied"),
         ("paperorchestra_literature", "frozen"), ("paperorchestra_discovery", "legacy"),
-        ("writing_refinements", 1),
+        ("writing_refinements", 1), ("paperorchestra_max_calls", 54), ("novelty_attempts", 2),
     ]:
         altered = config.model_dump()
         altered["workflow"][name] = value

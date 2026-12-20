@@ -238,7 +238,7 @@ def _verified_seed_order(store, config):
             assessments[key.removesuffix("/novelty")] = (result.model_dump(mode="json"), inputs["other_seeds"])
         if answer.get("seed_decision") == "Accept" and answer["score"] > 0:
             require(index not in accepted, "repeated seed acceptance")
-            accepted[index] = (idea.title, answer["score"])
+            accepted[index] = (idea.title, answer["score"], idea.hypothesis)
     if limit is None:
         _verify_seed_collection(store, config, assessments)
     require(set(accepted) == set(range(config.workflow.seed_ideas)), "incomplete accepted seeds")
@@ -330,14 +330,20 @@ def _verify_search(store, config):
 
     problem = config.workflow.paper
     sign = 1 if problem.direction == "maximize" else -1
+    from .stages import proposal_identity
     history, successes = [], []
+    winners = set()
     protocol = store.json(store.get("paper/protocol"))
+    distinct = protocol.get("idea_pool") == "distinct_hypotheses"
+    if config.workflow.version == 2:
+        require(distinct, "missing idea set policy")
     engineered = protocol.get("engineering") == "hypothesis_and_code"
     if config.workflow.novelty_attempts is None:
         require(protocol.get("novelty_stage") == "seed_only" and protocol.get("seed_query") == "proposal",
                 "missing seed collection protocol")
     ranked = _verified_seed_order(store, config) if protocol.get("novelty_stage") == "seed_only" else []
     queue = iter(ranked)
+    known = {proposal_identity(entry[2]) for entry in ranked}
     offered = []
 
     def trial(key, phase, *, title=None, can_engineer=False, repair_paths=None):
@@ -356,6 +362,7 @@ def _verify_search(store, config):
             "search trial differs from its proposal or execution: " + key,
         )
         history.append(key)
+        known.add(proposal_identity(saved["idea"]["hypothesis"]))
         decision = saved["decision"]["decision"]
         if result.status == "success" and not approved_screen(store, result):
             require(
@@ -383,6 +390,7 @@ def _verify_search(store, config):
             if phase == "full":
                 require(sign * (result.value - problem.reported_value) > 0, "invalid full-set gain")
                 successes.append(key)
+                winners.add(proposal_identity(saved["idea"]["hypothesis"]) if distinct else key)
         return decision
 
     def evaluate(prefix, phase, title=None, *, repair_paths=None):
@@ -412,14 +420,30 @@ def _verify_search(store, config):
             "round schedule changed: " + key,
         )
         if ranked and k:
-            evolution, evolved = _agent(store, f"evolve/{k}")
-            inputs = evolution["inputs"]
-            require(
-                evolution["role"] == "evolve"
-                and [t["id"] for t in inputs["attempts"]] == offered
-                and [d["trial_id"] for d in inputs["diagnostics"]] == offered,
-                "evolution history changed",
-            )
+            previous = None
+            count = plan.get("evolution_replacements", 0)
+            require(type(count) is int and count >= 0, "invalid evolution replacement count")
+            for attempt in range(count + 1):
+                name = f"evolve/{k}" + (f"/replacement/{attempt}" if attempt else "")
+                evolution, evolved = _agent(store, name)
+                inputs = evolution["inputs"]
+                require(
+                    evolution["role"] == "evolve"
+                    and [t["id"] for t in inputs["attempts"]] == offered
+                    and [d["trial_id"] for d in inputs["diagnostics"]] == offered,
+                    "evolution history changed",
+                )
+                if distinct:
+                    hypothesis = evolved["idea"]["hypothesis"]
+                    require(
+                        inputs.get("duplicate_hypothesis") == previous
+                        and (proposal_identity(hypothesis) in known) == (attempt < count),
+                        "invalid evolution duplicate or replacement",
+                    )
+                    previous = hypothesis
+            if distinct:
+                require(plan["proposals"][1]["title"] == evolved["idea"]["title"],
+                        "round proposal differs from evolution")
         for j, proposal in enumerate(plan["proposals"]):
             prefix = f"search/{k}/{j}"
             repair_paths = None
@@ -428,7 +452,7 @@ def _verify_search(store, config):
                 idea = request["inputs"]["idea"]
                 if proposal["kind"] == "seed":
                     require(
-                        (proposal["title"], idea["novelty_score"]) == next(queue, None)
+                        (proposal["title"], idea["novelty_score"], idea["hypothesis"]) == next(queue, None)
                         and proposal["title"] == idea["title"],
                         "seed novelty order changed",
                     )
@@ -437,10 +461,16 @@ def _verify_search(store, config):
                         idea["novelty_score"] is None and idea["novelty_scope"] == "not_assessed",
                         "unverified evolved novelty score",
                     )
+                    if distinct:
+                        require(idea["hypothesis"] == evolved["idea"]["hypothesis"],
+                                "evolved hypothesis changed before implementation")
                     if protocol.get("search_repair_scope") == "implementation_and_full_handoff":
                         require(request["inputs"]["change_plan"] == evolved["change_plan"],
                                 "evolved implementation changed the declared edit plan")
                         repair_paths = evolved["change_plan"]["changed_files"]
+            if distinct:
+                first = store.cached("live-trial/" + prefix + "/subset/0", {"key": prefix + "/subset/0"})
+                require(first and first["idea"] == idea, "screened proposal changed before execution")
             if not evaluate(prefix, "subset", proposal["title"], repair_paths=repair_paths):
                 continue
             handoff = prefix + "/full-handoff"
@@ -477,9 +507,9 @@ def _verify_search(store, config):
                 repair_paths = list(dict.fromkeys(repair_paths + extra))
             evaluate(prefix, "full", repair_paths=repair_paths)
             # A planned evolved proposal need not run if the seed just met the target.
-            if len(successes) == config.success_target:
+            if len(winners) == config.success_target:
                 break
-        if len(successes) == config.success_target:
+        if len(winners) == config.success_target:
             break
     require(not plans, "unexpected search round after termination")
     for prefix in ("live-trial/", "development/"):
@@ -498,19 +528,19 @@ def _verify_search(store, config):
             and selection["selected_id"] in successes,
             "selector did not receive all full-set successes",
         )
-    return successes
+    return successes, len(winners)
 
 
-def _verify_control_review(store, control, context):
+def _verify_control_review(store, config, control, context):
     """A viable plan and an independent check of executed changes must both pass."""
     from .audit import _agent
-    from .contracts import PaperAblationDesigns
+    from .contracts import paper_ablation_schema
     from .paper import AblationFinding
 
     group, index, _ = control.id.rsplit("/", 2)
     request, plans = _agent(store, group + "/plans")
     require(request["role"] == "ablation_planner", "missing ablation plan")
-    parsed = PaperAblationDesigns.model_validate(plans)
+    parsed = paper_ablation_schema(config.workflow).model_validate(plans)
     require(index.isdigit() and int(index) < len(parsed.plans), "invalid control plan")
     plan = parsed.plans[int(index)]
     request, answer = _agent(store, control.id + "/rules")
@@ -612,7 +642,7 @@ def _verify_full_set_change(store, config, key, incumbent, feedback):
 def _verify_ablation_reference(store, config, stage, incumbent):
     """Check all controls against this cycle's selected execution, even before a revision."""
     from .audit import _agent, _observation
-    from .contracts import PaperAblationDesigns
+    from .contracts import paper_ablation_schema
 
     request, output = _agent(store, stage + "/plans")
     best = request["inputs"]["incumbent"]
@@ -627,8 +657,30 @@ def _verify_ablation_reference(store, config, stage, incumbent):
         and not store.get("request/" + stage + "/matched/rules"),
         "duplicate full-set ablation reference",
     )
+    schema = paper_ablation_schema(config.workflow)
+    plans = schema.model_validate(output).plans
+    if config.workflow.version == 2:
+        count = sum(plan.design_review.decision != "Reject" for plan in plans)
+        require(
+            request["schema"] == schema.model_json_schema()
+            and "max_plans" not in request["inputs"]
+            and request["inputs"].get("recommended_plans") == config.workflow.max_ablation_plans,
+            "ablation plan recommendation or schema changed",
+        )
+        for part, calls, runs in (("planning", 1, 0), ("execution", 2 * count + 1, count)):
+            key = f"{stage}/{part}"
+            ref = store.get("research-admission/" + key)
+            if part == "execution" and not count:
+                require(not ref, "unexpected ablation admission for rejected plans")
+                continue
+            block = store.json(ref) if ref else {}
+            require(
+                block.get("key") == key and block.get("status") == "admitted"
+                and block.get("required_model_calls") == calls and block.get("required_experiments") == runs,
+                "ablation admission differs from the executable plans",
+            )
     controls = []
-    for index, plan in enumerate(PaperAblationDesigns.model_validate(output).plans):
+    for index, plan in enumerate(plans):
         if plan.design_review.decision == "Reject":
             continue
         key = f"{stage}/{index}"
@@ -743,10 +795,11 @@ def verify_paper(store, config):
         and protocol["scholarpeer"]["review_cutoff"] == problem.review_cutoff,
         "protocol or model changed",
     )
-    successes = _verify_search(store, config)
+    successes, distinct_count = _verify_search(store, config)
     report = {
         "outcome": outcome,
-        "full_good": len(successes),
+        "full_good": distinct_count,
+        "full_good_trials": len(successes),
         "coding_harness": protocol["coding_harness"],
         "verified_tool_calls": 0 if synthetic else _verify_tool_calls(store, config),
         "input_id": problem.benchmark_id,
@@ -793,13 +846,20 @@ def verify_paper(store, config):
     )
     ledger = store.json(bundle["ledger_ref"])
     verify_evidence_ledger(store, ledger)
-    if "full" not in measured:
-        entries = ledger["entries"]
+    entries = ledger["entries"]
+    if config.workflow.version == 2:
+        require(("full" in measured) == any(rule.max_degradation is not None
+                                            for rule in metric_specs(config).values()),
+                "relative guardrail reference differs from the declared metrics")
+    if ("full" not in measured or config.workflow.version == 2
+            or PUBLISHED_TARGET in entries):
         target = entries.get(PUBLISHED_TARGET, {})
         require(
             target.get("value") == problem.reported_value
             and entries.get(target.get("selected_full_id"), {}).get("observation_id") == selected_id
-            and entries.get(target.get("reproduced_subset_id"), {}).get("observation_id") == baseline.id,
+            and entries.get(target.get("reproduced_subset_id"), {}).get("observation_id") == measured["subset"]["id"]
+            and ("full" not in measured or
+                 entries.get(target.get("reproduced_full_id"), {}).get("observation_id") == measured["full"]["id"]),
             "manuscript and selected method comparison differ",
         )
     measured = {k for k, v in ledger["observations"].items() if v["status"] == "success"}
@@ -855,7 +915,7 @@ def verify_paper(store, config):
             "control comparison changed",
         )
         if protocol.get("control_review") == "planner_and_executed_source":
-            _verify_control_review(store, control, context)
+            _verify_control_review(store, config, control, context)
     compliance = store.json(integrity["specification"])
     require(
         finding_cleared(compliance["decision"])

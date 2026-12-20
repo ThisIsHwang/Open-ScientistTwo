@@ -187,6 +187,11 @@ research campaign count separately. HTTP requests have a separate limit.
 The prompts have slots for review guidelines and few-shot examples.
 The exact values used by ScientistTwo were unavailable. The default is a local
 ICLR-style rubric on a 1–10 scale and no examples. Both slots are configurable.
+The reviewer returns a structured report and one overall score. Only the
+controller applies the score threshold. Report sections are preserved separately
+through rebuttal and meta-review. The supplemental planner retains a local
+10,000-character limit per question or weakness. Earlier serialized review
+requests use their original schema during verification.
 The split across aspects is also unspecified. We group related subclaims into
 one to nine primary contributions, reserve at least one soundness question and
 assign the rest of the ten questions to soundness. The controller schedules

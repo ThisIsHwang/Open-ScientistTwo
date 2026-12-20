@@ -291,10 +291,12 @@ class LiveSpec(Record):
                                      "network_literature", "literature", "closing_fraction",
                                      "writing_refinements", "paperorchestra_discovery",
                                      "paperorchestra_literature", "paperorchestra_plotting",
-                                     "paperorchestra_reflections", "paperorchestra_ensemble",
-                                     "paperorchestra_max_calls"))
+                                     "paperorchestra_reflections", "paperorchestra_ensemble"))
+                    # Preserve frozen campaigns with the former per-write-up cap.
+                    or (self.workflow.version == 1 and self.workflow.paperorchestra_max_calls != 54)
                     # Fixed at two in pre-§3.1 frozen campaigns.
-                    or self.workflow.novelty_attempts not in (None, 2)
+                    or (self.workflow.novelty_attempts is not None and
+                        (self.workflow.version != 1 or self.workflow.novelty_attempts != 2))
                     or self.workflow.writer_backend != "paperorchestra"
                     or self.workflow.paperorchestra_writing_scope != "upstream"):
                 raise ValueError("ScientistTwo loop, search provider, baseline or PaperOrchestra settings changed")

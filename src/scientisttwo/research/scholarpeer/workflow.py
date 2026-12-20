@@ -11,13 +11,14 @@ import json
 import re
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from ...live.output_contracts import AgentOutputError
 from ...models import Record
 from ...store import canonical, digest, IntegrityError
+from ..reviews import ScholarPeerReview as Review
 from ..reviews import ScientificReview
-from .prompts import BUNDLE_SHA256, GUIDELINES, INSTRUCTION, render, search_scope
+from .prompts import BUNDLE_SHA256, GUIDELINES, INSTRUCTION, LEGACY_GUIDELINES, render, search_scope
 from .search import ScholarSearch, normalize, _terms
 
 TEXT = Annotated[str, Field(min_length=1, max_length=5000)]
@@ -133,11 +134,18 @@ class Answer(Record):
     answer: TEXT
 
 
-class Review(ScientificReview):
+class LegacyReview(ScientificReview):
+    # Keep the exact old title and description for archived request hashes.
+    model_config = ConfigDict(title="Review")
     strengths: list[TEXT] = Field(min_length=1)
     weaknesses: list[TEXT]
     questions: list[TEXT]
     limitations_and_ethics: TEXT
+
+
+def recorded_review(payload):
+    schema = LegacyReview if "schema_version" in payload else Review
+    return schema.model_validate(payload)
 
 
 SCHEMAS = {
@@ -209,8 +217,10 @@ def _check_refs(result, offered, used):
 
 
 def _convert(result):
-    # Preserve the full G.8 result separately. The original scientific review
-    # contract passes all review text to the planner, enhancer and meta-review.
+    # Carry each G.8 section verbatim. Only old receipts flattened the report
+    # into the pilot's bounded summary, with headings added by the controller.
+    if isinstance(result, Review):
+        return result
     data = result.model_dump(include=set(ScientificReview.model_fields))
     for field in ("strengths", "weaknesses", "questions", "limitations_and_ethics"):
         values = getattr(result, field)
@@ -279,7 +289,8 @@ def rebuttal_coverage(store, negotiation, executions, rejected):
 
 
 def run_review(
-    key, problem, manuscript, tex, search, ask, validate_review, bundle_ref, *, prior_reviews=()
+    key, problem, manuscript, tex, search, ask, validate_review, bundle_ref, *,
+    prior_reviews=(), legacy_review=False,
 ):
     calls = []
 
@@ -293,7 +304,8 @@ def run_review(
             inputs["search_results"] = records
             inputs["search_scope"] = search_scope(problem.search_provider)
         call_key = f"{key}/peer_{name}{suffix}"
-        reply = ask(call_key, "peer_" + name, inputs, SCHEMAS[name], validator=check)
+        schema = LegacyReview if legacy_review and name == "review" else SCHEMAS[name]
+        reply = ask(call_key, "peer_" + name, inputs, schema, validator=check)
         calls.append(
             {
                 "key": call_key,
@@ -492,10 +504,16 @@ def run_review(
     def check_final(value):
         validate_review(_convert(bind_peer_concerns(value, prior_reviews)))
 
+    format_instruction = (
+        "Use score_scale 10. Supply all report sections within 10000 combined characters. "
+        if legacy_review else "Use score_scale 10. Keep report sections separate. "
+    )
     final = invoke(
         "review",
         {
-            "review_guidelines": problem.review_guidelines or GUIDELINES,
+            "review_guidelines": problem.review_guidelines or (
+                LEGACY_GUIDELINES if legacy_review else GUIDELINES
+            ),
             "summary": summary.summary,
             "qa_pairs_text": _json(qa),
             "paper_text": tex,
@@ -503,8 +521,8 @@ def run_review(
         },
         check=check_final,
         contract=(
-            "Use score_scale 10. Supply all report sections within 10000 combined characters. "
-            "Use stable local IDs for genuine concerns. Leave ledger and claim ID lists empty "
+            format_instruction
+            + "Use stable local IDs for genuine concerns. Leave ledger and claim ID lists empty "
             "when those identifiers are unavailable. Do not invent objections or experimental "
             "requests to justify a score. Report a scientific judgment only."
         ),
@@ -528,6 +546,7 @@ def run_review(
             item.source_id for item in scout.missing_baselines + scout.missing_datasets
         ],
         "review": linked.model_dump(),
+        **({} if legacy_review else {"review_format": "scholarpeer-g8"}),
         **({"original_review": final.model_dump()} if linked != final else {}),
         "scope": "Independent Codex max execution of ScholarPeer v2",
     }
@@ -563,7 +582,7 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
     key = f"method/{method}/rebuttal/{index}"
     request, output = _agent(store, key + "/plans")
     feedback = request["inputs"]["feedback"]
-    concerns = rebuttal_concerns(key, Review.model_validate(trace["review"]))
+    concerns = rebuttal_concerns(key, recorded_review(trace["review"]))
     if (
         request["role"] != "rebuttal_planner"
         or feedback.get("scholarpeer_ref") != ref
@@ -771,6 +790,7 @@ def verify_reviews(store, config):
                 check,
                 bundle_ref,
                 prior_reviews=prior_reviews,
+                legacy_review="review_format" not in trace,
             )
         except (AgentOutputError, ValueError, KeyError) as exc:
             raise IntegrityError("Cannot replay ScholarPeer evidence: " + key) from exc

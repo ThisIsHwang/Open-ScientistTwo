@@ -351,9 +351,7 @@ def _measurement_id(observation_id, metric):
 
 
 def paper_comparison_context(problem, baselines, best):
-    """Identify the external target and the two distinct measured roles in §3.2."""
-    if "full" in baselines:
-        return None
+    """Keep the §3.2 publication target independent of local guardrail runs."""
     paper = _plain(problem)
     metric = paper["metric"]
     return {
@@ -363,6 +361,8 @@ def paper_comparison_context(problem, baselines, best):
         "numeric_provenance": "original_paper_reported_value",
         "selected_full_id": _measurement_id(_plain(best["result"])["id"], metric),
         "reproduced_subset_id": _measurement_id(_plain(baselines["subset"])["id"], metric),
+        **({"reproduced_full_id": _measurement_id(_plain(baselines["full"])["id"], metric)}
+           if "full" in baselines else {}),
     }
 
 
@@ -383,6 +383,13 @@ def _verify_paper_comparison(store, target, entries):
             or canonical(store.json(subset["observation_ref"])) != canonical(
                 baseline["reproduced"].get("subset"))):
         raise IntegrityError("Paper comparison requires the reproduced subset and selected full measurements")
+    if "full" in baseline["reproduced"]:
+        full = entries.get(target.get("reproduced_full_id"), {})
+        if (full.get("kind") != "measured" or full.get("phase") != "full"
+                or full["observation_id"] == selected["observation_id"]
+                or full["protocol_hash"] != selected["protocol_hash"]
+                or canonical(store.json(full["observation_ref"])) != canonical(baseline["reproduced"]["full"])):
+            raise IntegrityError("Paper comparison requires the matched local full guardrail reference")
     expected = paper_comparison_context(published, baseline["reproduced"],
                                         {"result": {"id": selected["observation_id"]}})
     if canonical(target) != canonical(expected):

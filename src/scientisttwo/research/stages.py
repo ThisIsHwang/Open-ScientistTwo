@@ -10,7 +10,7 @@ from ..live.parent_edits import (ParentChangePlan, apply_parent_patch, ParentEdi
 from ..live.source_tree import candidate_snapshot, compare_source_trees
 from ..live.runtime import LiveBudgetExhausted
 from ..store import canonical, IntegrityError
-from .contracts import (BaselinePlan, FullSetHandoff, SelectionReview, AblationDesigns, PaperAblationDesigns,
+from .contracts import (BaselinePlan, FullSetHandoff, SelectionReview, AblationDesigns, paper_ablation_schema,
                         ControlReview, MethodDisposition, PaperScalingHandoff,
                         SeedProposal, recorded_hypothesis)
 from .literature import (LiteratureConfig, NoveltyAssessment, SeedNoveltyAssessment,
@@ -49,10 +49,13 @@ class ResearchAdmissionDeferred(RuntimeError):
     """An optional block was not admitted so existing evidence can be closed out."""
 
 
-def _seed_collision(idea, existing, rejected=()):
-    def normalize(text):
-        return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+def proposal_identity(text):
+    """Treat changes in spacing, capitalization or compatibility forms as duplicates."""
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
+
+def _seed_collision(idea, existing, rejected=()):
+    normalize = proposal_identity
     for field in ("title", "hypothesis"):
         value = normalize(getattr(idea, field))
         if not value:
@@ -91,7 +94,9 @@ class ResearchStages(PaperStages, DiagnosticStages):
         if self.paper_mode:
             # §3.5 routes one PaperOrchestra pass directly to ScholarPeer.
             # The evidence binding is separate from the upstream writer calls.
-            return self.config.workflow.paperorchestra_max_calls + 1
+            # Keep the previous 54-call allowance as an admission estimate.
+            # The outline (and thus the number of figures) is not available yet.
+            return (self.config.workflow.paperorchestra_max_calls or 54) + 1
         if self.config.workflow.writer_backend == "paperorchestra":
             # Every inner upstream call, binding response and independent writing
             # critic consumes the same campaign ledger and admission allowance.
@@ -503,11 +508,20 @@ class ResearchStages(PaperStages, DiagnosticStages):
         # full protocol. Only the control variants are new observations.
         matched = ablation_reference(self.store, self.config, best) if self.paper_mode else None
         limit = self.config.workflow.max_ablation_plans
-        screens = limit if self.paper_mode else 0
-        self.admit_block(key + "/planning", model_calls=self.ablation_calls() + screens,
-                         experiments=limit if self.paper_mode else limit + 1, optional=True)
+        schema = paper_ablation_schema(self.config.workflow) if self.paper_mode else AblationDesigns
+        dynamic = self.paper_mode and self.config.workflow.version == 2
+        if dynamic:
+            self.admit_block(key + "/planning", model_calls=1)
+            scope = {"recommended_plans": limit,
+                     "plan_count_policy": "Choose the number of plans needed to isolate this method's "
+                                          "contributions. The recommendation is not a limit or quota."}
+        else:
+            screens = limit if self.paper_mode else 0
+            self.admit_block(key + "/planning", model_calls=self.ablation_calls() + screens,
+                             experiments=limit if self.paper_mode else limit + 1, optional=True)
+            scope = {"max_plans": limit}
         plans = self.ask(key + "/plans", "ablation_planner", {
-            "incumbent": best, "max_plans": self.config.workflow.max_ablation_plans,
+            "incumbent": best, **scope,
             **({"problem": self.experiment_problem(),
                 "reproduced_baseline": (self.baselines.get("full") or self.baselines["subset"]).model_dump(),
                 "design_goal": "Isolate each proposed contribution through matched component "
@@ -519,8 +533,14 @@ class ResearchStages(PaperStages, DiagnosticStages):
                 "confound_policy": "List actual unresolved confounds in known_confounds. Describe precautions in invariants. Confounded comparisons can only be diagnostic."} if self.paper_mode else {}),
             "task": self.adapter.context(),
             "evidence_package": self.evidence_package([best["result"]], trials=self.trials),
-        }, PaperAblationDesigns if self.paper_mode else AblationDesigns)
-        if len(plans.plans) > self.config.workflow.max_ablation_plans:
+        }, schema)
+        if dynamic:
+            # One coder and one specification check per executable plan, then
+            # one attribution review. Rejected designs require none of these.
+            count = sum(p.design_review.decision != "Reject" for p in plans.plans)
+            if count:
+                self.admit_block(key + "/execution", model_calls=2 * count + 1, experiments=count)
+        elif len(plans.plans) > limit:
             raise AgentOutputError("Ablation plan limit exceeded")
         evidence = []
         for index, plan in enumerate(plans.plans):
@@ -716,8 +736,11 @@ class ResearchStages(PaperStages, DiagnosticStages):
         self.admit_block(attempt_key + "/writing", model_calls=self.writing_calls(),
                          closing=True)
         from .manuscript import paper_comparison_context
+        # Older frozen writer campaigns omitted the publication when a local
+        # full reference had also been executed for relative guardrails.
         paper_comparison = (paper_comparison_context(self.config.workflow.paper, self.baselines, best)
-                            if self.paper_mode and "full" not in self.baselines else None)
+                            if self.paper_mode and ("full" not in self.baselines
+                                or self.config.workflow.version == 2) else None)
         evidence = include_phase_baselines(evidence, self.baselines)
         history_request = {"schema_version": "research-history-context-v1"}
         history_snapshot = self.store.cached("writer-history/" + key, history_request)

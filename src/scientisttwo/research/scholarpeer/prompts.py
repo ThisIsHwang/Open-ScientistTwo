@@ -16,6 +16,14 @@ BUNDLE_SHA256 = "bd9f51fd6fe70df647c595de181c8cd57d1c370853911ad69ff54d21daf4ac7
 SOURCE = "arXiv:2601.22638v2"
 EVALUATORS = ("hmax", "pairwise", "gains")
 GUIDELINES = (
+    "Review the anonymous submission as an ICLR reviewer. Summarize the contribution, "
+    "strengths, weaknesses and questions for the authors. Discuss limitations and potential "
+    "ethical issues. Evaluate originality, significance, soundness, clarity, evidence and "
+    "reproducibility. Explain your independent overall ICLR rating on the 1–10 scale."
+)
+
+# Older transcripts bound this exact text into the published G.8 placeholder.
+LEGACY_GUIDELINES = (
     "Review the anonymous submission as an ICLR reviewer. Summarize its claims, strengths, "
     "weaknesses, questions for the authors, limitations and potential ethical issues. "
     "Assess originality, significance, soundness, clarity, evidence and reproducibility. "

@@ -361,3 +361,74 @@ def test_draft_edit_preserves_raw_upstream_response(tmp_path, phase):
     delta = workspace.call("show_diff", {"path": "@revision"})
     assert "-Title A" in delta and "+Title B" in delta and "worklog" not in delta
     assert json.loads((tmp_path / "staged.json").read_text()) == answer
+
+
+@pytest.mark.parametrize("join", ["\n", "\n```\n```latex\n"])
+def test_draft_preview_and_runtime_reject_multiple_manuscripts(tmp_path, join):
+    from scientisttwo.integrations.paperorchestra.runtime import _parse_refinement
+
+    tex = r"\begin{document}FIRST\end{document}"
+    inputs = {"upstream_role": "content_refinement", "paper_draft_enhancement": True,
+              "prompt": "--- CURRENT LATEX SOURCE ---\n" + tex + "\n\nINSTRUCTION: edit"}
+    (tmp_path / "workspace.json").write_bytes(
+        tools.encode({"inputs": inputs, "schema": {"properties": {"output": {}}}})
+    )
+    workspace = tools.Workspace(tmp_path)
+    assert workspace.call("read_file", {"path": "@revision"})["text"] == tex
+    raw = "```json\n{}\n```\n```latex\n" + tex + join + tex.replace("FIRST", "SECOND") + "\n```"
+    with pytest.raises(ValueError, match="Multiple LaTeX"):
+        workspace.call("stage_artifact", {"output": raw})
+    assert not (tmp_path / "staged.json").exists()
+    with pytest.raises(ValueError, match="Multiple LaTeX"):
+        _parse_refinement(raw)
+    with pytest.raises(ValueError, match="Ambiguous legacy"):
+        tools._documents(dict(inputs, prompt=inputs["prompt"] + "\n--- CURRENT LATEX SOURCE ---"))
+
+
+def test_paper_alignment_shares_only_declared_public_helper_code(tmp_path, monkeypatch):
+    from test_prepared_command_contract import contract_fixture
+    from test_scientisttwo_v1 import make
+
+    prepared = tmp_path / "prepared"
+    prepared.mkdir()
+    adapter, _ = contract_fixture(prepared, "cifar10")
+    reference = prepared / "reference"
+    (reference / "evaluator.py").write_text("NEVER_DISCLOSE = True")
+    with (reference / "family_worker.py").open("a") as stream:
+        stream.write("\n# OMITTED_WORKER_SOURCE\n")
+    contract = adapter.context()["execution_contract"]
+    controller, store, _ = make(tmp_path / "campaign")
+    previous = controller.adapter.context()
+    fixed = {"model.py": "def build(): return 1\n"}
+    context = dict(previous, execution_contract=contract, study_contract={"fixed_sources": fixed})
+    monkeypatch.setattr(controller.adapter, "context", lambda: context)
+    received = {}
+    original = controller.backend.responder
+
+    def capture(role, inputs):
+        if role in ("paper_rules", "paper_alignment", "implement"):
+            received[role] = inputs
+        return original(role, inputs)
+
+    controller.backend.responder = capture
+    try:
+        state = controller.run()
+        assert state["outcome"] == "development_improvement", state
+        public = received["paper_alignment"]["public_sources"]
+        assert public["@readonly/train.py"] == (reference / "train.py").read_text()
+        assert public["@readonly/model.py"] == fixed["model.py"]
+        snippets = [v for k, v in public.items() if k.startswith("@excerpt/family_worker.py#")]
+        assert any("def predict_batch(" in text for text in snippets)
+        assert "NEVER_DISCLOSE" not in json.dumps(public)
+        assert "OMITTED_WORKER_SOURCE" not in json.dumps(public)
+        assert "@readonly/family_worker.py" not in public
+        for role in ("paper_rules", "paper_alignment", "implement"):
+            files = tools._documents(received[role])
+            assert public.items() <= files.items()
+            # The synthetic campaign has its own editable train.py. A helper
+            # with the same basename must never replace the executed code.
+            assert files.get("train.py") != public["@readonly/train.py"]
+            assert files.get("model.py") != public["@readonly/model.py"]
+        assert not tools.public_source_documents(previous)
+    finally:
+        store.close()

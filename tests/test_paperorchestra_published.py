@@ -151,6 +151,9 @@ def test_writer_distinguishes_published_target_and_measured_full_baseline(contex
     baselines = {"subset": subset}
     if full_reference:
         baselines["full"] = observation(store, "baseline/full")
+        baseline = store.json(store.get("paper/baseline"))
+        baseline["reproduced"]["full"] = baselines["full"].model_dump()
+        store.set("paper/baseline", store.put_json(baseline))
     target = paper_comparison_context(PROBLEM, baselines, {"result": selected.model_dump()})
     ledger = build_evidence_ledger(store, [*baselines.values(), selected], sources(), paper_comparison=target)
     original = bridge.fixture_model_response
@@ -168,19 +171,69 @@ def test_writer_distinguishes_published_target_and_measured_full_baseline(contex
     manifest = store.json(result.rendered.manifest_ref)
     verify_bound_manifest(store, manifest, expected_image_digest=IMAGE)
     assert {request["upstream_role"] for request in writing} == {"section_writing", "content_refinement"}
-    if full_reference:
-        assert PUBLISHED_TARGET not in ledger["entries"]
-        assert all("full reproduced baseline" in request["instruction"] for request in writing)
-        assert "Published target &" not in latex
-        return
     for request in writing:
         assert "published target" in request["instruction"]
-        assert "full reproduced baseline" not in request["instruction"]
+        assert ("full reproduced baseline" in request["instruction"]) == full_reference
+        assert ("No full baseline was reproduced" in request["instruction"]) != full_reference
         assert request["paper_contract"]["comparison"][PUBLISHED_TARGET] == target
+        if full_reference:
+            measured = request["paper_contract"]["comparison"][target["reproduced_full_id"]]
+            assert measured["observation_id"] == baselines["full"].id
+            assert measured["per_seed"] and measured["value"] == baselines["full"].value
+            assert "relative guardrails" in request["instruction"]
     main = latex.split("longtable}")[1]
     assert "Published target & 0.735" in main and "Selected full measurement & 0.78" in main
     assert "Reproduced subset baseline" not in main
     assert "Reproduced subset baseline" in latex
     bound = store.json(manifest["writer"]["bindings_ref"])["numeric_values"]
-    assert [value["evidence_id"] for value in bound[:3]] == [
-        PUBLISHED_TARGET, target["selected_full_id"], target["reproduced_subset_id"]]
+    expected = [PUBLISHED_TARGET, target["selected_full_id"]]
+    if full_reference:
+        assert "Reproduced full baseline & 0.6" in main
+        assert "Only the subset baseline was reproduced" not in latex
+        expected.append(target["reproduced_full_id"])
+    expected.append(target["reproduced_subset_id"])
+    assert [value["evidence_id"] for value in bound[:len(expected)]] == expected
+
+
+@pytest.mark.parametrize("fault", ["missing", "selected", "different_protocol"])
+def test_local_guardrail_measurement_requires_a_distinct_matched_full_run(store, fault):
+    subset, selected, _ = references(store)
+    full = observation(store, "baseline/full", seeds=(8, 9, 10) if fault == "different_protocol" else (0, 1, 2))
+    baselines = {"subset": subset.model_dump(), "full": full.model_dump()}
+    store.set("paper/baseline", store.put_json({"published": PROBLEM.model_dump(), "reproduced": baselines}))
+    target = paper_comparison_context(PROBLEM, baselines, {"result": selected.model_dump()})
+    if fault == "missing":
+        del target["reproduced_full_id"]
+    elif fault == "selected":
+        target["reproduced_full_id"] = target["selected_full_id"]
+    with pytest.raises(IntegrityError, match="matched local full"):
+        build_evidence_ledger(store, [subset, full, selected], paper_comparison=target)
+
+
+def test_full_guardrails_preserve_the_publication_through_writing_and_audit(tmp_path, monkeypatch):
+    from test_scientisttwo_v1 import make, verify_paper
+
+    monkeypatch.setattr("scientisttwo.research.literature.time.sleep", lambda _: None)
+    controller, store, _ = make(tmp_path, publication=0.70, relative_guardrail=True)
+    try:
+        result = controller.run()
+        assert result["outcome"] == "development_improvement", result
+        selected = store.get("live_frozen")["best"]["result"]
+        proof = store.json(store.get("paper/current_integrity"))
+        ledger = store.json(proof["ledger_ref"])
+        target = ledger["entries"][PUBLISHED_TARGET]
+        assert target["value"] == 0.70
+        assert not {"per_seed", "protocol_hash", "observation_ref"} & target.keys()
+        for phase, baseline in controller.baselines.items():
+            measured = ledger["entries"][target[f"reproduced_{phase}_id"]]
+            assert measured["observation_id"] == baseline.id and measured["value"] == 1.0
+        assert ledger["entries"][target["selected_full_id"]]["observation_id"] == selected["id"]
+        alignment = store.json(store.get("request/" + proof["alignment_key"]))["inputs"]
+        assert alignment["published_target"] == target
+        comparison = store.json(store.get("request/" + selected["id"] + "/critic"))["inputs"]["comparison"]
+        assert comparison["delta"] == pytest.approx(0.70 - selected["value"])
+        assert comparison["reproduced_delta"] == pytest.approx(1.0 - selected["value"])
+        report = verify_paper(store, controller.config)[0]
+        assert report["gain_percent"] == pytest.approx(100 * (0.70 - selected["value"]) / 0.70)
+    finally:
+        store.close()

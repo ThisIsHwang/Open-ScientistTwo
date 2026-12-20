@@ -103,7 +103,7 @@ def make(
     )
     workflow = changes.pop("workflow").model_dump()
     workflow.update(
-        writer_backend="paperorchestra", compiler_image=IMAGE, paperorchestra_max_calls=54
+        writer_backend="paperorchestra", compiler_image=IMAGE
     )
     values.update(
         **changes,
@@ -161,7 +161,8 @@ def make(
             return {
                 "idea": {
                     "title": f"Evolution {roles.count(role)}",
-                    "hypothesis": "Reduce offset",
+                    "hypothesis": ("Reduce offset" if roles.count(role) == 1
+                                   else f"Test alternative offset {roles.count(role)}"),
                     "novelty_score": None,
                     "novelty_scope": "not_assessed",
                     "source_ids": ["task"],
@@ -278,7 +279,7 @@ def make(
                     "scientific_review", {"supplementary_coverage": roles.count(role) > 1}
                 )
                 return {
-                    **raw,
+                    **{k: raw[k] for k in ("summary", "score", "score_scale", "concerns")},
                     "strengths": ["reproducible"],
                     "weaknesses": ["synthetic"],
                     "questions": ["More tests?"],

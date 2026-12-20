@@ -284,15 +284,21 @@ def _json_bytes(value):
     return json.dumps(value, sort_keys=True, indent=2, allow_nan=False).encode() + b"\n"
 
 
-PUBLISHED_COMPARISON_INSTRUCTION = (
-    "Compare the selected full measurement (selected_full_id) with the original paper's "
-    "published target (published:target). Identify the paper and reported table. "
-    "No full baseline was reproduced. Report the reproduced subset baseline "
-    "(reproduced_subset_id) separately as screening evidence. Never compare a subset "
-    "measurement directly with a full result. The published aggregate has no measured "
-    "seed values here. Do not infer matched samples, paired statistics, uncertainty or "
-    "significance against that published value."
-)
+def published_comparison_instruction(target):
+    local = (
+        "Report the full reproduced baseline (reproduced_full_id) separately as the measured "
+        "reference for relative guardrails. Keep the published target as the primary comparison."
+        if "reproduced_full_id" in target else "No full baseline was reproduced."
+    )
+    return (
+        "Compare the selected full measurement (selected_full_id) with the original paper's "
+        "published target (published:target). Identify the paper and reported table. "
+        f"{local} Report the reproduced subset baseline "
+        "(reproduced_subset_id) separately as screening evidence. Never compare a subset "
+        "measurement directly with a full result. The published aggregate has no measured "
+        "seed values here. Do not infer matched samples, paired statistics, uncertainty or "
+        "significance against that published value."
+    )
 
 
 def _experimental_log(ledger):
@@ -300,7 +306,7 @@ def _experimental_log(ledger):
     if PUBLISHED_TARGET in ledger["entries"]:
         lines += [
             "Measured values are committed observations. The published target is an external reference.",
-            PUBLISHED_COMPARISON_INSTRUCTION,
+            published_comparison_instruction(ledger["entries"][PUBLISHED_TARGET]),
             "Paired comparisons require recorded measurements with identical metrics, protocols and seeds.",
         ]
     else:

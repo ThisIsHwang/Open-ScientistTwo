@@ -71,7 +71,8 @@ class PaperProblem(Record):
 
 
 class ResearchPolicy(Record):
-    version: Literal[1] = 1
+    # Manifest revisions identify immutable historical contracts, never a CLI switch.
+    version: Literal[1, 2] = 1
     profile: Literal[
         "offline-pilot", "research-pilot", "paper-methodology", "scientisttwo-codex-max"
     ] = "research-pilot"
@@ -103,7 +104,8 @@ class ResearchPolicy(Record):
     paperorchestra_reference_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     paperorchestra_reflections: int = Field(default=1, ge=1, le=3)
     paperorchestra_ensemble: int = Field(default=3, ge=1, le=3)
-    paperorchestra_max_calls: int = Field(default=24, ge=1, le=120)
+    # Standalone/pilot limits remain frozen. New studies share the campaign limit.
+    paperorchestra_max_calls: int | None = Field(default=24, ge=1, le=120)
     # Optional adapter mitigation, not a model token cap. None retains the
     # original complete-response request and its existing 250000-character schema.
     paperorchestra_max_response_chars: int | None = Field(
@@ -117,6 +119,10 @@ class ResearchPolicy(Record):
 
     @model_validator(mode="after")
     def pdf_contract(self):
+        if self.version == 2 and self.profile != PAPER_PROFILE:
+            raise ValueError("The revised research manifest requires ScientistTwo")
+        if (self.paperorchestra_max_calls is None) != (self.version == 2):
+            raise ValueError("Writer budget differs from the frozen manifest version")
         if self.novelty_attempts is None and self.profile != PAPER_PROFILE:
             raise ValueError("Pilot novelty screening requires an attempt count")
         if self.paperorchestra_literature == "hybrid" and self.profile != PAPER_PROFILE:
@@ -146,13 +152,14 @@ def profile_updates(name=PAPER_PROFILE, *, problem: PaperProblem | None = None):
         return {
             "engine_version": "research-v2",
             "workflow": ResearchPolicy(
+                version=2,
                 profile=name,
                 paper=problem,
                 paperorchestra_literature="hybrid",
                 paperorchestra_discovery="outline",
                 paperorchestra_plotting="paperbanana",
                 paperorchestra_reflections=3,
-                paperorchestra_max_calls=54,
+                paperorchestra_max_calls=None,
                 seed_ideas=(problem.initial_count if problem else 2) + 4,
                 novelty_attempts=None,
                 baseline_mode="reconstruct_from_sources",

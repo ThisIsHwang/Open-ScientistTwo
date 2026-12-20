@@ -25,7 +25,7 @@ from ...live.runtime import AmbiguousCall
 from ...models import Record
 from ...research.manuscript import PUBLISHED_TARGET, ManuscriptRecord, RenderedManuscript
 from ...store import IntegrityError, canonical, digest, file_digest
-from .evidence import PUBLISHED_COMPARISON_INSTRUCTION, export_evidence_bundle, verify_evidence_bundle
+from .evidence import export_evidence_bundle, published_comparison_instruction, verify_evidence_bundle
 from .pdf_tools import ContainerPdfTools, PdfCompilationError
 from .writer_context import build_writer_context, writing_scope_instruction
 from .runtime import (
@@ -418,6 +418,11 @@ class ControllerTransport:
                     "content_refinement", "format_revision"
                 }:
                     inputs["paper_draft_enhancement"] = True
+                    if request.revision_source is not None:
+                        from ...research.paper_tools import revision_text
+                        if revision_text(request.prompt, request.revision_source) != self.previous_latex:
+                            raise IntegrityError("Draft Enhancer workspace differs from its parent")
+                        inputs["revision_source"] = request.revision_source
                     inputs["instruction"] = (
                         EVIDENCE_AUTHORITY_INSTRUCTION + " Execute the supplied revision with the "
                         "ScientistTwo manuscript tools. Stage the complete requested output with "
@@ -433,11 +438,12 @@ class ControllerTransport:
                     inputs["paper_contract"]["comparison"] = {
                         PUBLISHED_TARGET: target,
                         **{target[k]: self.ledger["entries"][target[k]]
-                           for k in ("selected_full_id", "reproduced_subset_id")},
+                           for k in ("selected_full_id", "reproduced_subset_id", "reproduced_full_id")
+                           if k in target},
                     }
                 if request.role in {"section_writing", "content_refinement"}:
                     comparison = (
-                        " " + PUBLISHED_COMPARISON_INSTRUCTION +
+                        " " + published_comparison_instruction(target) +
                         " Include the published target and selected full measurement in the main comparison table"
                         if target else
                         " Include a main comparison table with the full reproduced baseline and selected method"
@@ -591,7 +597,7 @@ def failed_writer_receipts(store, key):
 
 def verify_writer_tool_routes(store):
     """Determine paper tool requirements from sealed writer logs, independent of request flags."""
-    from ...research.paper_tools import ENHANCERS
+    from ...research.paper_tools import ENHANCERS, _documents
     from .plotting import REVIEWED_FIGURE_ROLES, figure_review_context, verify_revision_plan
     from .runtime import _parse_refinement
 
@@ -655,6 +661,7 @@ def verify_writer_tool_routes(store):
             if (not result or record["index"] != index or record["status"] != "completed"
                     or request["role"] != "paperorchestra_model" or sent.get("upstream_role") != role
                     or sent.get("prompt") != record["prompt"]
+                    or sent.get("revision_source") != record.get("revision_source")
                     or [(m["sha256"], m["mime_type"]) for m in sent.get("media", [])]
                     != [(m["sha256"], m["mime_type"]) for m in record["media"]]
                     or result["payload"].get("output") != record["raw_response"]
@@ -662,11 +669,23 @@ def verify_writer_tool_routes(store):
                     or sent.get("paper_diagram_generation", False) is not (role == "diagram_render")):
                 raise IntegrityError("PaperOrchestra tool route differs from sealed writer call: " + name)
             if direct and role == "content_refinement":
-                if parent.decode() not in record["prompt"] or feedback.decode() not in record["prompt"]:
+                try:
+                    # Older sealed attempts have only the delimiter-based preview.
+                    expected = parent.decode() if "revision_source" in sent else parent.decode().strip()
+                    source = _documents(sent).get("@revision")
+                    staged = json.loads(_parse_refinement(record["raw_response"]))
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise IntegrityError("Invalid Draft Enhancer manuscript handoff") from exc
+                if (source != expected or parent.decode() not in record["prompt"]
+                        or feedback.decode() not in record["prompt"]):
                     raise IntegrityError("Draft Enhancer did not receive its manuscript and feedback")
-                staged = json.loads(_parse_refinement(record["raw_response"]))
                 if store.read(files["final_paper.tex"]["ref"]) != (staged["latex"] + "\n").encode():
                     raise IntegrityError("Compiled manuscript differs from the Draft Enhancer handoff")
+                decisions = {"enhancement": {"outcome": "COMPILED", "worklog": staged["json"]}}
+                worklog = files.get("content_refinement_workdir/content_refinement_worklog.json")
+                if (not worklog or canonical(store.json(worklog["ref"])) != canonical(decisions)
+                        or canonical(report["revision"].get("decisions")) != canonical(decisions)):
+                    raise IntegrityError("Recorded worklog differs from the Draft Enhancer handoff")
                 if "plotting" in report:
                     verify_revision_plan(report["plotting"], staged["json"], feedback)
                     figure_context = figure_review_context(feedback.decode(), staged["latex"])
@@ -732,13 +751,9 @@ def _run_official(controller, key, inputs, ledger, identity, pdf_tools, previous
             swap_policy=workflow.paperorchestra_swap_policy)
     pdf = BudgetedPdfTools(controller, key, pdf_tools, identity)
     transport = ControllerTransport(controller, key, ledger, pdf, previous_latex=previous_latex)
-    runtime_config = RuntimeConfig(model_name=config.model,
-        max_reflections=workflow.paperorchestra_reflections,
-        review_ensemble=workflow.paperorchestra_ensemble,
-        max_model_calls=workflow.paperorchestra_max_calls,
-        max_tokens=min(config.token_stop_threshold or 2_000_000, 2_000_000),
-        timeout_seconds=min(controller.budget.remaining(), 14_400),
-        allow_live=not controller.backend.synthetic, allow_synthetic_pdf=pdf.synthetic)
+    runtime_config = RuntimeConfig.from_controller(
+        controller, max_reflections=workflow.paperorchestra_reflections,
+        review_ensemble=workflow.paperorchestra_ensemble, allow_synthetic_pdf=pdf.synthetic)
     options = {}
     if previous_latex is None and inputs.get("paperorchestra_literature_ref"):
         ref = inputs["paperorchestra_literature_ref"]
@@ -831,7 +846,7 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
                 "swap_policy": workflow.paperorchestra_swap_policy,
                 "max_reflections": workflow.paperorchestra_reflections,
                 "review_ensemble": workflow.paperorchestra_ensemble,
-                "max_model_calls": workflow.paperorchestra_max_calls}
+                "max_model_calls": workflow.paperorchestra_max_calls or config.max_calls}
     identity["literature_mode"] = getattr(workflow, "paperorchestra_literature", "frozen")
     identity["plotting"] = {
         "mode": getattr(workflow, "paperorchestra_plotting", "supplied"),

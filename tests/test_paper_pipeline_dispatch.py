@@ -13,8 +13,20 @@ from test_scientisttwo_v1 import PROBLEM, make
 
 
 def test_default_dispatch_from_search_through_revised_figures_and_grading(tmp_path, monkeypatch):
+    run_writer(tmp_path, monkeypatch, plans=[DIAGRAM, PLOT], includes=INCLUDES, retry=True)
+
+
+def test_figure_eight_scale_draft_under_campaign_budget(tmp_path, monkeypatch):
+    # ScientistTwo p.10 reports nine figures. A pass with these nine, no
+    # redraws and three internal reflections needs more than 54 calls.
+    plans = [DIAGRAM] + [dict(PLOT, figure_id=f"results{i}") for i in range(8)]
+    includes = "".join("\\includegraphics{figures/" + p["figure_id"] + ".png}\n" for p in plans)
+    run_writer(tmp_path, monkeypatch, plans=plans, includes=includes, retry=False)
+
+
+def run_writer(tmp_path, monkeypatch, *, plans, includes, retry):
     monkeypatch.setattr(literature.time, "sleep", lambda _: None)
-    controller, store, _ = make(tmp_path, rebuttal=True, provider=PROBLEM.search_provider)
+    controller, store, _ = make(tmp_path, rebuttal=retry, provider=PROBLEM.search_provider)
     original = controller.backend.responder
     images = store.root / "model-ledger/figures"
     images.mkdir(parents=True, exist_ok=True)
@@ -45,13 +57,13 @@ def test_default_dispatch_from_search_through_revised_figures_and_grading(tmp_pa
             image = png(actions.count(step))
             (images / (digest(image) + ".png")).write_bytes(image)
             return {"output": digest(image)}
-        if step == "section_writing" and actions.count(step) == 1:
+        if retry and step == "section_writing" and actions.count(step) == 1:
             return {"output": "Malformed draft after both agents completed"}
         text = original(role, inputs)["output"]
         if step == "outline":
-            text = json.dumps(dict(json.loads(text), plotting_plan=[DIAGRAM, PLOT]))
-        if step in {"section_writing", "content_refinement"} and INCLUDES not in text:
-            text = text.replace(r"\end{document}", INCLUDES + r"\end{document}")
+            text = json.dumps(dict(json.loads(text), plotting_plan=plans))
+        if step in {"section_writing", "content_refinement"} and includes not in text:
+            text = text.replace(r"\end{document}", includes + r"\end{document}")
         return {"output": text}
 
     controller.literature_transport = send
@@ -60,16 +72,23 @@ def test_default_dispatch_from_search_through_revised_figures_and_grading(tmp_pa
     with closing(store):
         state = controller.run()
         assert state["outcome"] == "development_improvement", state
-        assert actions.count("outline") == actions.count("literature_review") == 2
-        assert actions.count("section_writing") == 2
-        assert actions.count("diagram_render") == actions.count("plot_code") == 3
-        for prefix in ("method/0/draft/0", "method/0/draft/0/writeup/2"):
+        assert controller.config.workflow.paperorchestra_max_calls is None
+        attempts = ["method/0/draft/0"]
+        if retry:
+            attempts.append("method/0/draft/0/writeup/2")
+            assert actions.count("diagram_render") == actions.count("plot_code") == 3
+        else:
+            assert len(actions) == 68 and actions.count("figure_caption") == 9
+            assert actions.count("diagram_render") == 1 and actions.count("plot_code") == 8
+        assert actions.count("outline") == actions.count("literature_review") == len(attempts)
+        assert actions.count("section_writing") == len(attempts)
+        for prefix in attempts:
             plan = store.json(store.get(f"paperorchestra-literature/{prefix}/manuscript"))
             assert plan["provider"] == "openalex_s2"
             assert plan["synthesis"]["call_ref"] and plan["plotting_ref"]
         assert len(writer.verify_writer_tool_routes(store)) == len(actions)
         audit = verify_paper(store, controller.config)[0]
-        assert audit["verified_reviews"] == 2
+        assert audit["verified_reviews"] == (2 if retry else 1)
         assert audit["verified_score_replays"] > 0
         assert not store.verify()
         count = len(actions)

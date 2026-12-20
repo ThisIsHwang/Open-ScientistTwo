@@ -33,6 +33,8 @@ def comparison_rows(ledger):
     if not target:
         return {}
     return {"Published target": PUBLISHED_TARGET, "Selected full measurement": target["selected_full_id"],
+            **({"Reproduced full baseline": target["reproduced_full_id"]}
+               if "reproduced_full_id" in target else {}),
             "Reproduced subset baseline": target["reproduced_subset_id"]}
 
 
@@ -97,9 +99,11 @@ class EvidenceFixtureTransport:
                  r"\section{Recorded development measurements}"]
         if rows := comparison_rows(self.ledger):
             target = self.ledger["entries"][PUBLISHED_TARGET]
+            local = ("The local full baseline measures the reference for relative guardrails."
+                     if "reproduced_full_id" in target else "Only the subset baseline was reproduced.")
             lines += [
                 "The reference is the original paper's published aggregate. "
-                "Only the subset baseline was reproduced. No paired comparison is available "
+                f"{local} No paired comparison is available "
                 "against the published target.",
                 r"\begin{longtable}{lr}",
                 r"\toprule Full comparison & " + _tex(target["metric"]) + r" \\\midrule\endhead",

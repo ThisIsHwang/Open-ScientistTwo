@@ -4,7 +4,7 @@ A model score is a recorded opinion. These records cannot certify novelty,
 causal isolation, correctness, or conference acceptance.
 """
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
@@ -70,6 +70,30 @@ class ScientificReview(Record):
         return self
 
 
+ReviewText = Annotated[str, Field(min_length=1, pattern=r"\S")]
+# Each individual question or weakness can become a supplementary Concern.
+ActionableText = Annotated[str, Field(min_length=1, max_length=10000, pattern=r"\S")]
+
+
+class ScholarPeerReview(Record):
+    """G.8 report with the score and sections consumed by ScientistTwo §3.5."""
+
+    summary: ReviewText
+    strengths: list[ReviewText]
+    weaknesses: list[ActionableText]
+    questions: list[ActionableText]
+    limitations_and_ethics: ReviewText
+    score: float = Field(ge=1, le=10, description="Independent overall ICLR rating on a 1–10 scale.")
+    score_scale: Literal[10]
+    concerns: list[ReviewConcern] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def unique_concerns(self):
+        if len({item.id for item in self.concerns}) != len(self.concerns):
+            raise ValueError("Review concern IDs must be unique")
+        return self
+
+
 class WritingCriticReview(Record):
     schema_version: Literal["writing-critic-v1"] = "writing-critic-v1"
     decision: Literal["Accept", "ReviseManuscript"]
@@ -108,20 +132,23 @@ class ReviewGate(Record):
 
 
 def review_gate(
-    review: ScientificReview | dict,
+    review: ScientificReview | ScholarPeerReview | dict,
     *,
     integrity_passed: bool,
     threshold: float = 8,
     previous_concerns: list[ReviewConcern] | None = None,
 ) -> ReviewGate:
     """A high score cannot waive evidence failures or silently drop blockers."""
-    review = ScientificReview.model_validate(review)
+    if isinstance(review, dict) and "strengths" in review:
+        review = ScholarPeerReview.model_validate(review)
+    elif not isinstance(review, ScholarPeerReview):
+        review = ScientificReview.model_validate(review)
     reasons = []
     if not integrity_passed:
         reasons.append("Mechanical evidence integrity did not pass")
     if review.score < threshold:
         reasons.append("Review score is below the configured early-stop threshold")
-    if review.decision != "Accept":
+    if isinstance(review, ScientificReview) and review.decision != "Accept":
         reasons.append("Reviewer requested further work")
     current = {item.id: item for item in review.concerns}
     for concern in [*(previous_concerns or []), *review.concerns]:
@@ -139,7 +166,7 @@ def review_gate(
 
 
 def validate_review_references(
-    review: ScientificReview | WritingCriticReview,
+    review: ScientificReview | ScholarPeerReview | WritingCriticReview,
     *,
     evidence_ids: set[str],
     claim_ids: set[str],
@@ -164,7 +191,7 @@ def validate_review_references(
     return errors
 
 
-def validate_live_review_scale(review: ScientificReview) -> list[str]:
+def validate_live_review_scale(review: ScientificReview | ScholarPeerReview) -> list[str]:
     """Require the scale explicitly without modifying the model's judgment."""
     if review.score_scale != 10:
         return ["Declare score_scale=10 and assess overall and rubric scores on a 1–10 scale. Historical or five-point scores are not automatically converted. Preserve honest concerns and do not invent supplementary work to justify a score."]

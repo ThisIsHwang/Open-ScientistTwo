@@ -469,20 +469,14 @@ def prepare_literature(controller, key, best, ledger):
     workflow = cfg.workflow
     if not (controller.allow_network_literature and workflow.network_literature):
         raise ValueError("Hybrid literature requires authorized literature access")
-    if workflow.paperorchestra_max_calls < 3:
+    if (workflow.paperorchestra_max_calls or cfg.max_calls) < 3:
         raise ValueError("Hybrid drafting requires outline, literature and section calls")
     root = Path(workflow.paperorchestra_root)
     verify_upstream(root)
     cutoff = workflow.paper.review_cutoff
     idea = best.get("idea", {})
     transport = ControllerTransport(controller, key, ledger, None)
-    config = RuntimeConfig(
-        model_name=cfg.model,
-        max_model_calls=workflow.paperorchestra_max_calls,
-        max_tokens=min(cfg.token_stop_threshold, 2_000_000),
-        timeout_seconds=min(controller.budget.remaining(), 14_400),
-        allow_live=not controller.backend.synthetic,
-    )
+    config = RuntimeConfig.from_controller(controller)
     with tempfile.TemporaryDirectory(dir=store.root) as tmp:
         out = Path(tmp)
         materials = out / "materials"

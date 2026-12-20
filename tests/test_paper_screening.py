@@ -83,9 +83,11 @@ def test_ablation_reuses_exact_selected_execution_without_another_run_or_screen(
         assert observed.count(best["id"]) == 1
         assert [oid for oid in observed if oid.startswith(stage + "/")] == [control]
     admission = store.json(store.get("research-admission/" + stage + "/planning"))
-    limit = controller.config.workflow.max_ablation_plans
-    assert admission["required_experiments"] == limit
-    assert admission["required_model_calls"] == 2 + 2 * limit
+    assert admission["required_experiments"] == 0
+    assert admission["required_model_calls"] == 1
+    execution = store.json(store.get("research-admission/" + stage + "/execution"))
+    assert execution["required_experiments"] == 1
+    assert execution["required_model_calls"] == 3
     proof = store.json(store.get("paper/current_integrity"))
     ledger = store.json(proof["ledger_ref"])
     entry, = ledger["control_context"]
@@ -107,6 +109,53 @@ def test_ablation_reuses_exact_selected_execution_without_another_run_or_screen(
     store.db.execute("UPDATE calls SET output_ref=? WHERE key=?",
                      (store.put_json(record), "control/" + stage + "/0"))
     with pytest.raises(IntegrityError, match="selected full-set execution"):
+        verify_paper(store, controller.config)
+
+
+def test_one_ablation_fits_without_reserving_six_before_planning(paper):
+    controller, store, roles = paper
+    controller.config.max_calls = 130
+    state = controller.run()
+    assert state["outcome"] == "development_improvement", state
+    assert roles.count("ablation_planner") == roles.count("ablation_coder") == 1
+    assert roles.count("paper_attribution") == 1 and len(roles) <= 130
+    assert verify_paper(store, controller.config)
+
+
+def test_planner_can_exceed_recommendation_and_reserves_only_executable_designs(paper):
+    from scientisttwo.research.contracts import PaperAblationDesigns
+    from pydantic import ValidationError
+
+    controller, store, roles = paper
+    scripted = controller.backend.responder
+
+    def respond(role, inputs):
+        value = scripted(role, inputs)
+        if role == "ablation_planner":
+            assert "max_plans" not in inputs and inputs["recommended_plans"] == 6
+            plan, = value["plans"]
+            value["plans"] = [dict(plan, id=f"component-{i}", component=f"Offset {i}") for i in range(8)]
+            value["plans"][3]["design_review"] = {"decision": "Reject", "reason": "Inapplicable"}
+            with pytest.raises(ValidationError):
+                PaperAblationDesigns.model_validate(value)  # historical campaign schema
+        if role == "ablation_coder":
+            edit = value["edits"][0]
+            edit["after"] = edit["after"].replace("OFFSET = 0.9", f"OFFSET = 0.8{roles.count(role)}")
+        if role == "paper_attribution":
+            assert len(inputs["measured_controls"]) == len(inputs["eligible_controls"]) == 7
+        return value
+
+    controller.backend.responder = respond
+    state = controller.run()
+    assert state["outcome"] == "development_improvement", state
+    stage = "method/0/ablation/0"
+    assert roles.count("ablation_coder") == 7 and not store.get(f"request/{stage}/3/code")
+    key = f"research-admission/{stage}/execution"
+    block = store.json(store.get(key))
+    assert block["required_experiments"] == 7 and block["required_model_calls"] == 15
+    assert verify_paper(store, controller.config)
+    store.set(key, store.put_json(dict(block, required_experiments=6)))
+    with pytest.raises(IntegrityError, match="ablation admission"):
         verify_paper(store, controller.config)
 
 

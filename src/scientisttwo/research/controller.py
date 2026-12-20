@@ -47,7 +47,7 @@ from .contracts import (
     EngineeredCandidate, EngineeredPatch, FullSetEngineering, PaperMethodChange,
     ResultComparison, engineered_idea,
 )
-from .stages import ResearchAdmissionDeferred, ResearchStages, ROLE_INSTRUCTIONS
+from .stages import ResearchAdmissionDeferred, ResearchStages, ROLE_INSTRUCTIONS, proposal_identity
 from .paper import (PAPER_PROMPTS, EvidenceUnavailable, MetaVerdict, UnsupportedContribution,
                     published_comparison)
 
@@ -907,13 +907,13 @@ class ResearchController(ResearchStages):
 
     def paper_peer_feedback(self, key, draft, review, *, purpose):
         """Bind the complete structured ScholarPeer verdict to its reviewed draft."""
-        from .scholarpeer.workflow import Review, _convert, bind_peer_concerns
+        from .scholarpeer.workflow import _convert, bind_peer_concerns, recorded_review
 
         peer_ref = self.store.get("paper/peer/" + key)
         if not peer_ref or self.store.get("paper/current_peer") != peer_ref:
             raise IntegrityError(f"Missing current ScholarPeer report for {purpose}")
         report = self.store.json(peer_ref)
-        original = Review.model_validate(report.get("original_review", report["review"]))
+        original = recorded_review(report.get("original_review", report["review"]))
         full = bind_peer_concerns(original, self.scientific_reviews[:-1])
         if (report["key"] != key
                 or report["bundle_ref"] != self.store.get("research_manuscript_bundle")
@@ -929,8 +929,8 @@ class ResearchController(ResearchStages):
     def supplementary_controls(self, key, best, feedback):
         original = Candidate.model_validate(best["candidate"])
         if self.paper_mode:
-            from .scholarpeer.workflow import Review
-            concerns = rebuttal_concerns(key, Review.model_validate(feedback["scientific_review"]))
+            from .scholarpeer.workflow import recorded_review
+            concerns = rebuttal_concerns(key, recorded_review(feedback["scientific_review"]))
         elif self.research_enabled and feedback.get("review_ref"):
             from ..live.supplementary import Concern
             review = self.store.json(feedback["review_ref"])
@@ -1521,6 +1521,7 @@ class ResearchController(ResearchStages):
                                     "review_cutoff": self.config.workflow.paper.review_cutoff},
                     "initial_candidates": self.config.workflow.paper.initial_count,
                     "evolution_rounds": self.config.search_rounds,
+                    "idea_pool": "distinct_hypotheses",
                     "novelty_stage": "seed_only",
                     "seed_query": "proposal",
                     "reference_review": "retrieved_bibliography",
@@ -1634,6 +1635,9 @@ class ResearchController(ResearchStages):
                 "search", "search", "Screen, scale and evolve hypotheses using measured evidence"
             )
             successful = []
+            # Eq. (3) combines sets of ideas. Preserve every measurement for the
+            # selector but count the same hypothesis only once after engineering.
+            winners = set()
             search_deferred = False
             rounds = (
                 min(2, self.config.search_rounds)
@@ -1662,20 +1666,37 @@ class ResearchController(ResearchStages):
                     }
                     _, _, _, parent = self.parent_input(implementation_parent)
                     history = self.paper_history() if self.paper_mode else self.trials
-                    evolved = self.ask(
-                        f"evolve/{i}",
-                        "evolve",
-                        {
-                            "attempts": history,
-                            **(self.paper_evolution_context(history) if self.paper_mode else {}),
-                            "sources": self.sources,
-                            "contract": self.adapter.context(),
-                            "parent": parent,
-                            "evidence_package": self.evidence_package([t["result"] for t in history], trials=history),
-                        },
-                        PaperMethodChange if self.paper_mode else MethodChange,
-                        validator=lambda change: self.validate_change_plan(change, parent),
-                    )
+                    evolution = {
+                        "attempts": history,
+                        **(self.paper_evolution_context(history) if self.paper_mode else {}),
+                        "sources": self.sources,
+                        "contract": self.adapter.context(),
+                        "parent": parent,
+                        "evidence_package": self.evidence_package([t["result"] for t in history], trials=history),
+                    }
+                    # Never implement an evolved copy of a seed, including a
+                    # reserved seed. Replacements are bounded by the same budget.
+                    known = ({proposal_identity(idea.hypothesis) for idea in ideas}
+                             | {proposal_identity(t["idea"]["hypothesis"]) for t in self.trials}
+                             if self.paper_mode else set())
+                    replacements = 0
+                    while True:
+                        name = f"evolve/{i}"
+                        if replacements:
+                            name += f"/replacement/{replacements}"
+                            self.admit_block(name + "/planning", model_calls=7, experiments=2)
+                        evolved = self.ask(
+                            name, "evolve", evolution,
+                            PaperMethodChange if self.paper_mode else MethodChange,
+                            validator=lambda change: self.validate_change_plan(change, parent),
+                        )
+                        if not self.paper_mode or proposal_identity(evolved.idea.hypothesis) not in known:
+                            break
+                        replacements += 1
+                        evolution = {**evolution,
+                            "duplicate_hypothesis": evolved.idea.hypothesis,
+                            "feedback": "That hypothesis duplicates a seed or an earlier trial. "
+                                        "Use the traces to propose a different mechanism."}
                     if self.research_enabled and not self.paper_mode:
                         novelty_idea, _ = self.research_novelty(f"evolve/{i}/novelty", evolved.idea)
                         evolved = evolved.model_copy(update={"idea": novelty_idea})
@@ -1685,7 +1706,8 @@ class ResearchController(ResearchStages):
                     ]
                 if self.paper_mode:
                     self.store.set(f"paper/round/{i}", self.store.put_json({
-                        "k": i, "proposals": [{"title": item[0].title, "kind": "evolved" if item[2] else "seed"}
+                        "k": i, **({"evolution_replacements": replacements} if i else {}),
+                        "proposals": [{"title": item[0].title, "kind": "evolved" if item[2] else "seed"}
                                                for item in candidates],
                         "previous_trials": [t["id"] for t in self.trials],
                     }, "paper-round-plan"))
@@ -1698,6 +1720,8 @@ class ResearchController(ResearchStages):
                         break
                     if trial:
                         successful.append(trial)
+                        winners.add(proposal_identity(trial["idea"]["hypothesis"])
+                                    if self.paper_mode else trial["id"])
                         from ..live.models import Observation
 
                         if (
@@ -1708,9 +1732,9 @@ class ResearchController(ResearchStages):
                             )["improved"]
                         ):
                             self.set_best(trial)
-                    if len(successful) >= self.config.success_target:
+                    if len(winners) >= self.config.success_target:
                         break
-                if search_deferred or len(successful) >= self.config.success_target:
+                if search_deferred or len(winners) >= self.config.success_target:
                     break
             if self.paper_mode:
                 self.store.set("paper/successes", [t["id"] for t in successful])

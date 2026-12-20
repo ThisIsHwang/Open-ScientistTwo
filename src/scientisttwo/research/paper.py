@@ -20,6 +20,7 @@ from ..models import Record
 from ..store import IntegrityError, canonical, digest
 from .contracts import ControlReview
 from .literature import LiteratureConfig, retrieve_literature
+from .paper_tools import public_source_documents
 from .vertex import SEARCH as VERTEX_SEARCH
 from .policy import PAPER_PROFILE
 
@@ -626,6 +627,7 @@ class PaperStages:
             }, ReferenceFinding, validator=validate_review)
             citations = {**citations, "review": finding.model_dump(), "review_key": reference_key,
                          "corrections": [*citations["corrections"], *finding.corrections]}
+            public_sources = public_source_documents(self.adapter.context())
             judgment = self.ask(
                 stage + "/alignment",
                 "paper_alignment",
@@ -636,6 +638,7 @@ class PaperStages:
                     "citations": citations,
                     "manuscript": self.store.json(draft.manuscript_ref),
                     "implementation": self.parent_input(best)[3],
+                    **({"public_sources": public_sources} if public_sources else {}),
                     "evidence": [o.model_dump() for o in material],
                     "historical_measurements": {
                         o.id: observation_metrics(self.config, o)
