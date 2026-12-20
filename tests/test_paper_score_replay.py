@@ -44,12 +44,11 @@ def test_final_score_replay_follows_meta_covers_reported_dependencies_and_resume
     assert controller.run() == state
     assert len(replays) == len(checks)
 
-    # A claim-free manuscript does not promote unrelated search trials into reported scores.
+    # A detached claim list cannot suppress measurements in the reviewed source.
     manuscript = store.json(proof["manuscript_ref"])
     manuscript.update(claims=[], table_ids=[], figure_ids=[])
-    subset = reported_observations(store, dict(proof, manuscript_ref=store.put_json(manuscript)))
-    assert best in subset and "baseline/subset" not in subset
-    assert "method/0/rebuttal/0/0/control" in subset
+    with pytest.raises(IntegrityError, match="exact reviewed manuscript"):
+        reported_observations(store, dict(proof, manuscript_ref=store.put_json(manuscript)))
     original = store.json(checks[best])
     store.set("paper/score_replay", None)
     with pytest.raises(IntegrityError, match="Missing post-hoc"):
@@ -83,3 +82,31 @@ def test_score_drift_prevents_verified_publication_even_if_aggregate_is_unchange
     assert "Score re-execution failed" in state["reason"]
     assert store.get("live_frozen") and not store.get("live_final")
     assert not store.get("paper/score_replay")
+
+def test_numeric_prose_without_tables_or_figures_is_replayed(study):
+    controller, store, _ = study
+    respond = controller.backend.responder
+
+    def prose(role, inputs):
+        value = respond(role, inputs)
+        if role == "paperorchestra_bindings":
+            value.update(table_ids=[], figure_ids=[])
+        return value
+
+    controller.backend.responder = prose
+    assert controller.run()["outcome"] == "development_improvement"
+    bundle = store.json(store.get("research_manuscript_bundle"))
+    ledger = store.json(bundle["ledger_ref"])
+    writer = store.json(bundle["manifest_ref"])["writer"]
+    bindings = store.json(writer["bindings_ref"])
+    measured = {ledger["entries"][span["evidence_id"]]["observation_id"]
+                for span in bindings["numeric_values"]
+                if ledger["entries"][span["evidence_id"]]["kind"] == "measured"}
+    receipt = store.json(store.get("paper/score_replay"))
+    assert "baseline/subset" in measured and len(measured) >= 5
+    assert measured <= receipt["checks"].keys()
+    verify_paper(store, controller.config)
+    receipt["checks"].pop("baseline/subset")
+    store.set("paper/score_replay", store.put_json(receipt))
+    with pytest.raises(IntegrityError, match="Score replay differs"):
+        verify_paper(store, controller.config)

@@ -288,6 +288,36 @@ def rebuttal_coverage(store, negotiation, executions, rejected):
     return rows
 
 
+def cumulative_coverage(rows):
+    """One manuscript response per concern, with evidence from every review round."""
+    merged = {}
+    for current in rows:
+        identifier = current["concern_id"]
+        previous = merged.get(identifier)
+        if previous is None:
+            merged[identifier] = current
+            continue
+        combined = dict(current)
+        for field in ("observation_ids", "plan_ids", "reasons"):
+            combined[field] = list(dict.fromkeys([*previous[field], *current[field]]))
+        if previous["status"] != "executed" or current["status"] != "executed":
+            combined["status"] = "partial" if combined["observation_ids"] else "unfulfilled"
+        merged[identifier] = combined
+    return list(merged.values())
+
+
+def current_review_method(store):
+    """The retained peer report identifies the method, including after rollback."""
+    ref = store.get("paper/current_peer")
+    if not ref:
+        return None
+    key = store.json(ref)["key"]
+    match = re.fullmatch(r"(method/\d+)/review/\d+", key)
+    if not match or store.get("paper/peer/" + key) != ref:
+        raise IntegrityError("Current peer report is not bound to its method")
+    return match[1]
+
+
 def run_review(
     key, problem, manuscript, tex, search, ask, validate_review, bundle_ref, *,
     prior_reviews=(), legacy_review=False,
@@ -552,7 +582,7 @@ def run_review(
     }
 
 
-def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal, workflow):
+def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal, workflow, history):
     """Bind each decision to the original report and the manuscript actually reviewed."""
     from ..audit import _agent, _observation
     from ..contracts import PaperSupplementaryDesigns, RepeatHandoff, paper_supplementary_schema
@@ -719,6 +749,19 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
     offered = {oid for oid in ledger["observations"] if oid.startswith(key + "/")}
     if offered != {oid for c in coverage for oid in c.observation_ids}:
         raise IntegrityError("Revised manuscript differs from eligible rebuttal measurements")
+    if history is not None:
+        history.extend(record["coverage"])
+        responses = store.json(next_bundle["manuscript_ref"])["concern_responses"]
+        expected = {
+            item["concern_id"]: (
+                {"executed": "executed", "partial": "limited", "unfulfilled": "unaddressed"}[item["status"]],
+                item["observation_ids"],
+            )
+            for item in cumulative_coverage(history)
+        }
+        actual = {r["concern_id"]: (r["status"], r["experiment_ids"]) for r in responses}
+        if len(responses) != len(expected) or actual != expected:
+            raise IntegrityError("Revised manuscript lost cumulative rebuttal evidence")
 
 
 def verify_reviews(store, config):
@@ -761,6 +804,8 @@ def verify_reviews(store, config):
     problem = config.workflow.paper
     previous = {}
     method_reviews = {}
+    histories = {}
+    cumulative = store.json(store.get("paper/protocol")).get("rebuttal_coverage") == "cumulative_by_concern"
     for key, ref in entries.items():
         match = re.fullmatch(r"method/([01])/review/([012])", key)
         if not match:
@@ -824,6 +869,7 @@ def verify_reviews(store, config):
             bundle,
             rebuttal=review.score < 8 and round_id < config.review_rounds,
             workflow=config.workflow,
+            history=histories.setdefault(method, []) if cumulative else None,
         )
         previous[method, round_id] = review.score
     for (method, index), score in previous.items():

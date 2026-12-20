@@ -109,7 +109,8 @@ def compact_trial_context(trials, *, code_chars, archive_candidate):
     }
 
 
-def present_inputs(role, inputs, *, history_code_chars, log_tail_chars, archive_candidate):
+def present_inputs(role, inputs, *, history_code_chars, log_tail_chars, archive_candidate,
+                   history_prompt_limit=None):
     """Return the presented inputs and an auditable list of all text reductions."""
     presented = deepcopy(inputs)
     changes = []
@@ -139,21 +140,60 @@ def present_inputs(role, inputs, *, history_code_chars, log_tail_chars, archive_
                 locate(child, [*path, i])
 
     locate(presented, [])
-    allocations = _allowances([len(content) for _, _, content, _ in logs], log_tail_chars)
-    for (container, index, content, path), count in zip(logs, allocations, strict=True):
-        container[index] = content[-count:] if count else ""
-        if count < len(content):
-            changes.append(
-                {
-                    "kind": "execution_log_tail",
-                    "input_path": path,
-                    "source_sha256": digest(content.encode("utf-8")),
-                    "source_characters": len(content),
-                    "tail_characters": count,
-                    "omitted_characters": len(content) - count,
-                    "note": "Earlier diagnostic text omitted; full logs remain in observation log_refs.",
-                }
-            )
+    lengths = [len(content) for _, _, content, _ in logs]
+    if history_prompt_limit is not None and logs and log_tail_chars:
+        # Search needs failure diagnostics from every trial. Prefer unabridged
+        # logs, then share the remaining serialized input allowance fairly.
+        if "context_presentation" in presented:
+            raise ContextProtocolError("Reserved context_presentation field already exists")
+        _present_changes(presented, changes)
+        if input_characters(presented) <= history_prompt_limit:
+            return presented, changes
+        presented.pop("context_presentation", None)
+        original = len(changes)
+        budget = min(sum(lengths), history_prompt_limit)
+        while True:
+            del changes[original:]
+            _excerpt_logs(logs, lengths, budget, changes, both_ends=True)
+            _present_changes(presented, changes)
+            excess = input_characters(presented) - history_prompt_limit
+            if excess <= 0 or not budget:
+                # An oversized non-log payload still fails validate_presentation.
+                return presented, changes
+            presented.pop("context_presentation", None)
+            # Escaping can cost multiple JSON characters per source character.
+            # Do not discard the entire log because of one large overestimate.
+            budget = max(budget // 2, budget - excess)
+    _excerpt_logs(logs, lengths, log_tail_chars, changes, both_ends=False)
+    _present_changes(presented, changes)
+    return presented, changes
+
+
+def _excerpt_logs(logs, lengths, budget, changes, *, both_ends):
+    for (container, index, content, path), count in zip(logs, _allowances(lengths, budget), strict=True):
+        if count == len(content):
+            container[index] = content
+            continue
+        head = count // 2 if both_ends else 0
+        tail = count - head
+        excerpt = content[-tail:] if tail else ""
+        if head:
+            excerpt = content[:head] + "\n[... omitted ...]\n" + excerpt
+        container[index] = excerpt
+        changes.append({
+            "kind": "execution_log_excerpt" if head else "execution_log_tail",
+            "input_path": path,
+            "source_sha256": digest(content.encode("utf-8")),
+            "source_characters": len(content),
+            **({"head_characters": head} if head else {}),
+            "tail_characters": tail,
+            "omitted_characters": len(content) - count,
+            "note": ("Middle omitted; full logs remain in observation log_refs." if head else
+                     "Earlier diagnostic text omitted; full logs remain in observation log_refs."),
+        })
+
+
+def _present_changes(presented, changes):
     if changes:
         if "context_presentation" in presented:
             raise ContextProtocolError("Reserved context_presentation field already exists")
@@ -163,7 +203,6 @@ def present_inputs(role, inputs, *, history_code_chars, log_tail_chars, archive_
             "An excerpt is not evidence about omitted source or diagnostics.",
             "changes": changes,
         }
-    return presented, changes
 
 
 def validate_presentation(inputs, *, max_prompt_chars, protected_paths=()):

@@ -50,12 +50,13 @@ class ReferenceFinding(Finding):
     checked_keys: list[str]
 
 
-def reference_packet(latex, bibliography, sources):
+def reference_packet(latex, bibliography, sources, compiled_keys=None):
     """Bind the cited bibliography to controller-resolved publications and their abstracts."""
-    from ..integrations.paperorchestra.evidence import _CITE
+    from ..integrations.paperorchestra.citations import citation_keys
     from .manuscript import _bib_key
 
-    cited = sorted({key.strip() for match in _CITE.findall(latex) for key in match.split(",")})
+    cited = (sorted(citation_keys(latex, {_bib_key(s["id"]) for s in sources.values()}))
+             if compiled_keys is None else sorted(compiled_keys))
     fields = ("id", "provider", "year", "title", "authors", "url", "arxiv_id", "doi",
               "metadata_status", "content_status", "content_sha256")
     records = {}
@@ -515,14 +516,14 @@ class PaperStages:
                 raise EvidenceUnavailable("Score re-execution failed for " + obs.id)
         return refs
 
-    def paper_citations(self, latex):
+    def paper_citations(self, latex, sources=None, compiled_keys=None):
         """Verify actual citation keys against resolved scholarly records, not labels."""
-        from ..integrations.paperorchestra.evidence import _CITE
+        from ..integrations.paperorchestra.citations import citation_keys
         from .manuscript import _bib_key
         from .browser_search import selected
 
-        mapping = {_bib_key(s["id"]): s for s in self.sources}
-        cited = {k.strip() for match in _CITE.findall(latex) for k in match.split(",")}
+        mapping = {_bib_key(s["id"]): s for s in (self.sources if sources is None else sources.values())}
+        cited = citation_keys(latex, mapping) if compiled_keys is None else set(compiled_keys)
         errors, verified = [], []
         if not cited:
             errors.append("Include traceable scholarly citations from the provided literature.")
@@ -598,6 +599,23 @@ class PaperStages:
                 )
         return {"verified": verified, "corrections": errors, "cited_count": len(cited)}
 
+    def paper_reference_review(self, reference_key, latex, bibliography, sources, compiled_keys=None):
+        """Review the exact draft, including any unresolved keys before strict binding."""
+        lookup = self.paper_citations(latex, sources, compiled_keys)
+        packet = reference_packet(latex, bibliography, sources, compiled_keys)
+
+        def validate_review(finding):
+            if sorted(finding.checked_keys) != packet["cited_keys"]:
+                raise AgentOutputError("Reference review must inspect each cited key exactly once")
+            if finding.supported == bool(finding.corrections):
+                raise AgentOutputError("Give concrete corrections for an unsupported citation only")
+
+        finding = self.ask(reference_key, "paper_references", {
+            "latex": latex, **packet, "lookup": lookup,
+        }, ReferenceFinding, validator=validate_review)
+        return {**lookup, "review": finding.model_dump(), "review_key": reference_key,
+                "corrections": [*lookup["corrections"], *finding.corrections]}
+
     def paper_draft(self, key, best, evidence, revision):
         material = [*self.baselines.values(), *evidence]
         history = [Observation.model_validate(t["result"]) for t in self.paper_history()]
@@ -620,44 +638,41 @@ class PaperStages:
                 raise IntegrityError("Manuscript measurements differ from verified observations")
             authoritative = self.authoritative_writer_context(rendered)
             latex = authoritative["authoritative_manuscript"]["latex"]
-            citations = self.paper_citations(latex)
-            packet = reference_packet(latex, self.store.read(rendered["bibliography_ref"]).decode(),
-                                      ledger["sources"])
-
-            def validate_review(finding):
-                if sorted(finding.checked_keys) != packet["cited_keys"]:
-                    raise AgentOutputError("Reference review must inspect each cited key exactly once")
-                if finding.supported == bool(finding.corrections):
-                    raise AgentOutputError("Give concrete corrections for an unsupported citation only")
-
-            reference_key = stage + "/references"
-            finding = self.ask(reference_key, "paper_references", {
-                "latex": latex, **packet, "lookup": citations,
-            }, ReferenceFinding, validator=validate_review)
-            citations = {**citations, "review": finding.model_dump(), "review_key": reference_key,
-                         "corrections": [*citations["corrections"], *finding.corrections]}
-            public_sources = public_source_documents(self.adapter.context())
-            judgment = self.ask(
-                stage + "/alignment",
-                "paper_alignment",
-                {
-                    **authoritative,
-                    "problem": self.experiment_problem(),
-                    "published_target": ledger["entries"].get("published:target"),
-                    "citations": citations,
-                    "manuscript": self.store.json(draft.manuscript_ref),
-                    "implementation": self.parent_input(best)[3],
-                    **({"public_sources": public_sources} if public_sources else {}),
-                    "evidence": [o.model_dump() for o in material],
-                    "historical_measurements": {
-                        o.id: observation_metrics(self.config, o)
-                        for o in history
-                        if o.status == "success"
-                    },
-                    "attribution": self.store.json(self.store.get("paper/current_attribution")),
-                },
-                Finding,
+            from ..integrations.paperorchestra.citations import compiled_bibliography
+            writer = self.store.json(rendered["manifest_ref"])["writer"]
+            compiled_keys, _ = compiled_bibliography(self.store.json(writer["runtime_ref"]), ledger)
+            citations = self.paper_reference_review(
+                stage + "/references", latex, self.store.read(rendered["bibliography_ref"]).decode(),
+                ledger["sources"], compiled_keys,
             )
+            public_sources = public_source_documents(self.adapter.context())
+            alignment_inputs = {
+                **authoritative,
+                "problem": self.experiment_problem(),
+                "published_target": ledger["entries"].get("published:target"),
+                "citations": citations,
+                "manuscript": self.store.json(draft.manuscript_ref),
+                "implementation": self.parent_input(best)[3],
+                **({"public_sources": public_sources} if public_sources else {}),
+                "evidence": [o.model_dump() for o in material],
+                "historical_measurements": {
+                    o.id: observation_metrics(self.config, o)
+                    for o in history
+                    if o.status == "success"
+                },
+                "attribution": self.store.json(self.store.get("paper/current_attribution")),
+            }
+            expected = canonical(alignment_inputs)
+            judgment = self.ask(stage + "/alignment", "paper_alignment", alignment_inputs, Finding)
+            # Bind the reviewed inputs, including transformed and fixed sources,
+            # before this verdict can admit the draft or affect a later cycle.
+            from .audit import _agent
+
+            request, decision = _agent(self.store, stage + "/alignment")
+            sent = {key: request["inputs"].get(key) for key in alignment_inputs}
+            if (request["role"] != "paper_alignment" or decision != judgment.model_dump()
+                    or canonical(sent) != expected):
+                raise IntegrityError("Alignment request differs from the executed method or manuscript")
             checks = self.store.json(self.store.get("research_manuscript_validation"))
             report = {
                 "observed": {k: self.store.put_json(obs) for k, obs in originals.items()},

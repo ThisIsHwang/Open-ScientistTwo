@@ -23,8 +23,9 @@ from ...backends import CodexBackend
 from ...live.output_contracts import AgentOutputError
 from ...live.runtime import AmbiguousCall
 from ...models import Record
-from ...research.manuscript import PUBLISHED_TARGET, ManuscriptRecord, RenderedManuscript
+from ...research.manuscript import PUBLISHED_TARGET, ManuscriptRecord, RenderedManuscript, _bib_key
 from ...store import IntegrityError, canonical, digest, file_digest
+from .citations import BIBLIOGRAPHY_PROTOCOL, citation_keys, compiled_bibliography
 from .evidence import export_evidence_bundle, published_comparison_instruction, verify_evidence_bundle
 from .pdf_tools import ContainerPdfTools, PdfCompilationError
 from .writer_context import build_writer_context, writing_scope_instruction
@@ -597,6 +598,71 @@ def failed_writer_receipts(store, key):
     return records
 
 
+def _unknown_keys(latex, ledger, compiled_keys):
+    registry = {_bib_key(identifier) for identifier in ledger["sources"]}
+    cited = citation_keys(latex, registry) if compiled_keys is None else set(compiled_keys)
+    return sorted(cited - registry)
+
+
+def _citation_feedback(ledger, citations, unknown, issues):
+    from .evidence import verified_abstract
+
+    alternatives = {
+        _bib_key(sid): {"title": source["title"], "abstract": abstract[:1500]}
+        for sid, source in ledger["sources"].items()
+        if (abstract := verified_abstract(source, ledger["source_verification"][sid]))
+    }
+    return {"kind": "citation_correction", "unknown_keys": unknown, "compiler_issues": issues,
+            "citations": citations, "retrieved_alternatives": alternatives,
+            "instruction": "Repair the unknown references in this manuscript. Use only a supplied "
+            "key whose retrieved evidence supports the claim. Otherwise remove the unsupported "
+            "claim and reference. Preserve the method, measurements and other supported revisions."}
+
+
+def _writer_attempts(store):
+    """Reconcile both the unbound draft and the corrected submission, if any."""
+    from ...research.audit import _agent
+    from ...research.paper import reference_packet
+
+    prefix = "paperorchestra/controller/"
+    for row in store.db.execute("SELECT key, output_ref FROM calls WHERE key LIKE ?", (prefix + "%",)):
+        key = row["key"].removeprefix(prefix)
+        writer = store.json(row["output_ref"])
+        manifest = store.json(writer["rendered"]["manifest_ref"])
+        if manifest["writer"]["runtime_ref"] != writer["evidence_ref"]:
+            raise IntegrityError("PaperOrchestra tool audit found a substituted writer runtime")
+        report = store.json(writer["evidence_ref"])
+        if prior_ref := writer.get("unbound_citation_runtime_ref"):
+            prior = store.json(prior_ref)
+            files = store.json(prior["attempt_ref"])["files"]
+            final = store.json(report["attempt_ref"])["files"]
+            latex = store.read(files["final_paper.tex"]["ref"])
+            bib = store.read(files["content_refinement_workdir/references.bib"]["ref"])
+            ledger = store.json(manifest["ledger_ref"])
+            compiled_keys, issues = compiled_bibliography(prior, ledger, allow_repair=True)
+            final_keys, _ = compiled_bibliography(report, ledger)
+            unknown = _unknown_keys(latex.decode(), ledger, compiled_keys)
+            review_key = key + "/unbound-references"
+            request, verdict = _agent(store, review_key)
+            sent = request["inputs"]
+            packet = reference_packet(latex.decode(), bib.decode(), ledger["sources"], compiled_keys)
+            lookup = sent["lookup"]
+            citations = {**lookup, "review": verdict, "review_key": review_key,
+                         "corrections": [*lookup["corrections"], *verdict["corrections"]]}
+            feedback = _citation_feedback(ledger, citations, unknown, issues)
+            if (not (unknown or issues) or (unknown and not lookup["corrections"])
+                    or request["role"] != "paper_references"
+                    or sent["latex"] != latex.decode() or any(sent[k] != v for k, v in packet.items())
+                    or sorted(verdict["checked_keys"]) != packet["cited_keys"]
+                    or store.read(final["initial_manuscript.tex"]["ref"]) != latex
+                    or store.read(final["revision_feedback.txt"]["ref"]) != canonical(feedback)
+                    or _unknown_keys(store.read(final["final_paper.tex"]["ref"]).decode(), ledger, final_keys)):
+                raise IntegrityError("Citation correction differs from the reviewed draft or evidence")
+            yield key, manifest, prior
+            key += "/citation-correction"
+        yield key, manifest, report
+
+
 def verify_writer_tool_routes(store):
     """Determine paper tool requirements from sealed writer logs, independent of request flags."""
     from ...research.paper_tools import ENHANCERS, _documents
@@ -611,14 +677,7 @@ def verify_writer_tool_routes(store):
         if calls != store.json(row["output_ref"])["calls"]:
             raise IntegrityError("Discarded writer receipts changed")
         keys.update(item["key"] for item in calls)
-    prefix = "paperorchestra/controller/"
-    for row in store.db.execute("SELECT key, output_ref FROM calls WHERE key LIKE ?", (prefix + "%",)):
-        key = row["key"].removeprefix(prefix)
-        writer = store.json(row["output_ref"])
-        manifest = store.json(writer["rendered"]["manifest_ref"])
-        if manifest["writer"]["runtime_ref"] != writer["evidence_ref"]:
-            raise IntegrityError("PaperOrchestra tool audit found a substituted writer runtime")
-        report = store.json(writer["evidence_ref"])
+    for key, manifest, report in _writer_attempts(store):
         files = store.json(report["attempt_ref"])["files"]
         revision = "initial_manuscript.tex" in files
         if (revision != ("revision" in report)
@@ -776,7 +835,9 @@ def _run_official(controller, key, inputs, ledger, identity, pdf_tools, previous
     if getattr(workflow, "paperorchestra_plotting", "supplied") == "paperbanana":
         from .plotting import controller_plotting, replay_plots
         previous = None
-        if previous_latex is not None:
+        if request.get("unbound_citation_runtime_ref"):
+            previous = store.json(request["unbound_citation_runtime_ref"]).get("plotting")
+        elif previous_latex is not None:
             parent = store.json(store.get("paperorchestra-rendered/" + request["previous_manuscript_ref"]))
             manifest = store.json(parent["manifest_ref"])
             previous = store.json(manifest["writer"]["runtime_ref"]).get("plotting")
@@ -849,6 +910,8 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
                 "max_reflections": workflow.paperorchestra_reflections,
                 "review_ensemble": workflow.paperorchestra_ensemble,
                 "max_model_calls": workflow.paperorchestra_max_calls or config.max_calls}
+    if getattr(controller, "paper_mode", False) and not controller.backend.synthetic:
+        identity["bibliography_protocol"] = BIBLIOGRAPHY_PROTOCOL
     identity["literature_mode"] = getattr(workflow, "paperorchestra_literature", "frozen")
     identity["plotting"] = {
         "mode": getattr(workflow, "paperorchestra_plotting", "supplied"),
@@ -893,12 +956,38 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
     final_tex, final_pdf, output, runtime_ref = _run_official(
         controller, key, inputs, ledger, identity, pdf_tools, previous_latex, request, feedback)
     latex = final_tex.read_text()
+    unbound = None
+    compiled_keys, issues = compiled_bibliography(store.json(runtime_ref), ledger, allow_repair=True)
+    unknown = _unknown_keys(latex, ledger, compiled_keys)
+    if getattr(controller, "paper_mode", False) and (unknown or issues):
+        # An unknown key cannot pass the strict binder. Review the sealed source
+        # first and give the enhancer one grounded edit, never a guessed key.
+        correction = key + "/citation-correction"
+        controller.admit_block(correction, model_calls=3, closing=True)
+        unbound = runtime_ref
+        files = store.json(store.json(unbound)["attempt_ref"])["files"]
+        if store.read(files["final_paper.tex"]["ref"]) != latex.encode():
+            raise IntegrityError("Unbound citation manuscript changed before correction")
+        bibliography = store.read(files["content_refinement_workdir/references.bib"]["ref"]).decode()
+        citations = controller.paper_reference_review(
+            key + "/unbound-references", latex, bibliography, ledger["sources"], compiled_keys)
+        repair = _citation_feedback(ledger, citations, unknown, issues)
+        repair_request = {**request, "unbound_citation_runtime_ref": unbound,
+                          "previous_latex_sha256": digest(latex.encode()), "feedback": repair}
+        final_tex, final_pdf, output, runtime_ref = _run_official(
+            controller, correction, inputs, ledger, identity, pdf_tools, latex, repair_request, repair)
+        latex = final_tex.read_text()
+        compiled_keys, issues = compiled_bibliography(store.json(runtime_ref), ledger, allow_repair=True)
+        if issues or _unknown_keys(latex, ledger, compiled_keys):
+            raise AgentOutputError("Unknown citation keys remain after grounded correction")
     binding_inputs = {"latex": latex, "latex_sha256": digest(latex.encode()), "ledger": ledger,
                       "method_protocol_context": build_writer_context(store, ledger),
                       "source_binding_context": binding_prompt_context(latex, ledger),
                       "sources": inputs.get("sources", []), "synthetic_agents": controller.backend.synthetic,
                       "supplementary_coverage": inputs.get("supplementary_coverage", []),
                       "authoritative_runtime_ref": runtime_ref}
+    if compiled_keys is not None:
+        binding_inputs["compiled_citation_keys"] = compiled_keys
     responses = [{"concern_id": item["concern_id"],
         "status": {"executed": "executed", "partial": "limited", "unfulfilled": "unaddressed"}[item["status"]],
         "experiment_ids": item["observation_ids"],
@@ -908,7 +997,7 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
     def bind(value):
         return bind_controller_manuscript(value, latex, ledger,
             inputs.get("sources", []), synthetic_agents=controller.backend.synthetic,
-            concern_responses=responses)
+            concern_responses=responses, compiled_keys=compiled_keys)
 
     def validate(value):
         try:
@@ -925,6 +1014,8 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
         project_dir=output / "content_refinement_workdir", normalization_proof=normalization_proof)
     saved = {"manuscript": manuscript.model_dump(mode="json"),
              "rendered": rendered.model_dump(mode="json"), "evidence_ref": runtime_ref}
+    if unbound:
+        saved["unbound_citation_runtime_ref"] = unbound
     store.cache("paperorchestra/controller/" + key, request, saved)
     store.set("paperorchestra-rendered/" + rendered.manuscript_ref,
               store.put_json(rendered, "rendered-manuscript"))

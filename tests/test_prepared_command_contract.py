@@ -112,8 +112,10 @@ def test_cifar_context_and_command_diagnostic_do_not_read_protected_or_prepared_
         assert marker not in serialized
     assert "labels.json" not in serialized and "prior-results" not in serialized
     assert set(context) == {"task_id", "metric", "direction", "targets", "id_column",
+                            "scaling_paths", "scaling_scope",
                             "editable_files", "reference_baseline", "input_files", "submission",
                             "deviations", "command", "base_snapshot_ref", "editable_source", "execution_contract"}
+    assert context["scaling_paths"] == ["model.py", "transforms.py"]
     candidate.command = ["checkpoint"]
     with pytest.raises(ValueError) as error:
         adapter.validate(candidate)

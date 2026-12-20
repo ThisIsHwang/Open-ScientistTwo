@@ -21,7 +21,8 @@ from types import SimpleNamespace
 
 from ...research.manuscript import _bib_key, _source_index, _source_verification
 from ...store import IntegrityError, Store, canonical, digest
-from .evidence import _CITE, export_evidence_bundle, verified_abstract
+from .citations import citation_keys, without_comments
+from .evidence import export_evidence_bundle, verified_abstract
 from .runtime import (
     UPSTREAM_REVISION,
     RuntimeConfig,
@@ -607,18 +608,14 @@ def merge_sections(template, written, keys):
     sections = []
     for i in (0, 1):
         body = written[new[i].end() : new[i + 1].start()].strip()
-        visible = re.sub(r"(?m)(?<!\\)%.*$", "", body)
+        visible = without_comments(body)
         visible = re.sub(r"\\label\{[^}]+\}", "", visible).strip()
         if not visible or "Introduction here." in visible or "Related work here." in visible:
             raise WriteupFailure("Literature writer left an empty section")
         sections.append(body)
     combined = "\n".join(sections)
-    cite = {
-        key.strip()
-        for group in _CITE.findall(re.sub(r"(?m)(?<!\\)%.*$", "", combined))
-        for key in group.split(",")
-    }
-    if not cite or not cite.issubset(keys):
+    cite = citation_keys(combined, keys, inline_only=True)
+    if not cite or not citation_keys(combined, keys).issubset(keys):
         raise WriteupFailure("Missing or unknown literature citations")
     result = template
     for i in (1, 0):

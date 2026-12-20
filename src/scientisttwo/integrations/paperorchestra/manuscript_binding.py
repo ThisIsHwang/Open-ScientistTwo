@@ -24,6 +24,7 @@ from ...research.manuscript import (
     validate_manuscript, verify_evidence_ledger,
 )
 from ...store import IntegrityError, canonical, digest
+from .citations import citation_keys, compiled_bibliography
 from .evidence import diagnostic_numeric_values
 
 SectionName = Literal[
@@ -31,7 +32,6 @@ SectionName = Literal[
     "ablations", "discussion", "limitations", "reproducibility",
 ]
 _NUMBER = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?:\\?%)?(?![\w.])")
-_CITE = re.compile(r"\\(?:no)?cite[a-zA-Z*]*(?:\[[^\]]*\])*\{([^}]+)\}")
 _TABLE = re.compile(r"\\begin\{(tabular\*?|longtable|tabularx)\}.*?\\end\{\1\}", re.S)
 # Only standard layout arguments are recognized; the match ends before the
 # content argument. Arbitrary @{text}, >{macros}, or unrecognized width syntax
@@ -177,7 +177,7 @@ def _numeric_options(entry):
 
 def bind_paperorchestra_manuscript(
     bindings, latex: str, ledger, sources=(), *, synthetic_agents: bool,
-    concern_responses=(),
+    concern_responses=(), compiled_keys=None,
 ) -> ManuscriptRecord:
     """Validate literal provenance, project source, then run the existing validator.
 
@@ -252,12 +252,10 @@ source is retained separately for reviewers; placeholders never alter it.
         raise ValueError("Overlapping source claim/value bindings are ambiguous")
     source_map = _source_index(sources or ledger.get("sources", {}))
     keys = {_bib_key(identifier): identifier for identifier in source_map}
-    citations = set()
-    for match in _CITE.finditer(latex):
-        for key in match[1].split(","):
-            if key.strip() not in keys:
-                raise ValueError("PaperOrchestra source contains an unknown citation key")
-            citations.add(keys[key.strip()])
+    cited = citation_keys(latex, keys) if compiled_keys is None else set(compiled_keys)
+    if cited - keys.keys():
+        raise ValueError("PaperOrchestra source contains an unknown citation key")
+    citations = {keys[key] for key in cited}
     if citations - set(bindings.source_ids):
         raise ValueError("Source citations are missing from canonical bibliography bindings")
     sections = {}
@@ -292,7 +290,7 @@ source is retained separately for reviewers; placeholders never alter it.
 
 
 def bind_controller_manuscript(bindings, latex, ledger, sources=(), *, synthetic_agents,
-                              concern_responses=()):
+                              concern_responses=(), compiled_keys=None):
     """Controller-only strict-first binding with a recorded narrow normalization.
 
     The public strict binder stays unchanged. Only its exact overlap error may
@@ -302,17 +300,17 @@ def bind_controller_manuscript(bindings, latex, ledger, sources=(), *, synthetic
     source_map = _source_index(sources or ledger.get("sources", {}))
     try:
         return bind_paperorchestra_manuscript(bindings, latex, ledger, source_map,
-            synthetic_agents=synthetic_agents, concern_responses=concern_responses), None
+            synthetic_agents=synthetic_agents, concern_responses=concern_responses, compiled_keys=compiled_keys), None
     except ValueError as error:
         if str(error) != "Overlapping source claim/value bindings are ambiguous":
             raise
     from .binding_normalization import normalize_redundant_numeric_claims
     normalized = normalize_redundant_numeric_claims(bindings, latex, ledger, source_map,
-        synthetic_agents=synthetic_agents, concern_responses=concern_responses)
+        synthetic_agents=synthetic_agents, concern_responses=concern_responses, compiled_keys=compiled_keys)
     if not normalized["proof"]["changed"]:
         raise IntegrityError("Overlap normalization did not remove a redundant annotation")
     manuscript = bind_paperorchestra_manuscript(normalized["bindings"], latex, ledger, source_map,
-        synthetic_agents=synthetic_agents, concern_responses=concern_responses)
+        synthetic_agents=synthetic_agents, concern_responses=concern_responses, compiled_keys=compiled_keys)
     return manuscript, normalized["proof"]
 
 
@@ -501,12 +499,15 @@ def render_bound_manuscript(
     source_map = _source_index(sources or ledger.get("sources", {}))
     if canonical(source_map) != canonical(ledger.get("sources", {})):
         raise IntegrityError("PaperOrchestra literature differs from its frozen evidence ledger")
+    compiled_keys, _ = compiled_bibliography(store.json(runtime_ref), ledger)
     if normalization_proof is None:
         expected = bind_paperorchestra_manuscript(bindings, latex, ledger, source_map,
-            synthetic_agents=manuscript.synthetic_agents, concern_responses=manuscript.concern_responses)
+            synthetic_agents=manuscript.synthetic_agents, concern_responses=manuscript.concern_responses,
+            compiled_keys=compiled_keys)
     else:
         expected, actual_proof = bind_controller_manuscript(bindings, latex, ledger, source_map,
-            synthetic_agents=manuscript.synthetic_agents, concern_responses=manuscript.concern_responses)
+            synthetic_agents=manuscript.synthetic_agents, concern_responses=manuscript.concern_responses,
+            compiled_keys=compiled_keys)
         if actual_proof is None or canonical(actual_proof) != canonical(normalization_proof):
             raise IntegrityError("PaperOrchestra normalization proof differs from deterministic replay")
     if canonical(expected) != canonical(manuscript):
@@ -623,6 +624,7 @@ def verify_bound_manifest(store, manifest, *, expected_image_digest=None):
     latex = store.read(manifest["files"]["main.tex"]["ref"])
     if digest(latex) != writer["latex_sha256"]:
         raise IntegrityError("Authoritative PaperOrchestra source hash changed")
+    compiled_keys, _ = compiled_bibliography(store.json(writer["runtime_ref"]), ledger)
     raw_bindings = store.json(writer["bindings_ref"])
     normalization_name = "evidence/paperorchestra-binding-normalization.json"
     normalization_ref = writer.get("binding_normalization_ref")
@@ -630,11 +632,13 @@ def verify_bound_manifest(store, manifest, *, expected_image_digest=None):
         if normalization_name in manifest["files"]:
             raise IntegrityError("Normalization artifact has no authoritative provenance reference")
         bound = bind_paperorchestra_manuscript(raw_bindings, latex.decode(), ledger,
-            synthetic_agents=manuscript.synthetic_agents, concern_responses=manuscript.concern_responses)
+            synthetic_agents=manuscript.synthetic_agents, concern_responses=manuscript.concern_responses,
+            compiled_keys=compiled_keys)
     else:
         proof = store.json(normalization_ref)
         bound, actual_proof = bind_controller_manuscript(raw_bindings, latex.decode(), ledger,
-            synthetic_agents=manuscript.synthetic_agents, concern_responses=manuscript.concern_responses)
+            synthetic_agents=manuscript.synthetic_agents, concern_responses=manuscript.concern_responses,
+            compiled_keys=compiled_keys)
         if actual_proof is None or canonical(actual_proof) != canonical(proof):
             raise IntegrityError("PaperOrchestra normalization proof differs from deterministic replay")
         for name, expected in ((normalization_name, canonical(proof)),

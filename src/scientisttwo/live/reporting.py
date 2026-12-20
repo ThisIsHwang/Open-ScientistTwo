@@ -146,9 +146,10 @@ def write_report(store, config, synthetic):
     if bundle:
         from pathlib import Path
         relative = Path(bundle["project_path"]).relative_to(store.root).as_posix()
+        pdf = ("[PDF](" + bundle["pdf_ref"] + ")" if bundle.get("pdf_ref")
+               else "PDF: " + bundle["compilation"]["status"])
         lines[2:2] = ["Complete manuscript: [Markdown](" + relative + "/manuscript.md), "
-                      "[LaTeX project](" + relative + "/main.tex). PDF: "
-                      + bundle["compilation"]["status"] + ".", ""]
+                      "[LaTeX project](" + relative + "/main.tex), " + pdf + ".", ""]
     latex_rows = []
     for result, evidence_ref in results:
         metrics = result.get("metrics") or {result["metric"]: result["value"]}

@@ -97,6 +97,10 @@ def _parent(store, parent_candidate, parent_source_ref, materialize, editable_pa
     tree = MaterializedSourceTree.model_validate(store.json(parent_source_ref))
     if _materialized(store, parent, materialize) != tree:
         raise IntegrityError("Parent source reference differs from the exact active parent")
+    return _parent_files(store, parent, tree, editable_paths)
+
+
+def _parent_files(store, parent, tree, editable_paths):
     bundle = load_bundle(store, tree.bundle_ref)
     proposal = {file.path: file.content for file in parent.files}
     if parent.base_snapshot_ref:
@@ -161,6 +165,19 @@ source nor compacted history is substituted for this verified parent.
     parent, _, _, allowed, targets = _parent(
         store, parent_candidate, parent_source_ref, materialize, editable_paths
     )
+    return _context(parent, parent_source_ref, allowed, targets, max_context_bytes)
+
+
+def executed_parent_context(store, proposal, source_ref, editable_paths):
+    """Read the executed tree offline without re-running adapter transformations."""
+    tree = MaterializedSourceTree.model_validate(store.json(source_ref))
+    if tree.command != proposal.command or tree.base_snapshot_ref != proposal.base_snapshot_ref:
+        raise IntegrityError("Executed source differs from the proposal command or base")
+    _, _, _, allowed, targets = _parent_files(store, proposal, tree, editable_paths)
+    return _context(proposal, source_ref, allowed, targets, 600_000)
+
+
+def _context(parent, parent_source_ref, allowed, targets, max_context_bytes):
     context = {
         "parent_source_ref": parent_source_ref,
         "parent_proposal_sha256": digest(canonical(parent)),

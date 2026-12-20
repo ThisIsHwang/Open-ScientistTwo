@@ -73,6 +73,12 @@ def test_exact_wrapper_preserves_original_response_guard_and_rows(blocked):
         assert proxy.get("live_state")["status"] == "running" and store.get("live_state") == state
         manuscript = manuscript_binding.bind_paperorchestra_manuscript(bindings, inputs["latex"], inputs["ledger"], synthetic_agents=False)
         assert len(manuscript.claims) == 1 and hit["validated"]
+        # A different expanded bibliography cannot borrow the approved recovery.
+        with pytest.raises(ValueError, match="Overlapping"):
+            manuscript_binding.bind_paperorchestra_manuscript(
+                bindings, inputs["latex"], inputs["ledger"], synthetic_agents=False,
+                compiled_keys=["unapproved-key"],
+            )
         changed = deepcopy(bindings)
         changed["title"] = "Absent title must still fail"
         with pytest.raises(ValueError, match="title"):

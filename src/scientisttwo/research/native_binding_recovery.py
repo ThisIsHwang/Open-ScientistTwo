@@ -65,11 +65,12 @@ def _sources(value):
     return _source_index(value)
 
 
-def _binding_identity(bindings, latex, ledger, sources, synthetic_agents, concerns):
+def _binding_identity(bindings, latex, ledger, sources, synthetic_agents, concerns, compiled_keys=None):
     from ..integrations.paperorchestra.manuscript_binding import PaperOrchestraBindings
     parsed = PaperOrchestraBindings.model_validate(bindings).model_dump(mode="json")
     return {"bindings_sha256": digest(canonical(parsed)), "latex_sha256": digest(latex.encode()),
             "ledger_sha256": digest(canonical(ledger)), "sources_sha256": digest(canonical(_sources(sources or ledger.get("sources", {})))),
+            **({"compiled_keys_sha256": digest(canonical(compiled_keys))} if compiled_keys is not None else {}),
             "synthetic_agents": synthetic_agents, "concern_responses_sha256": digest(canonical(concerns))}
 
 
@@ -212,7 +213,8 @@ def prepare_recovery(store, *, approved_response_ref, authorization_ref, normali
         raise IntegrityError("This operator supports only the first pre-review manuscript binding")
     parsed = manuscript_binding.PaperOrchestraBindings.model_validate(response.payload)
     normalized = normalizer(parsed, inputs["latex"], inputs["ledger"], inputs.get("sources", []),
-                            synthetic_agents=False, concern_responses=[])
+                            synthetic_agents=False, concern_responses=[],
+                            compiled_keys=inputs.get("compiled_citation_keys"))
     if not normalized["proof"].get("changed") or normalized["proof"].get("original_binder_validation") != "pass":
         raise IntegrityError("Approved binding must pass the original binder after narrow normalization")
     if prior and (canonical(normalized["proof"]) != canonical(store.json(prior["normalization_proof_ref"]))
@@ -237,7 +239,8 @@ def prepare_recovery(store, *, approved_response_ref, authorization_ref, normali
         "parent_accounting": accounting, "original_deadline": store.get("live_deadline"),
         "approved_response_ref": approved_response_ref, "approved_response_key": response_key,
         "approved_request_ref": request_ref,
-        "binding_identity": _binding_identity(parsed, inputs["latex"], inputs["ledger"], inputs.get("sources", []), False, []),
+        "binding_identity": _binding_identity(parsed, inputs["latex"], inputs["ledger"], inputs.get("sources", []), False, [],
+                                             inputs.get("compiled_citation_keys")),
         "normalization_proof_ref": proof_ref, "normalized_bindings_ref": normalized_ref,
         "scope": "Explicit external annotation normalization; original model response, TeX, numbers, experiments, budgets and source epochs preserved; recovery-aware audit required"}
     ref = store.put_json(manifest, "native-binding-recovery-manifest")
@@ -261,10 +264,12 @@ def verify_recovery(store, manifest_ref, *, normalizer):
     from ..integrations.paperorchestra.manuscript_binding import PaperOrchestraBindings
     parsed = PaperOrchestraBindings.model_validate(response.payload)
     normalized = normalizer(parsed, inputs["latex"], inputs["ledger"], inputs.get("sources", []),
-                            synthetic_agents=False, concern_responses=[])
+                            synthetic_agents=False, concern_responses=[],
+                            compiled_keys=inputs.get("compiled_citation_keys"))
     if (canonical(normalized["proof"]) != canonical(store.json(manifest["normalization_proof_ref"]))
             or canonical(normalized["bindings"]) != canonical(store.json(manifest["normalized_bindings_ref"]))
-            or _binding_identity(parsed, inputs["latex"], inputs["ledger"], inputs.get("sources", []), False, []) != manifest["binding_identity"]):
+            or _binding_identity(parsed, inputs["latex"], inputs["ledger"], inputs.get("sources", []), False, [],
+                                             inputs.get("compiled_citation_keys")) != manifest["binding_identity"]):
         raise IntegrityError("Recorded normalization differs from the exact approved response and original binder")
     _verify_snapshot_history(store, manifest)
     if store.verify():
@@ -366,17 +371,19 @@ def recovery_scope(store, manifest_ref, *, normalizer, dry=False):
     proxy = _StoreProxy(store, manifest, dry=dry)
     hit = {"validated": False}
 
-    def wrapped(bindings, latex, ledger, sources=(), *, synthetic_agents, concern_responses=()):
-        identity = _binding_identity(bindings, latex, ledger, sources, synthetic_agents, list(concern_responses))
+    def wrapped(bindings, latex, ledger, sources=(), *, synthetic_agents, concern_responses=(),
+                compiled_keys=None):
+        identity = _binding_identity(bindings, latex, ledger, sources, synthetic_agents,
+                                     list(concern_responses), compiled_keys)
         if identity != manifest["binding_identity"]:
             return original(bindings, latex, ledger, sources, synthetic_agents=synthetic_agents,
-                            concern_responses=concern_responses)
+                            concern_responses=concern_responses, compiled_keys=compiled_keys)
         normalized = normalizer(bindings, latex, ledger, sources, synthetic_agents=synthetic_agents,
-                                concern_responses=concern_responses)
+                                concern_responses=concern_responses, compiled_keys=compiled_keys)
         if canonical(normalized["bindings"]) != canonical(store.json(manifest["normalized_bindings_ref"])):
             raise IntegrityError("Normalized binding differs from its approved immutable result")
         result = original(normalized["bindings"], latex, ledger, sources, synthetic_agents=synthetic_agents,
-                          concern_responses=concern_responses)
+                          concern_responses=concern_responses, compiled_keys=compiled_keys)
         hit["validated"] = True
         if dry:
             raise BindingReplayReady("Exact saved binding validates before render or new work")

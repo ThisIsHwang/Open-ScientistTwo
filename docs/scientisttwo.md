@@ -107,7 +107,7 @@ steps, including local choices where the paper leaves parameters open.
 | Published step | Behavior in this implementation |
 | --- | --- |
 | Extract limitations and rank novel seeds | Accumulate extraction and verification feedback for up to 16 rounds. Seed generation supplies public topical search terms. Each seed is assessed against two retrieved scholarly sources and the previous seeds. Keep a cumulative record of rejected proposals and verifier feedback. Regenerate until the requested number of distinct accepted seeds is reached, subject to available resources. Sort accepted seeds by novelty. Evolved ideas and later method changes carry no new seed novelty score. |
-| Evaluate and evolve ideas | Interpret Figure 9 as an initial batch at `k=0`, followed by up to four rounds. `initial_count` defaults to two and accepts one through four. Each later round pairs the next unused seed with an idea informed by earlier results. Use the same reproduced subset code as the starting point for both candidate types. Stop after four distinct full-set successes. Regenerate an evolved hypothesis that matches a seed or a previous trial. Count convergent final hypotheses only once toward early stopping, retaining their individual experimental records. Zero successes end the search before drafting. |
+| Evaluate and evolve ideas | Interpret Figure 9 as an initial batch at `k=0`, followed by up to four rounds. `initial_count` defaults to two and accepts one through four. Each later round pairs the next unused seed with an idea informed by earlier results. Use the same reproduced subset code as the starting point for both candidate types. Stop at four successful candidates. Regenerate an evolved proposal that duplicates a seed or earlier trial. Each evaluated candidate contributes its terminal full-set decision once, even when repairs to different inputs converge on the same wording. Zero successes end the search before drafting. |
 | Compare against the baseline | Reproduce the reference on the subset and compare subset candidates with that measurement. Compare full-set candidates with the published value in the declared units. A task with a relative guardrail such as `max_degradation` also requires a measured full-set reference to check that constraint. The critic receives the publication as its primary reference and a separate matched execution for the relative constraint. Record both in the writing evidence. The baseline has no engineering loop. Permit up to two hypothesis and code refinements per candidate stage. A full-set repair of an evolved candidate can edit the union of its original change plan and the approved full-set changes. The first full trial cites the approved subset trial as its direct parent. The full-set coder can reuse its snapshot or edit declared scaling paths. The full engineer can revise the method after full evaluation. Screen successful measurements for task compliance. |
 | Select and ablate | The selector sees eligible full-set successes. Use the incumbent’s verified full-set result as the common reference for removals under the same protocol and seeds. Only the removal runs enter the ablation results. The proposed count is flexible. The planner receives a recommendation of six. Reserve experiments and model calls for executable plans after design review. The ablation planner assesses isolation, and the rule checker inspects the executed change. A clean, matched removal that leaves performance flat or improves it can motivate refinement. A compliant but confounded comparison can also guide a repair. Report it separately as diagnostic evidence. Attribution requires a measured loss on an accepted removal. Allow one refinement attempt and repeat ablation after strict improvement. |
 | Draft | PaperOrchestra runs its literature and plotting agents in parallel after outlining. The section writer and internal reviewers produce the manuscript and PDF. Generation failures permit up to three complete attempts. Bind claims to the evidence ledger, check citations and compare the submitted method with the implementation. Allow one correction pass for unresolved integrity findings. ScholarPeer reviews the resulting submission independently. |
@@ -125,13 +125,39 @@ another search. Model calls, elapsed time, tokens and index requests remain
 bounded. A generation or verification call cannot spend the reserved budget
 for finishing the study. A partially filled pool cannot advance.
 
-The standard runners switch datasets through the evaluation protocol. A custom
-runner can declare files for scale-specific changes. File boundaries and parent
-digests are checked automatically. The meaning of arbitrary edits still needs
+When a successful search and its fallbacks find fewer than two works,
+record the shortfall and request a broader query or a fresh proposal. No
+novelty judgment is made on that result. Authentication, parsing and transport
+failures retain their error status. Exact duplicate checks normalize whitespace
+and canonical Unicode while preserving case and mathematical notation.
+Reserving distinct seeds for future rounds is a local diversity rule.
+The evolver and selector receive full diagnostic logs when the serialized input
+fits. If necessary, preserve both ends within the available space and archive
+the original logs and a record of the omissions. Setting the log allowance to
+zero disables log presentation.
+
+The standard runners switch datasets through the evaluation protocol. The
+adapter declares the scale-specific edit scope. The CSV runner derives it
+from the active training entry point. Prepared tasks use the editable recipe
+modules, excluding fixed code and interfaces. Each scope is intersected with
+the approved parent paths. An empty scope permits snapshot reuse only.
+Adapters accepting a function body validate the assembled program. The
+original proposal and executed source remain independently inspectable.
+File boundaries and parent digests are checked automatically. The meaning of arbitrary edits still needs
 review. Older manifests can contain a fixed proposal limit or a different
 scale-up contract. Replay them with the source revision that created them.
 
 ### Review evidence and stopping
+
+Live runs verify the bibliography of the selected TeX compilation. The worker
+records expanded citation keys from the auxiliary file, resolved keys, BibTeX
+entries and the database digest. Mismatches or unknown keys trigger one
+grounded edit and a fresh check before binding. Failed compilation uses the
+writer retry policy. Synthetic runs use a literal TeX scanner. Other engines
+and the scientific meaning of citations need separate evaluation. The
+alignment check uses the actual materialized source, declared fixed files,
+measured evidence, history, attribution and submitted manuscript.
+
 
 The [ScholarPeer paper](https://arxiv.org/abs/2601.22638v2) describes a
 literature survey, three expansions and ten question–answer pairs. The
@@ -188,12 +214,27 @@ and multiply by 100. A zero published value leaves percentage gain undefined.
 Such a result still counts toward the number of successful tasks if the
 method meets the success criteria. Gain statistics omit undefined values.
 
+### Submission identity
+
+If a concern recurs, its response carries forward completed experiments,
+including when another request cannot be fulfilled. A method change starts a
+fresh review history. Rollback and resume reconstruct only the retained
+method's active reviews and diagnostics. Prior methods remain in the audit trail.
+
+Meta-review receives the reviewed manuscript with its evidence index and the
+latest peer report. The engineer can still inspect the corresponding execution
+evidence if refinement is requested. The final bundle links to that same
+reviewed source and PDF. Protected grades appear separately in the run
+summary. They never modify the submitted manuscript.
+
 ### Score verification after freeze
 
 After the last meta decision, freeze the selected manuscript and method. Before
 protected grading, rerun the selected development code, measured removal controls,
-successful reviewer experiments and local measurements linked to claims, tables
-or figures. Follow derived values back to their inputs. Published numbers have
+successful reviewer experiments and measurements linked to prose, claims,
+tables or figures. Resolve numerical spans from the frozen writer bindings,
+including per-seed values. Follow derived values and diagnostic tables through
+their original observation references. Published numbers have
 no local executable. Unreported search history alone does not trigger replay.
 
 The controller uses the original proposal, phase, seeds and execution protocol.

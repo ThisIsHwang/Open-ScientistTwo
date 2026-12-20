@@ -121,11 +121,37 @@ def _verified_limitations(store, config):
     raise IntegrityError("Seed pool lacks verified limitations")
 
 
+def _verified_sparse_search(store, config, proposal, recorded):
+    """Bind an unassessed proposal to its exact successfully completed lookup."""
+    from .literature import LiteratureConfig
+    from .paper import dated_query
+    from .stages import _sparse_seed_feedback
+
+    require(config.workflow.version == 2 and recorded, "missing seed assessment")
+    key = store.json(recorded).get("sparse_search", {}).get("operation_key", "")
+    require(key.startswith("research/literature/bundle/"), "missing sparse seed lookup")
+    row = store.db.execute("SELECT output_ref FROM calls WHERE key=?", (key,)).fetchone()
+    require(row, "missing sparse seed bundle")
+    bundle = store.json(row[0])
+    expected = LiteratureConfig.model_validate({**config.workflow.literature, "max_sources": 2})
+    feedback = _sparse_seed_feedback(bundle)
+    require(
+        feedback and bundle["query"] == dated_query(proposal.public_query, config.workflow.paper.review_cutoff)
+        and bundle["provenance"]["operation_key"] == key
+        and bundle["provenance"]["config"] == expected.model_dump(mode="json"),
+        "invalid sparse seed lookup",
+    )
+    return feedback
+
+
 def _verify_seed_collection(store, config, assessments):
     """Replay the §3.1 pool, including duplicate proposals with no paid assessment."""
     from .audit import _agent, _metadata
     from .contracts import SeedProposal
-    from .stages import _scored_idea, _seed_collision
+    from .stages import _scored_idea, _seed_collision, legacy_proposal_identity, proposal_identity
+
+    identity = (proposal_identity if store.json(store.get("paper/protocol")).get("success_unit")
+                else legacy_proposal_identity)
 
     limitations = _verified_limitations(store, config)
     pending = {row[0].removeprefix("live-agent/").removesuffix("/generate")
@@ -143,7 +169,8 @@ def _verify_seed_collection(store, config, assessments):
         pending.remove(key)
         request, output = _agent(store, key + "/generate")
         inputs = request["inputs"]
-        idea = SeedProposal.model_validate(output).idea()
+        proposal = SeedProposal.model_validate(output)
+        idea = proposal.idea()
         require(
             request["role"] == ("initial_idea" if not index and not attempt else "additional_idea")
             and request["schema"] == SeedProposal.model_json_schema()
@@ -155,23 +182,27 @@ def _verify_seed_collection(store, config, assessments):
             and inputs.get("rejection_history") == history,
             "seed generation or feedback differs: " + key,
         )
-        reason = _seed_collision(idea, accepted, history)
+        reason = _seed_collision(idea, accepted, history, normalize=identity)
         assessment = {}
-        if reason is None:
-            require(key in checked, "missing seed assessment: " + key)
+        recorded = rejected.pop(f"{index}/{attempt}", None)
+        if reason is None and key not in checked:
+            assessment = _verified_sparse_search(store, config, proposal, recorded)
+            reason = assessment["feedback"]
+        elif reason is None:
             checked.remove(key)
             assessment, other_seeds = assessments[key]
             require(other_seeds == [{"title": s.title, "hypothesis": s.hypothesis} for s in accepted],
                     "wrong seed comparison pool: " + key)
             verdict = assessment["assessment"]
             if verdict["seed_decision"] == "Accept" and verdict["score"] > 0:
+                require(not recorded, "unexpected rejection of accepted seed")
                 accepted.append(_scored_idea(idea, assessment))
                 previous, attempt = None, 0
                 continue
             reason = ("No novelty (0/10). " if verdict["score"] == 0 else "") + verdict["feedback"]
-        history.append({"feedback": reason, "rejected_idea": {"title": idea.title, "hypothesis": idea.hypothesis}})
+        history.append({"feedback": reason, "rejected_idea": {"title": idea.title, "hypothesis": idea.hypothesis},
+                        **({"sparse_search": assessment["sparse_search"]} if "sparse_search" in assessment else {})})
         previous = {**assessment, **history[-1]}
-        recorded = rejected.pop(f"{index}/{attempt}", None)
         require(recorded and store.json(recorded) == previous, "wrong seed rejection: " + key)
         attempt += 1
     require(not pending and not rejected and not checked, "unexpected seed generation or judgment")
@@ -330,11 +361,15 @@ def _verify_search(store, config):
 
     problem = config.workflow.paper
     sign = 1 if problem.direction == "maximize" else -1
-    from .stages import proposal_identity
+    from .stages import legacy_proposal_identity, proposal_identity
     history, successes = [], []
     winners = set()
     protocol = store.json(store.get("paper/protocol"))
     distinct = protocol.get("idea_pool") == "distinct_hypotheses"
+    by_candidate = protocol.get("success_unit") == "evaluated_candidate"
+    if protocol.get("submission") == "reviewed_manuscript" or "success_unit" in protocol:
+        require(by_candidate, "unknown search stopping rule")
+    identity = proposal_identity if by_candidate else legacy_proposal_identity
     reference_policy = protocol.get("promotion_reference")
     require(reference_policy in (None, "subset_local_full_published"), "unknown promotion reference")
     if reference_policy:
@@ -347,7 +382,7 @@ def _verify_search(store, config):
                 "missing seed collection protocol")
     ranked = _verified_seed_order(store, config) if protocol.get("novelty_stage") == "seed_only" else []
     queue = iter(ranked)
-    known = {proposal_identity(entry[2]) for entry in ranked}
+    known = {identity(entry[2]) for entry in ranked}
     offered = []
 
     def trial(key, phase, *, title=None, can_engineer=False, repair_paths=None):
@@ -366,7 +401,7 @@ def _verify_search(store, config):
             "search trial differs from its proposal or execution: " + key,
         )
         history.append(key)
-        known.add(proposal_identity(saved["idea"]["hypothesis"]))
+        known.add(identity(saved["idea"]["hypothesis"]))
         decision = saved["decision"]["decision"]
         if result.status == "success" and not approved_screen(store, result):
             require(
@@ -415,7 +450,7 @@ def _verify_search(store, config):
             if phase == "full":
                 require(sign * (result.value - problem.reported_value) > 0, "invalid full-set gain")
                 successes.append(key)
-                winners.add(proposal_identity(saved["idea"]["hypothesis"]) if distinct else key)
+                winners.add(identity(saved["idea"]["hypothesis"]) if distinct and not by_candidate else key)
         return decision
 
     def evaluate(prefix, phase, title=None, *, repair_paths=None):
@@ -462,7 +497,7 @@ def _verify_search(store, config):
                     hypothesis = evolved["idea"]["hypothesis"]
                     require(
                         inputs.get("duplicate_hypothesis") == previous
-                        and (proposal_identity(hypothesis) in known) == (attempt < count),
+                        and (identity(hypothesis) in known) == (attempt < count),
                         "invalid evolution duplicate or replacement",
                     )
                     previous = hypothesis
@@ -584,6 +619,49 @@ def _verify_control_review(store, config, control, context):
         and finding_cleared(answer),
         "ablation design or execution review changed",
     )
+
+
+def _verify_alignment_inputs(store, config, reviewed, sent, protocol):
+    """Independently reconstruct the submitted code and evidence for each review."""
+    from ..live.parent_edits import executed_parent_context
+    from .audit import _agent, _observation
+
+    selected = _observation(store, reviewed["candidate_id"])
+    proposal = executed_proposal(store, selected)
+    rules, _ = _agent(store, selected.id + "/rules")
+    task = rules["inputs"]["task"]
+    paths = protocol.get("editable_source_paths", task.get("editable_files"))
+    implementation = executed_parent_context(store, proposal, selected.source_tree_ref, paths)
+    implementation["trial_id"] = selected.id
+    ledger = store.json(reviewed["ledger_ref"])
+    history = ledger["research_history"]["entries"].values()
+    metrics = {row["observation_id"]: observation_metrics(config, _observation(store, row["observation_id"]))
+               for row in history if row["execution_status"] == "success"}
+    material = sent["evidence"]
+    baseline = store.json(store.get("paper/baseline"))["reproduced"]
+    prefix = material[:len(baseline)]
+    require(len(prefix) == len(baseline) and {row["phase"]: row for row in prefix} == baseline
+            and selected.id in {row["id"] for row in material}
+            and all(row["id"] in ledger["observations"]
+                    and row == store.json(ledger["observations"][row["id"]]["observation_ref"])
+                    for row in material)
+            and {row["id"] for row in material if row["status"] == "success"} | metrics.keys()
+            == reviewed["observed"].keys(),
+            "alignment evidence differs from the committed observations")
+    manuscript = sent["authoritative_manuscript"]
+    require(sent["implementation"] == implementation
+            and sent.get("public_sources", {}) == paper_tools.public_source_documents(task)
+            and sent["historical_measurements"] == metrics
+            and sent["attribution"] == store.json(reviewed["attribution"])
+            and sent["manuscript"] == store.json(reviewed["manuscript_ref"])
+            and manuscript["latex_ref"] == reviewed["latex_ref"]
+            and manuscript["latex"] == store.read(reviewed["latex_ref"]).decode()
+            and manuscript["pdf_ref"] == reviewed["pdf_ref"]
+            and manuscript["binding"] == store.json(manuscript["manifest_ref"])["writer"]
+            and sent["problem"] == config.workflow.paper.model_dump(
+                include={"title", "url", "problem", "table", "metric", "direction", "reported_value"}),
+            "alignment input differs from the executed source or reviewed evidence")
+    return material[len(baseline):]
 
 
 def _verify_full_set_change(store, config, key, incumbent, feedback):
@@ -746,7 +824,8 @@ def _verify_full_set_refinements(store, config, outcome):
     incumbent = selection["selected_id"]
     previous = None
     changes = set()
-    reuse = store.json(store.get("paper/protocol")).get("ablation_reference") == "selected_full_observation"
+    protocol = store.json(store.get("paper/protocol"))
+    reuse = protocol.get("ablation_reference") == "selected_full_observation"
     for method in range(config.meta_refinements + 1):
         prefix = f"method/{method}"
         for cycle in range(config.ablation_refinements + 1):
@@ -796,6 +875,21 @@ def _verify_full_set_refinements(store, config, outcome):
             break
         request, verdict = _agent(store, prefix + "/meta")
         require(request["role"] == "paper_meta", "missing meta decision")
+        if protocol.get("submission") == "reviewed_manuscript":
+            sent = request["inputs"]
+            require(set(sent) == {"instruction", "manuscript", "authoritative_manuscript",
+                                  "review", "scholarpeer_ref"}, "unexpected meta-review input")
+            reviewed = store.json(store.get("paper/meta_integrity/" + prefix + "/meta"))
+            require(reviewed["candidate_id"] == incumbent
+                    and store.json(reviewed["manuscript_ref"]) == sent["manuscript"]
+                    and reviewed["latex_ref"] == sent["authoritative_manuscript"]["latex_ref"]
+                    and reviewed["pdf_ref"] == sent["authoritative_manuscript"]["pdf_ref"],
+                    "meta-review does not identify the reviewed implementation")
+            aligned, _ = _agent(store, reviewed["alignment_key"])
+            require(aligned["role"] == "paper_alignment", "missing code alignment")
+            evidence = _verify_alignment_inputs(store, config, reviewed, aligned["inputs"], protocol)
+        else:
+            evidence = request["inputs"]["evidence"]
         if verdict["decision"] == "Accept" or method == config.meta_refinements:
             break
         key = f"meta/{method}"
@@ -803,7 +897,7 @@ def _verify_full_set_refinements(store, config, outcome):
         previous = incumbent
         incumbent = _verify_full_set_change(store, config, key, incumbent, {
             "meta": {"decision": "ReviseMethod", "reason": verdict["reason"]},
-            "evidence": request["inputs"]["evidence"],
+            "evidence": evidence,
         })
         if incumbent != key:
             break
@@ -846,10 +940,15 @@ def verify_paper(store, config):
         and protocol["scholarpeer"]["review_cutoff"] == problem.review_cutoff,
         "protocol or model changed",
     )
-    successes, distinct_count = _verify_search(store, config)
+    successes, success_count = _verify_search(store, config)
+    if synthetic:
+        # The synthetic transport has no paid tool receipts, but its sealed
+        # drafts and any pre-binding citation edits still need reconciliation.
+        from ..integrations.paperorchestra.controller_writer import verify_writer_tool_routes
+        verify_writer_tool_routes(store)
     report = {
         "outcome": outcome,
-        "full_good": distinct_count,
+        "full_good": success_count,
         "full_good_trials": len(successes),
         "coding_harness": protocol["coding_harness"],
         "verified_tool_calls": 0 if synthetic else _verify_tool_calls(store, config),
@@ -890,6 +989,12 @@ def verify_paper(store, config):
     )
     integrity = store.json(store.get("paper/current_integrity"))
     bundle = store.json(store.get("research_manuscript_bundle"))
+    if protocol.get("submission") == "reviewed_manuscript":
+        summary = store.json(store.get("live_summary_ref"))
+        require(store.get("research_final_bundle") == store.get("research_manuscript_bundle")
+                and summary.get("research_manuscript") == {
+                    "bundle_ref": store.get("research_manuscript_bundle"), **bundle
+                }, "reported submission differs from the reviewed manuscript")
     require(
         bundle["ledger_ref"] == integrity.get("ledger_ref")
         and store.json(bundle["manifest_ref"])["ledger_ref"] == bundle["ledger_ref"],
@@ -982,11 +1087,16 @@ def verify_paper(store, config):
     if protocol.get("reference_review") == "retrieved_bibliography":
         latex = store.read(bundle["latex_ref"]).decode()
         bibliography = store.read(bundle["bibliography_ref"]).decode()
-        packet = reference_packet(latex, bibliography, ledger["sources"])
+        from ..integrations.paperorchestra.citations import compiled_bibliography
+        writer = store.json(bundle["manifest_ref"])["writer"]
+        compiled_keys, _ = compiled_bibliography(store.json(writer["runtime_ref"]), ledger)
+        packet = reference_packet(latex, bibliography, ledger["sources"], compiled_keys)
         review_request, review = _agent(store, citations["review_key"])
         alignment_request, alignment = _agent(store, integrity["alignment_key"])
         review_input = review_request["inputs"]
         alignment_input = alignment_request["inputs"]
+        if protocol.get("submission") == "reviewed_manuscript":
+            _verify_alignment_inputs(store, config, integrity, alignment_input, protocol)
         require(
             review_request["role"] == "paper_references"
             and review == citations["review"] and finding_cleared(review)

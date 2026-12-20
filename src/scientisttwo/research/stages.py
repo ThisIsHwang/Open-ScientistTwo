@@ -50,22 +50,63 @@ class ResearchAdmissionDeferred(RuntimeError):
 
 
 def proposal_identity(text):
-    """Treat changes in spacing, capitalization or compatibility forms as duplicates."""
+    """Preserve case and mathematical symbols while ignoring whitespace variants."""
+    return " ".join(unicodedata.normalize("NFC", text).split())
+
+
+def legacy_proposal_identity(text):
+    """Only for replaying pre-candidate-counting campaign decisions."""
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
-def _seed_collision(idea, existing, rejected=()):
-    normalize = proposal_identity
+def scaling_contract(adapter, parent, context):
+    """Resolve opt-in scale-up edits against this exact screened candidate."""
+    contract = adapter.context()
+    resolve = getattr(adapter, "scaling_paths_for", None)
+    declared = resolve(parent) if callable(resolve) else contract.get("scaling_paths", [])
+    paths = [path for path in declared if path in context["editable_paths"]]
+    if callable(resolve) or "scaling_paths" in contract:
+        contract = {**contract, "scaling_paths": paths}
+    return contract, paths
+
+
+def _seed_collision(idea, existing, rejected=(), *, normalize=proposal_identity):
     for field in ("title", "hypothesis"):
         value = normalize(getattr(idea, field))
         if not value:
             return f"Supply a nonempty {field}."
         if any(value == normalize(getattr(seed, field)) for seed in existing):
             return f"Duplicate {field}. Propose a different mechanism from the existing seeds."
-    if any(all(normalize(entry["rejected_idea"][field]) == normalize(getattr(idea, field))
-               for field in ("title", "hypothesis")) for entry in rejected):
+    if any("sparse_search" not in entry and all(
+        normalize(entry["rejected_idea"][field]) == normalize(getattr(idea, field))
+        for field in ("title", "hypothesis")
+    ) for entry in rejected):
         return "This proposal was already rejected. Address the earlier feedback before resubmitting."
     return None
+
+
+def _sparse_seed_feedback(bundle):
+    """Only successful, parsed searches can justify a new query for an unassessed seed."""
+    receipts = bundle["provenance"]["requests"]
+    count = len(bundle["sources"])
+    if (count >= 2 or bundle["status"] != ("available" if count else "empty")
+            or not receipts or not all(
+                r.get("status") == "retrieved" and 200 <= r.get("http_status", 0) < 300
+                and r.get("body_ref") and not r.get("parse_status") and not r.get("retry_status")
+                for r in receipts
+            )):
+        return None
+    return {
+        "sparse_search": {
+            "operation_key": bundle["provenance"]["operation_key"],
+            "query": bundle["query"], "source_count": count,
+        },
+        "feedback": (
+            f"Search returned {count} distinct papers. Novelty is unassessed. "
+            "Supply a different, broader public_query for this hypothesis or propose a new "
+            "hypothesis with different keywords. Two references are still required."
+        ),
+    }
 
 
 def _scored_idea(idea, assessment):
@@ -174,7 +215,15 @@ class ResearchStages(PaperStages, DiagnosticStages):
         if self.paper_mode:
             if other_seeds is None or not public_query:
                 raise IntegrityError("Paper novelty retrieval requires the seed's public query")
-            bundle = self.paper_search(public_query)
+            if self.config.workflow.version == 2:
+                bundle = self.paper_search(public_query, minimum=0)
+                if len(bundle["sources"]) < 2:
+                    feedback = _sparse_seed_feedback(bundle)
+                    if feedback is None:
+                        raise EvidenceUnavailable("Incomplete seed search. Check the recorded retrieval failures.")
+                    return None, feedback
+            else:
+                bundle = self.paper_search(public_query)
         else:
             bundle = retrieve_literature(self.store, LiteratureConfig.model_validate(self.config.workflow.literature),
                                          idea.hypothesis, local,
@@ -247,19 +296,23 @@ class ResearchStages(PaperStages, DiagnosticStages):
                         assessed, previous = self.research_novelty(
                             key + "/novelty", idea, other_seeds=ideas, public_query=public_query
                         )
-                        verdict = previous["assessment"]
-                        if verdict["seed_decision"] == "Accept" and assessed.novelty_score > 0:
-                            ideas.append(assessed)
-                            break
-                        rejection = verdict["feedback"]
-                        if assessed.novelty_score == 0:
-                            rejection = "No novelty (0/10). " + rejection
+                        if assessed is None:
+                            rejection = previous["feedback"]
+                        else:
+                            verdict = previous["assessment"]
+                            if verdict["seed_decision"] == "Accept" and assessed.novelty_score > 0:
+                                ideas.append(assessed)
+                                break
+                            rejection = verdict["feedback"]
+                            if assessed.novelty_score == 0:
+                                rejection = "No novelty (0/10). " + rejection
                     previous = {**previous, "feedback": rejection,
                                 "rejected_idea": {"title": idea.title, "hypothesis": idea.hypothesis}}
                     self.store.set("paper/rejected/" + key,
                                    self.store.put_json(previous, "rejected-seed"))
                     if limit is None:
-                        rejected.append({"rejected_idea": previous["rejected_idea"], "feedback": rejection})
+                        rejected.append({k: previous[k] for k in ("rejected_idea", "feedback", "sparse_search")
+                                         if k in previous})
                     continue
                 if any(v.title == idea.title for v in ideas):
                     raise AgentOutputError("Seed titles must be distinct")
@@ -274,6 +327,13 @@ class ResearchStages(PaperStages, DiagnosticStages):
                     + previous["feedback"]
                 )
         return sorted(ideas, key=lambda v: (-v.novelty_score, v.title))
+
+    def validated_source(self, proposal):
+        """Validate executable bytes, keeping the original proposal for anchored edits."""
+        transform = getattr(self.adapter, "materialize", None)
+        candidate = transform(proposal) if transform else proposal
+        self.adapter.validate(candidate)
+        return candidate
 
     def research_baseline(self):
         baseline = self.adapter.baseline()
@@ -304,7 +364,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
                     "original method and starter source inform this reproduction and include "
                     "execution instructions in the candidate description."} if self.paper_mode else {}),
             }, Candidate)
-            self.adapter.validate(baseline)
+            self.validated_source(baseline)
         self.store.set("baseline_provenance", self.store.put_json({
             "plan": plan.model_dump(), "original_source_ref": self.store.put_json(original),
             **({"plan_origin": "controller_frozen_protocol"} if self.paper_mode else {}),
@@ -314,6 +374,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
 
     def research_handoff(self, key, trial):
         parent, ref, options, context = self.parent_input(trial)
+        contract, paths = scaling_contract(self.adapter, parent, context)
         extra = {}
         if self.paper_mode:
             # §3.2 scales the screened implementation. Method changes belong to
@@ -325,8 +386,9 @@ class ResearchStages(PaperStages, DiagnosticStages):
                     "Adapt the screened implementation to the full benchmark without changing "
                     "its hypothesis, algorithm or evaluation protocol. Return ReuseSnapshot if "
                     "the current code can run as is. Use ScalingPatch only for necessary scaling "
-                    "changes within scaling_paths. If no scaling paths are declared, use "
-                    "ReuseSnapshot. Preserve argv and all other files."
+                    "changes within both scaling_paths and parent.editable_paths. Follow any "
+                    "full_contract.scaling_scope. If no such path is declared, use ReuseSnapshot. "
+                    "Preserve argv, all other files, the training recipe and the scoring protocol."
                 ),
                 "problem": self.experiment_problem(),
                 "idea": trial["idea"],
@@ -340,14 +402,14 @@ class ResearchStages(PaperStages, DiagnosticStages):
                 },
             }
         handoff = self.ask(key, "full_set_coder", {"parent": context,
-            "subset_result": trial["result"], "full_contract": self.adapter.context(),
-            "scaling_paths": self.adapter.context().get("scaling_paths", []),
+            "subset_result": trial["result"], "full_contract": contract,
+            "scaling_paths": paths,
             **extra,
         }, PaperScalingHandoff if self.paper_mode else FullSetHandoff)
         if handoff.action == "ReuseSnapshot":
             self.store.set("full-handoff/" + key, self.store.put_json(handoff, "full-stage-handoff"))
             return parent, None, None
-        if handoff.action == "ScalingPatch" and not set(handoff.change_plan.changed_files) <= set(self.adapter.context().get("scaling_paths", [])):
+        if handoff.action == "ScalingPatch" and not set(handoff.change_plan.changed_files) <= set(paths):
             raise AgentOutputError("Scaling edits exceed task-declared scaling paths")
         try:
             candidate, proof = apply_parent_patch(self.store, parent, ref, handoff.patch,
@@ -357,7 +419,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
                     self.store, ref, proof["candidate_source_ref"])
         except ParentEditError as error:
             raise AgentOutputError(str(error)) from error
-        self.adapter.validate(candidate)
+        self.validated_source(candidate)
         revised_idea = None if self.paper_mode else handoff.revised_idea
         if revised_idea:
             permitted = {s["id"] for s in self.sources}
@@ -389,10 +451,9 @@ class ResearchStages(PaperStages, DiagnosticStages):
                 "candidate": base.model_dump(), "feedback": self.feedback(last),
                 "task": self.adapter.context(), "sources": self.sources,
             }, Candidate)
-            self.adapter.validate(revised)
             materialize = getattr(self.adapter, "materialize", lambda value: value)
             before = self.store.put_json(candidate_snapshot(self.store, materialize(base)))
-            after = self.store.put_json(candidate_snapshot(self.store, materialize(revised)))
+            after = self.store.put_json(candidate_snapshot(self.store, self.validated_source(revised)))
             paths = getattr(self.adapter, "editable_paths", None)
             allowed = paths() if callable(paths) else self.adapter.context().get("editable_files", [v.path for v in base.files])
             if revised.command != base.command or not set(compare_source_trees(self.store, before, after)) <= set(allowed):

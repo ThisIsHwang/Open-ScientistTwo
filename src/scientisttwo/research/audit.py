@@ -292,11 +292,24 @@ def _handoffs(store, replay, adapter):
             )
         parent_ref = inputs["parent"]["parent_source_ref"]
         tree = store.json(parent_ref)
-        parent = Candidate.model_validate(store.json(tree["proposal_ref"]))
+        if materialize:
+            # A body-only proposal must be replayed from the original adapter
+            # input. The tree's proposal_ref already contains the full module.
+            from .paper import executed_proposal
+
+            parent = executed_proposal(store, screened)
+        else:
+            parent = Candidate.model_validate(store.json(tree["proposal_ref"]))
         context = parent_context(replay, parent, parent_ref, **options)
         context["trial_id"] = inputs["parent"]["trial_id"]
         if canonical(context) != canonical(inputs["parent"]):
             raise IntegrityError("Full-stage coder did not receive the exact screened source")
+        if handoff.action == "ScalingPatch":
+            from .stages import scaling_contract
+
+            _, allowed = scaling_contract(adapter, parent, context)
+            if inputs["scaling_paths"] != allowed:
+                raise IntegrityError("Full-stage scaling scope differs from the screened adapter contract")
         if (
             screened.source_tree_ref
             and store.json(screened.source_tree_ref)["bundle_ref"] != tree["bundle_ref"]
@@ -324,8 +337,9 @@ def _handoffs(store, replay, adapter):
                 raise IntegrityError(
                     "Full-stage patch differs from independently replayed source proof"
                 )
-        adapter.validate(candidate)
-        expected = candidate_snapshot(replay, materialize(candidate) if materialize else candidate)
+        executable = materialize(candidate) if materialize else candidate
+        adapter.validate(executable)
+        expected = candidate_snapshot(replay, executable)
         prefix = key.removesuffix("/full-handoff")
         first = store.db.execute(
             "SELECT output_ref FROM calls WHERE key=?", ("development/" + prefix + "/full/0",)

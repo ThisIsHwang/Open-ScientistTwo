@@ -41,7 +41,9 @@ from ..live.context import (
     present_inputs,
     validate_presentation,
 )
-from .scholarpeer.workflow import ROLES as PEER_ROLES, rebuttal_concerns, rebuttal_coverage
+from .scholarpeer.workflow import (
+    ROLES as PEER_ROLES, cumulative_coverage, current_review_method, rebuttal_concerns, rebuttal_coverage,
+)
 from .scholarpeer.prompts import BUNDLE_SHA256
 from .contracts import (
     EngineeredCandidate, EngineeredPatch, FullSetEngineering, PaperMethodChange,
@@ -118,7 +120,7 @@ class ResearchController(ResearchStages):
         self.research_diagnostics = []
         self.research_deferrals = []
         if self.store.get("live_state", {}).get("status") in {"complete", "blocked"}:
-            self.restore_supplementary_records()
+            self.restore_review_state()
         self.sources = [
             {"id": "task", "title": config.native.task_id, "text": self._task_source_text()},
             *[s.model_dump() for s in config.sources],
@@ -294,6 +296,8 @@ class ResearchController(ResearchStages):
             raw_inputs,
             history_code_chars=self.config.history_code_chars,
             log_tail_chars=self.config.log_tail_chars,
+            history_prompt_limit=(self.config.max_prompt_chars
+                                  if self.paper_mode and role in {"evolve", "selection_review"} else None),
             archive_candidate=lambda candidate: self.store.put_json(
                 candidate, "historical-proposal"
             ),
@@ -433,6 +437,10 @@ class ResearchController(ResearchStages):
             value["effective_execution"] = build_execution_context(self.store, observations)
         return value
 
+    def editable_source_paths(self):
+        paths = getattr(self.adapter, "editable_paths", None)
+        return paths() if callable(paths) else self.adapter.context().get("editable_files")
+
     def parent_input(self, trial):
         proposal = Candidate.model_validate(trial["candidate"])
         materialize = getattr(self.adapter, "materialize", None)
@@ -443,9 +451,7 @@ class ResearchController(ResearchStages):
             prior = self.store.json(executed)
             if prior["bundle_ref"] != tree.bundle_ref or prior["command"] != tree.command:
                 raise IntegrityError("Implementation parent differs from executed source")
-        paths = getattr(self.adapter, "editable_paths", None)
-        paths = paths() if callable(paths) else self.adapter.context().get("editable_files")
-        options = {"materialize": materialize, "editable_paths": paths}
+        options = {"materialize": materialize, "editable_paths": self.editable_source_paths()}
         try:
             context = parent_context(self.store, proposal, ref, **options)
         except ParentEditError as error:
@@ -603,10 +609,8 @@ class ResearchController(ResearchStages):
     def validate_seed_implementation(self, candidate, *, repair_of=None):
         """Apply the same materialized change check as evolved paper methods."""
         try:
-            self.adapter.validate(candidate)
-            materialize = getattr(self.adapter, "materialize", lambda value: value)
             before = self.baselines["subset"].source_tree_ref
-            after = self.store.put_json(candidate_snapshot(self.store, materialize(candidate)))
+            after = self.store.put_json(candidate_snapshot(self.store, self.validated_source(candidate)))
             validate_executable_parent_change(self.store, before, after)
             if repair_of and repair_of.source_tree_ref:
                 validate_executable_parent_change(self.store, repair_of.source_tree_ref, after)
@@ -892,20 +896,32 @@ class ResearchController(ResearchStages):
 
     def supplementary_coverage(self):
         rows = [item for record in self.supplementary_records.values() for item in record["coverage"]]
-        if self.paper_mode:
-            # The manuscript must answer each concern exactly once, even if it
-            # was raised again. supplementary_context keeps every round intact.
-            return list({row["concern_id"]: row for row in rows}.values())
-        return rows
+        return cumulative_coverage(rows) if self.paper_mode else rows
 
-    def restore_supplementary_records(self):
+    def restore_review_state(self):
+        """Keep the active method's reviews together. Other methods remain archived."""
         import json
+        method = current_review_method(self.store) if self.paper_mode else None
+        if self.paper_mode:
+            from .reviews import ScholarPeerReview, ScientificReview
+            self.scientific_reviews = []
+            if method:
+                for row in self.store.db.execute(
+                    "SELECT value FROM metadata WHERE key GLOB ? ORDER BY key",
+                    ("research_review/" + method + "/review/*",),
+                ):
+                    data = self.store.json(json.loads(row[0]))
+                    schema = ScholarPeerReview if "strengths" in data else ScientificReview
+                    self.scientific_reviews.append(schema.model_validate(data))
+        pattern = "supplementary/*" if not self.paper_mode else f"supplementary/{method}/rebuttal/*"
         self.supplementary_records = {
             row[0].removeprefix("supplementary/"): self.store.json(json.loads(row[1]))
             for row in self.store.db.execute(
-                "SELECT key,value FROM metadata WHERE key LIKE 'supplementary/%' ORDER BY key"
+                "SELECT key,value FROM metadata WHERE key GLOB ? ORDER BY key", (pattern,)
             )
         }
+        if self.research_enabled:
+            self.restore_research_diagnostics()
 
     def supplementary_context(self):
         return [{"key": key, "concerns": record["negotiation"]["concerns"],
@@ -1173,12 +1189,12 @@ class ResearchController(ResearchStages):
         self.transition(key, "meta", "Meta-review the method and manuscript")
         if self.paper_mode:
             peer = self.paper_peer_feedback(peer_key, draft, review, purpose="meta-review")
+            self.store.set("paper/meta_integrity/" + key, self.store.get("paper/current_integrity"))
             verdict = self.ask(key, "paper_meta", {
                 "manuscript": self.store.json(draft.manuscript_ref),
                 "review": peer["scientific_review"],
                 "scholarpeer_ref": peer["scholarpeer_ref"],
                 **self.authoritative_writer_context(self.store.json(self.store.get("research_manuscript_bundle"))),
-                "evidence": [e.model_dump() for e in evidence],
             }, MetaVerdict)
             meta = LiveMetaReview(decision="Accept" if verdict.decision == "Accept" else "ReviseMethod",
                                   reason=verdict.reason)
@@ -1379,6 +1395,8 @@ class ResearchController(ResearchStages):
                     raise EvidenceUnavailable("Incomplete rebuttal execution provenance")
                 coverage = self.supplementary_records[rebuttal_key]["coverage"]
                 previous_feedback["supplementary_coverage"] = coverage
+                if cycle:
+                    previous_feedback["cumulative_supplementary_coverage"] = self.supplementary_coverage()
                 previous_feedback["supplementary_failures"] = [
                     {"id": o.id, "status": o.status, "reason": o.reason}
                     for o in supplemental if o.status != "success"
@@ -1497,16 +1515,14 @@ class ResearchController(ResearchStages):
             self.store.set("research_writer_identity", writer_identity)
         saved = self.store.get("live_state", {})
         if saved.get("status") == "complete":
-            self.restore_supplementary_records()
-            if self.research_enabled:
-                self.restore_research_diagnostics()
+            self.restore_review_state()
             return self.finish(saved["outcome"], saved["reason"])
         if saved.get("status") == "blocked" and saved.get("outcome") in {
             "invalid_agent_output", "manuscript_revision_limit", "baseline_alignment_failed"
         }:
             # Exhaustion is terminal for this frozen configuration. Inspecting
             # or resuming it cannot grant another paid correction allowance.
-            self.restore_supplementary_records()
+            self.restore_review_state()
             return saved
         # Rebuild chronological role context from committed calls. Loading all
         # later coverage into an earlier resumed prompt would alter its inputs.
@@ -1529,6 +1545,8 @@ class ResearchController(ResearchStages):
                 from .score_replay import POLICY
                 self.store.set("paper/protocol", self.store.put_json({
                     "score_replay": POLICY,
+                    "submission": "reviewed_manuscript",
+                    "editable_source_paths": self.editable_source_paths(),
                     "paper": "arXiv:2609.19644v1", "mode": self.config.workflow.profile,
                     "coding_harness": "synthetic" if self.backend.synthetic else paper_tools.VERSION,
                     "model": self.config.model, "effort": self.config.provider.reasoning_effort,
@@ -1538,10 +1556,12 @@ class ResearchController(ResearchStages):
                     "initial_candidates": self.config.workflow.paper.initial_count,
                     "evolution_rounds": self.config.search_rounds,
                     "idea_pool": "distinct_hypotheses",
+                    "success_unit": "evaluated_candidate",
                     "novelty_stage": "seed_only",
                     "seed_query": "proposal",
                     "reference_review": "retrieved_bibliography",
                     "control_review": "planner_and_executed_source",
+                    "rebuttal_coverage": "cumulative_by_concern",
                     "ablation_reference": "selected_full_observation",
                     "engineering": "hypothesis_and_code",
                     "full_set_handoff": "scaling_only",
@@ -1655,9 +1675,8 @@ class ResearchController(ResearchStages):
                 "search", "search", "Screen, scale and evolve hypotheses using measured evidence"
             )
             successful = []
-            # Eq. (3) combines sets of ideas. Preserve every measurement for the
-            # selector but count the same hypothesis only once after engineering.
-            winners = set()
+            # §3.3 sums the terminal Good indicator once per ACoder input.
+            # Proposal deduplication belongs before execution, never after repair.
             search_deferred = False
             rounds = (
                 min(2, self.config.search_rounds)
@@ -1740,8 +1759,6 @@ class ResearchController(ResearchStages):
                         break
                     if trial:
                         successful.append(trial)
-                        winners.add(proposal_identity(trial["idea"]["hypothesis"])
-                                    if self.paper_mode else trial["id"])
                         from ..live.models import Observation
 
                         if (
@@ -1752,9 +1769,9 @@ class ResearchController(ResearchStages):
                             )["improved"]
                         ):
                             self.set_best(trial)
-                    if len(winners) >= self.config.success_target:
+                    if len(successful) >= self.config.success_target:
                         break
-                if search_deferred or len(winners) >= self.config.success_target:
+                if search_deferred or len(successful) >= self.config.success_target:
                     break
             if self.paper_mode:
                 self.store.set("paper/successes", [t["id"] for t in successful])
@@ -1794,6 +1811,7 @@ class ResearchController(ResearchStages):
                         self.set_best(best)
                         self.store.set("paper/current_attribution", attribution)
                         self.store.set("paper/meta_rollback", {"cycle": cycle, "reason": str(error)})
+                        self.restore_review_state()
                         break
                     if meta.decision == "ReviseManuscript":
                         return self.finish(
@@ -1871,7 +1889,10 @@ class ResearchController(ResearchStages):
                 "selected", Candidate.model_validate(frozen["best"]["candidate"])
             )
         self.store.set("live_final", results)
-        if self.research_enabled:
+        if self.paper_mode:
+            # §3.6 returns P+. Protected grades belong to the evaluation report.
+            self.store.set("research_final_bundle", self.store.get("research_manuscript_bundle"))
+        elif self.research_enabled:
             self.research_final_appendix(results)
         if any(r["status"] != "completed" for r in results.values()):
             return self.finish(

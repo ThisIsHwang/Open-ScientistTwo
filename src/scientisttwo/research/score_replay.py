@@ -20,7 +20,29 @@ def reported_observations(store, integrity):
         targets.update(response["experiment_ids"])
     table_ids = set(manuscript["table_ids"])
     table_ids.update(ledger["figures"][fid]["table_id"] for fid in manuscript["figure_ids"])
-    pending = [k for tid in table_ids for k in ledger["tables"][tid]["evidence_ids"]]
+    pending = []
+    diagnostics = {entry["artifact_ref"]: key for key, entry in ledger["entries"].items()
+                   if entry.get("kind") == "diagnostic"}
+    for table_id in table_ids:
+        table = ledger["tables"][table_id]
+        if table.get("kind") == "diagnostic":
+            pending.append(diagnostics[table["diagnostic_ref"]])
+        else:
+            pending.extend(table["evidence_ids"])
+    # PaperOrchestra binds numeric spans in prose independently of claims and
+    # table/figure selection. Resolve them from the exact reviewed source.
+    from ..integrations.paperorchestra.manuscript_binding import verify_bound_manifest
+
+    bundle = store.json(store.get("research_manuscript_bundle"))
+    manifest = store.json(bundle["manifest_ref"])
+    if (any(bundle[k] != integrity[k] for k in ("ledger_ref", "manuscript_ref", "latex_ref", "pdf_ref"))
+            or any(manifest[k] != bundle[k] for k in ("ledger_ref", "manuscript_ref"))
+            or manifest["files"]["main.tex"]["ref"] != bundle["latex_ref"]):
+        raise IntegrityError("Score replay requires the exact reviewed manuscript")
+    verify_bound_manifest(store, manifest)
+    bindings = store.json(manifest["writer"]["bindings_ref"])
+    pending.extend(span["evidence_id"] for span in bindings.get("numeric_values", ())
+                   if span["location"] != "method_metadata")
     pending.extend(k for item in manuscript["claims"] for k in item["evidence_ids"])
     by_ref = {v["observation_ref"]: k for k, v in ledger["observations"].items()}
     visited = set()

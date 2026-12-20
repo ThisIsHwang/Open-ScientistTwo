@@ -22,6 +22,37 @@ def sha(path):
     return result.hexdigest()
 
 
+def bibliography_evidence(auxiliary, work, inputs):
+    """Observe expanded TeX citations and BibTeX's actual output, never user-selected paths."""
+    def read(path):
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_size > 4_000_000)):
+            raise ValueError("Unsafe bibliography output")
+        return path.read_bytes() if path.exists() else b""
+
+    aux, bbl = read(auxiliary), read(auxiliary.with_suffix(".bbl"))
+    text = aux.decode("utf-8", "replace")
+
+    def fields(command):
+        pattern = r"(?m)^[ \t]*\\" + command + r"\s*\{([^{}]*)\}"
+        return sorted({key.strip() for group in re.findall(pattern, text)
+                       for key in group.split(",") if key.strip()})
+
+    databases = {}
+    for db in fields("bibdata"):
+        name = db if db.endswith(".bib") else db + ".bib"
+        # Compare only the actual input names, never open a path supplied by TeX.
+        if name in inputs and (work / name).is_file() and not (work / name).is_symlink():
+            databases[name] = sha(work / name)
+        else:
+            databases[name] = None
+    entries = re.split(r"(?m)^[ \t]*\\bibitem\b", bbl.decode("utf-8", "replace"))[1:]
+    items = [match[1] if (match := re.match(r"\s*(?:\[.*?\]\s*)?\{([^{}]+)\}", entry, re.S))
+             else "" for entry in entries]
+    return {"citation": fields("citation"), "bibcite": fields("bibcite"),
+            "bibitem": sorted(items), "databases": databases,
+            "aux_sha256": hashlib.sha256(aux).hexdigest(), "bbl_sha256": hashlib.sha256(bbl).hexdigest()}
+
+
 def run(job, inputs, output, work, execute=subprocess.run):
     if job.get("schema_version") != "paperorchestra-pdf-job-v1":
         raise ValueError("Unsupported PDF job")
@@ -95,6 +126,8 @@ def run(job, inputs, output, work, execute=subprocess.run):
         raise ValueError("PDF output byte quota exceeded")
     report = {"status": "success", "operation": operation, "commands": commands,
               "outputs": artifacts, "seconds": time.monotonic() - started}
+    if operation == "compile":
+        report["bibliography"] = bibliography_evidence(auxiliary, work, job["inputs"])
     (output / "result.json").write_text(json.dumps(report, sort_keys=True))
     return report
 

@@ -21,7 +21,16 @@ class DiagnosticStages:
     def restore_research_diagnostics(self):
         """Terminal inspection only; replay builds chronological context as it runs."""
         self.research_diagnostics = []
-        for row in self.store.db.execute("SELECT value FROM metadata WHERE key LIKE 'research-diagnostic-record/%' ORDER BY rowid"):
+        pattern = "research-diagnostic-record/*"
+        if getattr(self, "paper_mode", False):
+            from .scholarpeer.workflow import current_review_method
+            method = current_review_method(self.store)
+            if not method:
+                return
+            pattern = f"research-diagnostic-record/{method}/rebuttal/*"
+        for row in self.store.db.execute(
+            "SELECT value FROM metadata WHERE key GLOB ? ORDER BY rowid", (pattern,)
+        ):
             ref = json.loads(row[0])
             result = DiagnosticResult.model_validate(self.store.json(ref)).model_copy(update={"artifact_ref": ref})
             self.research_diagnostics.append(result.model_dump(mode="json"))

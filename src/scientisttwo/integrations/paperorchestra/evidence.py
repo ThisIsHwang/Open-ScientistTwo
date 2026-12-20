@@ -33,7 +33,6 @@ _BUNDLE_FILES = {
     "idea_sparse.md", "experimental_log.md", "evidence_ledger.json",
     "literature/metadata.json", "citation_map.json", "references.bib", "figures/info.json",
 }
-_CITE = re.compile(r"\\cite[a-zA-Z*]*(?:\[[^\]]*\])*\{([^}]+)\}")
 
 
 def _aggregate_matches(actual, expected):
@@ -466,8 +465,9 @@ def verify_evidence_bundle(path: Path, store=None) -> dict:
 
 
 def _validate_external(tex: str, latex_sha256: str, ledger: dict, citation_map: dict, bindings):
+    from .citations import citation_keys
     errors = []
-    cited = {key.strip() for match in _CITE.findall(tex) for key in match.split(",")}
+    cited = citation_keys(tex, citation_map)
     unknown = cited - citation_map.keys()
     if unknown:
         errors.append("Unknown citation keys: " + ", ".join(sorted(unknown)))

@@ -290,7 +290,7 @@ def test_second_rebuttal_preserves_both_rounds_for_a_recurring_concern(campaign)
         assert store.get("paper/rules/" + row["observation_ids"][0])
     responses = store.json(store.get("research_manuscript"))["concern_responses"]
     assert len(responses) == 4  # one typed ID, two distinct questions and a recurring weakness
-    assert responses[0]["experiment_ids"] == second["observation_ids"]
+    assert responses[0]["experiment_ids"] == first["observation_ids"] + second["observation_ids"]
     assert history[0]["coverage"][1]["concern_id"] != history[1]["coverage"][1]["concern_id"]
     assert history[0]["coverage"][2]["concern_id"] == history[1]["coverage"][2]["concern_id"]
     assert verify_paper(store, controller.config)[0]["verified_reviews"] == 3

@@ -195,6 +195,9 @@ class CSVDevelopment:
             "order; preserve submission identifiers. Read SCIENTISTTWO_SEED for randomness. "
             "No downloads or external services.",
             "configuration": self.config.model_dump(),
+            "scaling_paths": self.scaling_paths_for(self.baseline()),
+            "scaling_scope": "Adapt memory use or chunked processing in the training script only. "
+            "Keep the estimator, training data selection, preprocessing and prediction order unchanged.",
             "features": self.features,
             "problem_type": self.problem_type,
             "columns": list(self.frame.columns),
@@ -290,14 +293,29 @@ out[{self.submission_columns!r}].to_csv(path, index=False)
             "identifiers": test[self.id_columns].to_dict("list"),
         }
 
-    def validate(self, candidate):
-        forbidden = {
+    def protected_files(self):
+        return {
             self.config.train_file,
             self.config.test_file,
             self.prediction_file,
             *self.sample_paths,
         }
-        if forbidden & {f.path for f in candidate.files}:
+
+    def scaling_paths_for(self, candidate):
+        """Use the actual training entry point, including user-provided baseline overrides."""
+        protected = self.protected_files()
+        files = {source.path for source in candidate.files}
+        # A later argument can name auxiliary data or another script. Restrict
+        # scale-up to a directly launched script or the interpreter's script.
+        for arg in candidate.command[:2]:
+            path = Path(arg)
+            if (path.as_posix() in files - protected
+                    and path.suffix.lower() in {".py", ".r", ".jl", ".sh"}):
+                return [path.as_posix()]
+        return []
+
+    def validate(self, candidate):
+        if self.protected_files() & {f.path for f in candidate.files}:
             raise ValueError("Candidate cannot supply input data or precomputed submissions")
 
     def execution(self, prepared, seed):

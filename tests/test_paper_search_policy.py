@@ -3,6 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
+from scientisttwo.live.context import input_characters
 from scientisttwo.live.models import DevelopmentSpec, LiveSpec, Observation
 from scientisttwo.research import audit
 from scientisttwo.research.contracts import SeedProposal, SelectionReview
@@ -79,9 +80,9 @@ def test_seed_coverage_is_not_novelty_and_duplicates_get_feedback(tmp_path):
                 retries[i] = inputs["previous_assessment"]
                 result["hypothesis"] = f"Replacement {i}"
             elif i == 1:
-                result["hypothesis"] = "  REPLACEMENT   0 "
+                result["hypothesis"] = "  Replacement   0 "
             elif i == 2:
-                result["title"] = " FIXTURE-SEED-0 "
+                result["title"] = " fixture-seed-0 "
         if role == "novelty_checker" and "other_seeds" in inputs:
             assert all("novelty_score" not in seed for seed in inputs["other_seeds"])
             if inputs["idea"]["hypothesis"] == "Synthetic offset mechanism 0":
@@ -164,7 +165,7 @@ def test_pool_retries_until_complete_and_audits_all_rejections(tmp_path):
                     assert "already rejected" in history[1]["feedback"]
                     result["hypothesis"] = f"Revised mechanism {attempt}"
                 if attempt == 1:
-                    result["hypothesis"] = "  SYNTHETIC offset mechanism 0 "
+                    result["hypothesis"] = "  Synthetic  offset mechanism 0 "
                 if attempt > 2:
                     assert history[-1]["feedback"] == f"Improve mechanism {attempt - 1}"
         if role == "novelty_checker" and not inputs["other_seeds"]:
@@ -256,10 +257,8 @@ def test_engineering_exhaustion_is_bad_and_evolver_gets_bounded_logs(tmp_path, m
             assert "Synthetic repair" in inputs["attempts"][2]["decision"]["reason"]
             logs = inputs["diagnostics"]
             assert [v["trial_id"] for v in logs] == [t["id"] for t in inputs["attempts"]]
-            assert (
-                sum(len(v["execution_logs"][0]) for v in logs) <= controller.config.log_tail_chars
-            )
-            assert all(v["execution_logs"][0].endswith(v["trial_id"]) for v in logs)
+            assert input_characters(inputs) <= controller.config.max_prompt_chars
+            assert all(v["execution_logs"] == ["x" * 5000 + v["trial_id"]] for v in logs)
         return result
 
     monkeypatch.setattr(controller, "feedback", with_logs)

@@ -19,7 +19,7 @@ NORMALIZATION_VERSION = "paperorchestra-redundant-numeric-claim-normalization-v1
 
 
 def normalize_redundant_numeric_claims(
-    bindings, latex, ledger, sources=(), *, synthetic_agents, concern_responses=(),
+    bindings, latex, ledger, sources=(), *, synthetic_agents, concern_responses=(), compiled_keys=None,
 ):
     """Remove only exact numeric claim wrappers redundant with an outer claim.
 
@@ -93,7 +93,7 @@ def normalize_redundant_numeric_claims(
     # The unchanged binder checks every retained annotation, exact value, source
     # coverage, citation and attribution. Normalization is not an acceptance bypass.
     manuscript = bind_paperorchestra_manuscript(normalized, latex, ledger, sources,
-        synthetic_agents=synthetic_agents, concern_responses=concern_responses)
+        synthetic_agents=synthetic_agents, concern_responses=concern_responses, compiled_keys=compiled_keys)
     unchanged = sorted(key for key in original if key != "claims")
     if any(canonical(original[key]) != canonical(normalized[key]) for key in unchanged):
         raise AssertionError("Normalization changed a non-claim field")

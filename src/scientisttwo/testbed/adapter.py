@@ -141,7 +141,11 @@ class PreparedDevelopment:
         if self.vectorization:
             return {"task_id": "vectorization", "metric": "latency_ratio", "direction": "minimize",
                     "contract": "Modify only Conv2DLayer.forward in train.py. Implement a stateless NumPy computation from the current input, kernel and bias: no memoized or hardcoded outputs, persistent caches, file/network reads, or timing-harness changes. Independent paired warmed timing compares the candidate to the immutable baseline; five warmups and ten interleaved pairs. Every output must match the independent oracle. Final workloads are held out. This controlled example measures correctness and latency; it does not establish algorithmic novelty or adversarial evaluator security.",
-                    "starter_source": self.vectorization.source, "editable_files": ["train.py"],
+                    "starter_source": self.vectorization.source, "editable_files": self.editable_paths(),
+                    "scaling_paths": [v.path for v in self.vectorization.baseline().files
+                                      if v.path in self.editable_paths()],
+                    "scaling_scope": "Only adapt memory use or chunking inside Conv2DLayer.forward. "
+                                     "Preserve the screened computation and numerical outputs.",
                     "command": list(_TRAIN_COMMAND)}
         context = {"task_id": self.recipe.task_id, "metric": self.recipe.metric,
                 "direction": self.recipe.direction, "targets": self.recipe.targets,
@@ -157,6 +161,19 @@ class PreparedDevelopment:
                            editable_source={name: (self.root / "reference" / name).read_text()
                                             for name in self.editable_paths()},
                            execution_contract=self._execution_context())
+        # Only candidate source modules explicitly editable in both frozen
+        # declarations. Configuration-only studies have no scaling edit.
+        outputs = context["submission"]
+        protected = set(context["input_files"]) | set([outputs] if isinstance(outputs, str) else outputs)
+        protected.update(context.get("execution_contract", {}).get("read_only_sources", {}))
+        context["scaling_paths"] = [
+            p for p in context["editable_files"]
+            if p in self.recipe.editable_files and p not in protected and Path(p).suffix == ".py"
+        ]
+        context["scaling_scope"] = (
+            "Only adapt memory use or chunking in the screened implementation. Preserve the "
+            "algorithm, data coverage, example order, effective batch size and training recipe."
+        )
         return context
 
     def _execution_context(self):

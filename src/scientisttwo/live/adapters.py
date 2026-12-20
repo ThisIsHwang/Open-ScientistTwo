@@ -69,6 +69,9 @@ class VectorizationDevelopment:
             "convolution reference and measures whole isolated process time, including startup. "
             "Native final runtime is self-reported and is reported separately.",
             "starter_source": self.source,
+            "scaling_paths": [entry.path for entry in self.baseline().files],
+            "scaling_scope": "Only adapt temporary memory use or chunking within Conv2DLayer.forward. "
+            "Preserve the screened computation, interface and numerical outputs.",
         }
         if self.proposal_mode == "forward_body":
             context["contract"] += (

@@ -104,9 +104,9 @@ def test_evolution_replaces_duplicates_before_coding_and_audits_pool(tmp_path):
     def respond(role, inputs):
         value = scripted(role, inputs)
         if role == "evolve" and roles.count(role) == 1:
-            value["idea"].update(title="Renamed proposal", hypothesis="  SYNTHETIC  offset mechanism 2  ")
+            value["idea"].update(title="Renamed proposal", hypothesis="  Synthetic  offset mechanism 2  ")
         elif role == "evolve":
-            assert inputs["duplicate_hypothesis"].strip() == "SYNTHETIC  offset mechanism 2"
+            assert inputs["duplicate_hypothesis"].strip() == "Synthetic  offset mechanism 2"
         if role == "paper_attribution":
             value.update(decision="Reject", supporting_control_ids=[])
         return value
@@ -125,7 +125,7 @@ def test_evolution_replaces_duplicates_before_coding_and_audits_pool(tmp_path):
             verify_paper(store, controller.config)
 
 
-def test_engineers_converging_on_same_hypothesis_count_once_for_early_stop(tmp_path):
+def test_distinct_inputs_count_once_each_despite_converging_after_engineering(tmp_path):
     controller, store, roles = make(tmp_path)
     scripted = controller.backend.responder
 
@@ -146,6 +146,20 @@ def test_engineers_converging_on_same_hypothesis_count_once_for_early_stop(tmp_p
         assert controller.run()["outcome"] == "unsupported_contribution"
         report = verify_paper(store, controller.config)[0]
         assert report["full_good"] == 4
-        assert report["full_good_trials"] == 5
-        assert roles.count("evolve") == 2
-        assert len(store.get("paper/successes")) == 5
+        assert report["full_good_trials"] == 4
+        assert roles.count("evolve") == 1
+        assert len(store.get("paper/successes")) == 4
+        assert not store.get("paper/round/2")
+        protocol = store.json(store.get("paper/protocol"))
+        protocol.pop("success_unit")
+        store.set("paper/protocol", store.put_json(protocol))
+        with pytest.raises(IntegrityError, match="search stopping rule"):
+            verify_paper(store, controller.config)
+
+
+def test_proposal_identity_preserves_mathematical_distinctions():
+    from scientisttwo.research.stages import proposal_identity
+
+    assert proposal_identity("  robust   fit ") == proposal_identity("robust fit")
+    assert proposal_identity("Update V") != proposal_identity("Update v")
+    assert proposal_identity("Regress on x²") != proposal_identity("Regress on x2")
