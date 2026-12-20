@@ -6,6 +6,7 @@ import os
 import shutil
 import sqlite3
 import time
+import threading
 from pathlib import Path
 
 from .models import CampaignState
@@ -77,7 +78,7 @@ class Store:
                 raise IntegrityError(f"Modified immutable artifact: {name}")
         else:
             # A crash can leave only the temporary file; no committed ref points to it.
-            temporary = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+            temporary = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
             with temporary.open("wb") as stream:
                 stream.write(data)
                 stream.flush()
@@ -106,7 +107,7 @@ class Store:
         if target.exists() and file_digest(target) != sha:
             raise IntegrityError(f"Modified immutable artifact: {name}")
         if not target.exists():
-            temporary = target.with_suffix(target.suffix + f".{os.getpid()}.tmp")
+            temporary = target.with_suffix(target.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
             shutil.copyfile(source, temporary)
             check = hashlib.sha256()
             with temporary.open("rb") as stream:

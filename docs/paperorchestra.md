@@ -34,10 +34,13 @@ critic between writing and ScholarPeer.
 
 1. `OutlineAgent` plans the manuscript, figures and public search terms. The
    controller saves the outline before retrieval and uses the campaign's
-   frozen publication cutoff. The pinned figure agent processes the
-   [plotting plan](#figures-and-revisions) before the first outline-guided
-   literature search. The controller saves the figure bytes, calls and
-   usage receipts. A resumed search reuses the outline and verified figures.
+   frozen publication cutoff. As in [PaperOrchestra §3](https://arxiv.org/html/2604.05018v2),
+   OpenAlex and Semantic Scholar discovery runs alongside the
+   [plotting plan](#figures-and-revisions). The index worker has its own SQLite
+   connection. The controller retains model dispatch, figure rendering and
+   budget accounting. It publishes the combined plan only after both succeed.
+   A resume reuses saved responses and verified figures. Interactive providers
+   retain a sequential handoff. Literature synthesis and model calls are serialized.
 2. `HybridLiteratureAgent` extracts exploratory queries and targeted citation
    hints. The [upstream search agent](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/agents/literature_review_agent.py#L426-L460)
    requests 10–15 papers per exploratory query and one per specific hint. The
@@ -101,10 +104,12 @@ final PDF from the authoritative TeX. `final_paper.tex` and `final_paper.pdf`
 are preserved with their runtime report. Evidence binding connects the submitted
 manuscript to measured observations and coverage of reviewer concerns.
 
-A rebuttal or integrity correction starts from the previous TeX and renders
-the saved figure plan again with updated materials. It skips the initial
-outline, discovery and section-writing stages. The Draft Enhancer revises the manuscript in
-one tool session and the compiler binds the revised source to its PDF. The
+A rebuttal or integrity correction starts from the previous TeX. It skips
+initial outline generation, discovery and section writing. The Draft Enhancer
+returns revised TeX and can update the plotting plan in the same tool session,
+including adding, replacing or removing figures. Omitting the plan preserves the
+prior one. The figure agents receive the feedback and revised source. The
+compiler binds the revised manuscript and its new images to the resulting PDF. The
 submission then goes through citation and code verification and back to
 ScholarPeer. The initial internal ensemble and score gate apply only to a
 fresh draft. A strictly improved replacement method starts a fresh

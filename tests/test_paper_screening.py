@@ -20,7 +20,8 @@ def paper(tmp_path, monkeypatch):
         store.close()
 
 
-def test_rejected_measurements_stay_out_of_paper_and_history_is_replayed(paper):
+@pytest.mark.parametrize("supported", [False, True])
+def test_rejected_measurements_stay_out_of_paper_and_history_is_replayed(paper, supported):
     controller, store, _ = paper
     scripted = controller.backend.responder
     rejected = {"search/0/0/subset/0", "method/0/ablation/0/0/control"}
@@ -30,7 +31,8 @@ def test_rejected_measurements_stay_out_of_paper_and_history_is_replayed(paper):
         if role == "ablation_planner":
             value["plans"].append({**value["plans"][0], "id": "second"})
         if role == "paper_rules" and inputs["result"]["id"] in rejected:
-            value.update(supported=False, reason="Synthetic task violation")
+            value.update(supported=supported, reason="Synthetic task violation",
+                         corrections=["Restore the protocol."] if supported else [])
         return value
 
     controller.backend.responder = respond
@@ -39,7 +41,9 @@ def test_rejected_measurements_stay_out_of_paper_and_history_is_replayed(paper):
     proof = store.json(store.get("paper/current_integrity"))
     ledger = store.json(proof["ledger_ref"])
     for obs_id in rejected:
-        assert not store.json(store.get("paper/rules/" + obs_id))["decision"]["supported"]
+        decision = store.json(store.get("paper/rules/" + obs_id))["decision"]
+        assert decision["supported"] is supported
+        assert decision["corrections"] == (["Restore the protocol."] if supported else [])
         assert obs_id not in ledger["observations"]
         assert obs_id not in proof["observed"]
     assert any(t["id"] in rejected for t in controller.trials)

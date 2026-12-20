@@ -12,9 +12,19 @@ boundaries, resource limits and failure handling require implementation choices.
 | §3.3 | Run the initial batch, then up to four rounds with one unused seed and one evolved idea. Stop at four successes. End an unsuccessful search before drafting. | The evolver sees prior eligible trials and diagnostics. Both seed and evolved ideas start from the reproduced subset implementation. Seed-only novelty scores do not transfer to revised hypotheses. |
 | §3.4 | Select among successful full results. Test component removal and allow one refinement. | At most six plans, following Appendix B’s five to six examples per paper. Each removal reuses the verified incumbent measurement. Require assessed, unconfounded positive removal evidence to support a contribution. |
 | §3.5 and A.2 | [PaperOrchestra](paperorchestra.md) drafts in ICLR 2025 format. Plotting follows the outline. Literature discovery precedes section writing. | Up to three internal editing rounds on the initial draft. Later review responses go directly to the enhancer. Allow one integrity correction before the next review. GPT image generation and isolated Matplotlib replace provider-specific rendering. Local reference examples and style guides require prepared assets. |
-| §§3.5–3.6 | [ScholarPeer](scholarpeer.md) review, rebuttal, supplemental work, enhancement and meta-review. Stop at score 8. Allow one method refinement. | Interpret two review rounds as at most two feedback cycles after the first assessment. External manuscript evaluation is separately authorized. |
-| §4.2 and Appendix B | Use execution checks, a separate reviewer for retrieved references and a coding workspace for implementation alignment. Preserve controller measurements. | Ten repeated table reads belong to the AutoSOTA comparison. Ordinary runs compute change directly from full measurements versus the published score. A zero denominator yields no percentage. |
+| §§3.5–3.6 | [ScholarPeer](scholarpeer.md) review, rebuttal, supplemental work, enhancement and meta-review. Stop at score 8. Allow one method refinement. | Table 5 shows round zero and two subsequent feedback cycles. External manuscript evaluation is separately authorized. |
+| §4.2 and Appendix B | Re-execute reported observations after freeze. Screen experimental code, use a separate reviewer for retrieved references and inspect implementation alignment in a coding workspace. Preserve controller measurements. | Ten repeated table reads belong to the AutoSOTA comparison. Ordinary runs compute change directly from full measurements versus the published score. A zero denominator yields no percentage. |
 | A.2 | Codex max for every research role. Scope tool access by role and record approved artifacts. | This replaces Gemini and Claude Code. Image receipts identify the Codex image tool. The underlying image model is not attested by the CLI. |
+
+## Operational differences
+
+The default index lookup and figure generation overlap. Model calls, including
+literature synthesis, remain serialized for deterministic accounting. The
+[upstream example driver](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/paper_writer_with_plotting.py#L64-L68)
+can restart a failed write-up three times in total. This controller records failed
+attempts and preserves completed calls for resume. It does not blindly resubmit
+uncertain model requests. Review requests for runs beyond the adapter's declared
+operations are reported as unsupported.
 
 ## Execution boundaries
 

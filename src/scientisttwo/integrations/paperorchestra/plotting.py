@@ -96,10 +96,12 @@ def plans_for(outline, *, required=True):
     identifiers = set()
     for plan in plans:
         if (not isinstance(plan, dict)
+                or not isinstance(plan.get("figure_id"), str)
                 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,119}", plan.get("figure_id", ""))
                 or plan["figure_id"].casefold() in identifiers
-                or plan.get("plot_type") not in {"diagram", "plot"}
-                or plan.get("data_source") not in {"both", "idea.md", "experimental_log.md"}
+                or plan.get("plot_type") not in ("diagram", "plot")
+                or plan.get("data_source") not in ("both", "idea.md", "experimental_log.md")
+                or not isinstance(plan.get("aspect_ratio", "16:9"), str)
                 or not all(isinstance(plan.get(k), str) and plan[k].strip()
                            for k in ("title", "objective"))):
             raise ValueError("Invalid or duplicate PaperOrchestra figure plan")
@@ -127,6 +129,32 @@ def _source_hash(materials):
     return digest(canonical({f.name: file_digest(f) for f in materials.glob("*.md")}))
 
 
+REVIEWED_FIGURE_ROLES = frozenset({"figure_plan", "figure_critic", "figure_caption"})
+
+
+def figure_review_context(feedback, latex):
+    return (
+        "\n--- MANUSCRIPT REVISION ---\nUse the following review as feedback only. "
+        "Apply relevant changes to this figure using the recorded evidence. Preserve the "
+        "revised text and caption's meaning. Never portray an unsupported request as a result."
+        "\n--- REVIEW AND SUPPLEMENTARY COVERAGE ---\n" + feedback
+        + "\n--- REVISED MANUSCRIPT ---\n" + latex
+    )
+
+
+def verify_revision_plan(report, worklog, feedback):
+    """A replacement must come from the staged enhancer response. Otherwise preserve the prior plan."""
+    plan = report["plotting_plan"]
+    evidence = report.get("revision", {})
+    changed = evidence.get("previous_plan_sha256") != digest(canonical(plan))
+    replacement = isinstance(worklog, dict) and "plotting_plan" in worklog
+    if (evidence.get("feedback_sha256") != digest(feedback)
+            or evidence.get("plan_changed") is not changed
+            or (replacement and worklog["plotting_plan"] != plan)
+            or (changed and not replacement)):
+        raise IntegrityError("Plotting plan differs from the Draft Enhancer handoff")
+
+
 class Plotting:
     """Adapt the pinned agent's six operations to the same controller and budget."""
 
@@ -135,8 +163,44 @@ class Plotting:
         self.references = Path(references) if references else None
         self.reference_sha256, self.previous = reference_sha256, previous
 
+    def revision_instruction(self):
+        if not self.previous or not self.previous["plotting_plan"]:
+            return ""
+        return (
+            "\n--- CURRENT FIGURE PLAN ---\n" + json.dumps(self.previous["plotting_plan"])
+            + "\nPrevious captions: " + json.dumps({f["name"]: f["caption"] for f in self.previous["figures"]})
+            + "\nThe figures will be rendered after your revision using the review and updated evidence. "
+            "Omit plotting_plan from the JSON worklog to reuse the plan. To add, replace, modify or "
+            "remove figures, return a complete nonempty plotting_plan array in that worklog. Each "
+            "entry needs a unique safe figure_id beginning with a letter (letters, digits, underscore "
+            "and hyphen only), title, objective, plot_type (plot or diagram), data_source (idea.md, "
+            "experimental_log.md or both), and optional aspect_ratio. Specify the requested evidence "
+            "and presentation in each objective. Include every retained figure as "
+            "\\includegraphics{figures/FIGURE_ID.png} with a consistent caption in the revised LaTeX. "
+            "Remove obsolete references. Do not invent data to satisfy a request."
+        )
+
+    def revise(self, runtime, materials, refinement, revised):
+        """Use the enhancer's single staged output for the manuscript and any plan changes."""
+        worklog = revised["json"]
+        previous = self.previous or {"plotting_plan": []}
+        replacement = isinstance(worklog, dict) and "plotting_plan" in worklog
+        plans = plans_for(worklog if replacement else previous,
+                          required=replacement or not runtime.transport.synthetic)
+        names = {p["figure_id"] for p in plans}
+        removed = {p["figure_id"] for p in previous["plotting_plan"]} - names
+        _check_inclusions(names, revised["latex"], removed)
+        context = figure_review_context(runtime.revision_feedback, revised["latex"])
+        report = self._render(runtime, materials, refinement, plans, context)
+        report["revision"] = {"previous_plan_sha256": digest(canonical(previous["plotting_plan"])),
+                              "plan_changed": plans != previous["plotting_plan"],
+                              "feedback_sha256": digest(runtime.revision_feedback.encode())}
+        return report
+
     def call(self, role, prompt, *, images=(), structured=False):
         self.runtime.phase = role
+        if role in REVIEWED_FIGURE_ROLES:
+            prompt += self.revision_context
         value = self.runtime.call(
             prompt=prompt, images=images,
             result_parsing_func=_parse_json if structured else lambda text: text.strip(),
@@ -265,12 +329,16 @@ class Plotting:
                          images=self.media(base64_image))
 
     def __call__(self, runtime, materials, writeup, outline):
+        source = self.previous if self.previous is not None else json.loads(outline.read_bytes())
+        plans = plans_for(source, required=not runtime.transport.synthetic)
+        return self._render(runtime, materials, writeup, plans)
+
+    def _render(self, runtime, materials, writeup, plans, revision_context=""):
         self.runtime = runtime
+        self.revision_context = revision_context
         self.prompts = prompts(runtime.root)
         if self.references and reference_hash(self.references) != self.reference_sha256:
             raise IntegrityError("PaperBanana reference pool changed")
-        source = self.previous if self.previous is not None else json.loads(outline.read_bytes())
-        plans = plans_for(source, required=not runtime.transport.synthetic)
         helpers = ModuleType("utils.paper_banana_utils")
         for name in ("retrieve_few_shot_examples", "predict_figure_content",
                      "style_figure_content", "generate_figure_visuals",
@@ -415,13 +483,19 @@ def _restore_plots(runtime, materials, writeup, outline, ref):
     return report
 
 
-def verify_figures(report, latex, directory):
+def _check_inclusions(names, latex, removed=()):
     active = re.sub(r"(?<!\\)%[^\n]*", "", latex)
     used = re.findall(r"\\includegraphics\*?\s*(?:\[[^\]]*\])?\s*\{([^{}]+)\}", active)
+    ids = {path.removeprefix("figures/").removesuffix(".png") for path in used}
+    if not ids.issuperset(names) or not ids.isdisjoint(removed):
+        raise IntegrityError("Generated figure missing or changed in the final manuscript")
+
+
+def verify_figures(report, latex, directory):
+    _check_inclusions([item["name"].removesuffix(".png") for item in report["figures"]], latex)
     for item in report["figures"]:
         name = item["name"]
         if (not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,119}\.png", name)
-                or not any(s in {name, "figures/" + name, name[:-4], "figures/" + name[:-4]} for s in used)
                 or (directory / "figures").is_symlink()
                 or (directory / "figures" / name).is_symlink()
                 or not (directory / "figures" / name).is_file()

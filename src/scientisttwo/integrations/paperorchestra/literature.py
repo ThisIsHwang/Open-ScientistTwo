@@ -1,21 +1,25 @@
 """Run the pinned PaperOrchestra literature writer with ScientistTwo retrieval.
 
-The official outline and requested figures precede discovery. Resolve public
-terms on the controller thread and commit a new source ledger before writing
-the literature sections. The agent receives stable bibliography keys from
+The official outline starts both index discovery and figure generation. Commit
+a source ledger once both are complete, before writing the literature sections. The agent receives stable bibliography keys from
 that ledger and never makes independent HTTP calls.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import date
 import json
 from pathlib import Path
 import re
 import tempfile
+from threading import Event
+import time
+from types import SimpleNamespace
 
 from ...research.manuscript import _bib_key, _source_verification
-from ...store import IntegrityError, canonical, digest
+from ...store import IntegrityError, Store, canonical, digest
 from .evidence import _CITE, export_evidence_bundle, verified_abstract
 from .runtime import (
     UPSTREAM_REVISION,
@@ -280,6 +284,52 @@ def discover(controller, tasks, cutoff):
     }
 
 
+def _parallel_discovery(controller, tasks, cutoff, render):
+    """Run the outline's index requests alongside plotting without sharing a SQLite connection.
+
+    Only the worker writes literature receipts. All model calls and budget reservations
+    remain on the controller thread. Publish the new sources after both tasks succeed.
+    """
+    from ...live.runtime import LiveBudgetExhausted
+    from ...research.literature import public_transport
+
+    stop = Event()
+    deadline = time.monotonic() + controller.budget.remaining()
+    send = controller.literature_transport or public_transport
+    root = controller.store.root
+    sources = list(controller.sources)
+    config = controller.config
+    authorized = controller.allow_network_literature
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0 or stop.is_set():
+            raise LiveBudgetExhausted("PaperOrchestra index discovery stopped")
+        return seconds
+
+    def fetch(url, *, timeout, max_bytes):
+        return send(url, timeout=min(remaining(), timeout), max_bytes=max_bytes)
+
+    def search():
+        with closing(Store(root)) as index_store:
+            view = SimpleNamespace(
+                store=index_store, config=config, sources=sources, literature_transport=fetch,
+                budget=SimpleNamespace(remaining=remaining), allow_network_literature=authorized,
+            )
+            return discover(view, tasks, cutoff)
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="paperorchestra-index") as pool:
+        job = pool.submit(search)
+        try:
+            plotting_ref = render()
+            plan = job.result()
+        finally:
+            stop.set()
+    controller.budget.remaining()
+    controller.sources[:] = sources
+    return plan, plotting_ref
+
+
 def prepare_literature(controller, key, best, ledger):
     """Obtain the official outline before freezing the final manuscript ledger."""
     from .controller_writer import ControllerTransport
@@ -332,12 +382,21 @@ def prepare_literature(controller, key, best, ledger):
                 raise ValueError("Outline must include Introduction and Related Work strategies")
             if len(runtime.calls) != 1 or runtime.calls[0]["status"] != "completed":
                 raise IntegrityError("Incomplete PaperOrchestra outline")
-            plotting_ref = None
-            if getattr(workflow, "paperorchestra_plotting", "supplied") == "paperbanana":
-                from .plotting import prepare_plots
-                plotting_ref = prepare_plots(runtime, materials, out, out / "outline.json")
             agent = _agent(runtime, materials, out, out)
             tasks = agent._collect_search_tasks(outline)
+            plan = plotting_ref = None
+            if getattr(workflow, "paperorchestra_plotting", "supplied") == "paperbanana":
+                from .plotting import prepare_plots
+
+                def render():
+                    return prepare_plots(runtime, materials, out, out / "outline.json")
+
+                if (workflow.paperorchestra_discovery == "outline"
+                        and workflow.paper.search_provider == "openalex_s2"):
+                    plan, plotting_ref = _parallel_discovery(controller, tasks, cutoff, render)
+                else:
+                    # Interactive and legacy providers can require a controller-thread handoff.
+                    plotting_ref = render()
         except _Abort as error:
             if transport.error is not None:
                 raise transport.error
@@ -345,7 +404,8 @@ def prepare_literature(controller, key, best, ledger):
         except (TypeError, AttributeError, KeyError) as error:
             raise ValueError("Malformed PaperOrchestra literature plan") from error
         record = runtime.calls[0]
-        plan = discover(controller, tasks, cutoff)
+        if plan is None:
+            plan = discover(controller, tasks, cutoff)
         if plotting_ref:
             plan["plotting_ref"] = plotting_ref
         plan.update(

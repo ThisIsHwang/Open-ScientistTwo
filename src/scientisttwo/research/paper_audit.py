@@ -16,7 +16,10 @@ from ..models import Record
 from ..store import IntegrityError, Store, canonical, digest
 from . import diagram, paper_tools
 from .manuscript import PUBLISHED_TARGET, verify_evidence_ledger
-from .paper import TableReading, ablation_reference, approved_screen, executed_proposal, reference_packet
+from .paper import (
+    TableReading, ablation_reference, approved_screen, executed_proposal, finding_cleared,
+    reference_packet,
+)
 from .policy import PAPER_PROFILE, benchmark_titles
 from .scholarpeer.prompts import BUNDLE_SHA256
 from .scholarpeer.workflow import verify_reviews
@@ -150,7 +153,7 @@ def _verified_seed_order(store, config):
     return sorted(accepted.values(), key=lambda item: (-item[1], item[0]))
 
 
-def _verify_repair(store, previous, current):
+def _verify_repair(store, previous, current, *, repair_paths=None):
     """Bind the critic strategy, revised hypothesis and executable to the same repair."""
     from .audit import _agent
     from .contracts import EngineeredCandidate, EngineeredPatch, engineered_idea, recorded_hypothesis
@@ -158,12 +161,20 @@ def _verify_repair(store, previous, current):
     key = previous["id"] + "/repair"
     request, response = _agent(store, key)
     inputs = request["inputs"]
+    if repair_paths is not None:
+        require("parent" in inputs and inputs["change_plan"]["changed_files"] == repair_paths,
+                "engineering repair scope changed: " + key)
     if "parent" in inputs:
         repair = EngineeredPatch.model_validate(response)
         proof = store.cached("parent-edit/" + key, {
             "parent_ref": repair.parent_source_ref, "patch": repair.patch().model_dump(),
         })
         require(proof and proof["parent_trial_id"] == previous["id"], "wrong repair parent")
+        require(
+            proof["change_plan"] == inputs["change_plan"]
+            and {edit.path for edit in repair.edits} <= set(inputs["change_plan"]["changed_files"]),
+            "engineering repair exceeds the approved file scope: " + key,
+        )
         candidate = store.json(proof["candidate_ref"])
     else:
         repair = EngineeredCandidate.model_validate(response)
@@ -195,13 +206,13 @@ def _verify_search(store, config):
     queue = iter(ranked)
     offered = []
 
-    def trial(key, phase, *, title=None, can_engineer=False):
+    def trial(key, phase, *, title=None, can_engineer=False, repair_paths=None):
         saved = store.cached("live-trial/" + key, {"key": key})
         require(saved and saved["id"] == key, "missing search trial " + key)
         if engineered and history:
             previous = store.cached("live-trial/" + history[-1], {"key": history[-1]})
             if previous["decision"]["decision"] == "Engineer":
-                _verify_repair(store, previous, saved)
+                _verify_repair(store, previous, saved, repair_paths=repair_paths)
         result = _observation(store, key)
         require(
             result.id == key
@@ -240,11 +251,12 @@ def _verify_search(store, config):
                 successes.append(key)
         return decision
 
-    def evaluate(prefix, phase, title=None):
+    def evaluate(prefix, phase, title=None, *, repair_paths=None):
         for attempt in range(config.engineering_retries + 1):
             key = f"{prefix}/{phase}/{attempt}"
             decision = trial(
-                key, phase, title=title, can_engineer=attempt < config.engineering_retries
+                key, phase, title=title, can_engineer=attempt < config.engineering_retries,
+                repair_paths=repair_paths,
             )
             if decision != "Engineer":
                 return decision == "Good"
@@ -266,7 +278,7 @@ def _verify_search(store, config):
             "round schedule changed: " + key,
         )
         if ranked and k:
-            evolution, _ = _agent(store, f"evolve/{k}")
+            evolution, evolved = _agent(store, f"evolve/{k}")
             inputs = evolution["inputs"]
             require(
                 evolution["role"] == "evolve"
@@ -276,6 +288,7 @@ def _verify_search(store, config):
             )
         for j, proposal in enumerate(plan["proposals"]):
             prefix = f"search/{k}/{j}"
+            repair_paths = None
             if ranked:
                 request, _ = _agent(store, prefix + "/implement")
                 idea = request["inputs"]["idea"]
@@ -290,7 +303,11 @@ def _verify_search(store, config):
                         idea["novelty_score"] is None and idea["novelty_scope"] == "not_assessed",
                         "unverified evolved novelty score",
                     )
-            if not evaluate(prefix, "subset", proposal["title"]):
+                    if protocol.get("search_repair_scope") == "implementation_and_full_handoff":
+                        require(request["inputs"]["change_plan"] == evolved["change_plan"],
+                                "evolved implementation changed the declared edit plan")
+                        repair_paths = evolved["change_plan"]["changed_files"]
+            if not evaluate(prefix, "subset", proposal["title"], repair_paths=repair_paths):
                 continue
             handoff = prefix + "/full-handoff"
             request, change = _agent(store, handoff)
@@ -307,7 +324,17 @@ def _verify_search(store, config):
                 and trial(handoff + "/rescreen", "subset") != "Good"
             ):
                 continue
-            evaluate(prefix, "full")
+            if repair_paths is not None and change["action"] != "ReuseSnapshot":
+                extra = change["change_plan"]["changed_files"]
+                record = store.json(store.get("full-handoff/" + handoff))
+                require(
+                    record["handoff"]["change_plan"] == change["change_plan"]
+                    and set(extra) == {edit["path"] for edit in change["patch"]["edits"]}
+                    and sorted(extra) == record["source_proof"]["changed_paths"],
+                    "full-set adaptation changed the declared edit plan",
+                )
+                repair_paths = list(dict.fromkeys(repair_paths + extra))
+            evaluate(prefix, "full", repair_paths=repair_paths)
             # A planned evolved proposal need not run if the seed just met the target.
             if len(successes) == config.success_target:
                 break
@@ -358,7 +385,7 @@ def _verify_control_review(store, control, context):
         and store.json(record["execution_review_ref"])["decision"] == finding.model_dump()
         and plan.design_review.decision == finding.control_review.decision == "Accept"
         and not (plan.known_confounds or plan.design_review.confounds or finding.control_review.confounds)
-        and finding.supported,
+        and finding_cleared(answer),
         "ablation design or execution review changed",
     )
 
@@ -690,13 +717,13 @@ def verify_paper(store, config):
             _verify_control_review(store, control, context)
     compliance = store.json(integrity["specification"])
     require(
-        compliance["decision"]["supported"]
+        finding_cleared(compliance["decision"])
         and compliance["code_ref"] == selected.code_ref
         and compliance["observation_id"] == selected_id,
         "rule check changed",
     )
     require(
-        integrity["alignment"]["supported"] and integrity["mechanical_status"] == "pass",
+        finding_cleared(integrity["alignment"]) and integrity["mechanical_status"] == "pass",
         "alignment or mechanical check failed",
     )
     citations = integrity["citations"]
@@ -710,7 +737,7 @@ def verify_paper(store, config):
         alignment_input = alignment_request["inputs"]
         require(
             review_request["role"] == "paper_references"
-            and review == citations["review"] and review["supported"] and not review["corrections"]
+            and review == citations["review"] and finding_cleared(review)
             and sorted(review["checked_keys"]) == packet["cited_keys"]
             and review_input["latex"] == latex
             and all(review_input[k] == v for k, v in packet.items())
@@ -781,6 +808,13 @@ def verify_paper(store, config):
         and integrity["manuscript_ref"] == store.get("research_manuscript"),
         "submission changed",
     )
+    from . import score_replay
+    if protocol.get("score_replay") == score_replay.POLICY:
+        report["verified_score_replays"] = score_replay.verify(store, config, integrity)
+    elif store.get("paper/score_replay") or "score_replay" in protocol:
+        raise IntegrityError("Unknown score verification policy")
+    else:
+        report["verified_score_replays"] = len(observed) if legacy else 0
     target = problem.reported_value
     gain = None if target == 0 else sign * 100 * (selected.value - target) / abs(target)
     if legacy:

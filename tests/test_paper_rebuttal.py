@@ -115,21 +115,23 @@ def test_full_feedback_multifile_execution_and_draft_enhancer(campaign):
         )
 
 
-@pytest.mark.parametrize("arm", ["matched/2", "0/control"])
-def test_rebuttal_rule_violation_excludes_pair_and_preserves_review(campaign, arm):
+@pytest.mark.parametrize("arm,supported", [("matched/2", False), ("0/control", False), ("0/control", True)])
+def test_rebuttal_rule_violation_excludes_pair_and_preserves_review(campaign, arm, supported):
     controller, store, roles = campaign
     scripted = controller.backend.responder
     target = "method/0/rebuttal/0/" + arm
+    verdict = dict(supported=supported, reason="Synthetic specification violation",
+                   corrections=["Restore the frozen data split."] if supported else [])
 
     def reject(role, inputs):
         if role == "paper_rules" and inputs["result"]["id"] == target:
-            return dict(supported=False, reason="Synthetic specification violation", corrections=[])
+            return verdict
         return scripted(role, inputs)
 
     controller.backend.responder = reject
     state = controller.run()
     assert state["outcome"] == "development_improvement", state
-    assert not store.json(store.get("paper/rules/" + target))["decision"]["supported"]
+    assert store.json(store.get("paper/rules/" + target))["decision"] == verdict
     assert roles.count("peer_review") == 2 and store.get("live_frozen")
     for row in controller.supplementary_coverage():
         assert not row["observation_ids"] and row["status"] == "unfulfilled"
@@ -294,7 +296,8 @@ def test_second_rebuttal_preserves_both_rounds_for_a_recurring_concern(campaign)
     assert verify_paper(store, controller.config)[0]["verified_reviews"] == 3
 
 
-def test_integrity_repair_preserves_reviewer_questions_and_rebuttal_evidence(campaign):
+@pytest.mark.parametrize("supported", [False, True])
+def test_integrity_repair_preserves_reviewer_questions_and_rebuttal_evidence(campaign, supported):
     controller, store, roles = campaign
     scripted = controller.backend.responder
     repairs = []
@@ -302,7 +305,7 @@ def test_integrity_repair_preserves_reviewer_questions_and_rebuttal_evidence(cam
     def respond(role, inputs):
         output = scripted(role, inputs)
         if role == "paper_alignment" and roles.count(role) == 2:
-            output.update(supported=False, corrections=["Clarify how the control was run."])
+            output.update(supported=supported, corrections=["Clarify how the control was run."])
         if role == "paperorchestra_model" and inputs.get("paper_draft_enhancement"):
             marker = "--- FROZEN SCIENTISTTWO MANUSCRIPT REVISION REQUEST ---\n"
             if marker in inputs["prompt"]:
@@ -320,9 +323,35 @@ def test_integrity_repair_preserves_reviewer_questions_and_rebuttal_evidence(cam
         assert feedback["scientific_review"]["questions"] == ["More tests?"]
         assert feedback["scholarpeer_ref"] == store.get("paper/peer/method/0/review/0")
         assert feedback["supplementary_coverage"][0]["observation_ids"]
-        assert not feedback["alignment"]["supported"]
+        assert feedback["alignment"]["supported"] is supported
+        assert feedback["alignment"]["corrections"] == ["Clarify how the control was run."]
     assert roles.count("peer_review") == 2 and roles.count("rebuttal_coder") == 1
+    assert roles.count("paper_alignment") == 3
     assert verify_paper(store, controller.config)[0]["verified_reviews"] == 2
+    proof = store.json(store.get("paper/current_integrity"))
+    assert proof["alignment"]["supported"] and not proof["alignment"]["corrections"]
+    proof["alignment"]["corrections"] = ["The correction remains unresolved."]
+    store.set("paper/current_integrity", store.put_json(proof))
+    with pytest.raises(IntegrityError, match="alignment or mechanical"):
+        verify_paper(store, controller.config)
+
+
+def test_persistent_alignment_correction_cannot_reach_peer_review(campaign):
+    controller, store, roles = campaign
+    scripted = controller.backend.responder
+
+    def respond(role, inputs):
+        output = scripted(role, inputs)
+        if role == "paper_alignment":
+            output.update(supported=True, corrections=["Remove the unimplemented method step."])
+        return output
+
+    controller.backend.responder = respond
+    state = controller.run()
+    assert state["status"] == "blocked" and state["outcome"] == "paper_evidence_incomplete"
+    assert roles.count("paper_alignment") == 2
+    assert not {"peer_summary", "paper_meta"} & set(roles)
+    assert not store.get("paper/current_integrity") and not store.get("live_frozen")
 
 
 def test_rebuttal_repeat_rejects_a_changed_command(campaign):

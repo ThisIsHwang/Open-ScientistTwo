@@ -306,9 +306,9 @@ def writing(context, monkeypatch):
     monkeypatch.setattr(bridge, "fixture_model_response", respond)
     monkeypatch.setattr(plotting, "render_plot", render)
 
-    def write(previous=None):
+    def write(previous=None, feedback=None):
         options = ({"previous_manuscript": previous.manuscript.model_dump(),
-                    "feedback": {"reason": "Clarify limits"}} if previous else {})
+                    "feedback": feedback or {"reason": "Clarify limits"}} if previous else {})
         return bridge.write_controller_manuscript(
             controller, "editorial" if previous else "draft", inputs, ledger,
             pdf_tools=bridge.ContainerPdfTools(IMAGE, executor=FakeContainer()), **options)
@@ -364,15 +364,91 @@ def test_draft_revision_and_resume_preserve_plan_and_seal_rendered_images(writin
     assert (len(calls), len(renders), len(controller.budget.summary())) == before
 
 
-def test_paper_audit_derives_tools_from_frozen_writer_calls(writing, monkeypatch):
-    from scientisttwo.research import live_pilot, paper_audit
+@pytest.fixture
+def paper_writing(writing):
     from scientisttwo.research.policy import PAPER_PROFILE
     from test_scientisttwo_v1 import PROBLEM
 
-    controller, write, calls, _ = writing
+    controller, *_ = writing
     store, workflow = controller.store, controller.config.workflow
     workflow.profile, workflow.paper = PAPER_PROFILE, PROBLEM
     store.set("paper/current_attribution", store.put_json({}))
+    return writing
+
+
+@pytest.mark.parametrize("change", ["reuse", "replace", "invalid", "missing", "obsolete"])
+def test_draft_enhancer_controls_rebuttal_figures_before_their_render(paper_writing, monkeypatch, change):
+    from scientisttwo.live.output_contracts import AgentOutputError
+
+    controller, write, calls, renders = paper_writing
+    store = controller.store
+    original = bridge.fixture_model_response
+    extra = dict(PLOT, figure_id="sensitivity", objective="Summarize the measured seed effects")
+    # Quoted text must never turn an enhancer into a page-formatting reviewer.
+    quotation = "Analyze the provided page images"
+    question = "Could you plot the seed sensitivity estimates?"
+    feedback = {"manuscript_revision": {"kind": "peer_rebuttal", "feedback": {
+        "scientific_review": {"questions": [question]},
+        "supplementary_coverage": [{"observation_ids": ["rebuttal/matched/3"]}],
+    }}}
+
+    def respond(request):
+        text = original(request)["output"]
+        if request["upstream_role"] == "content_refinement":
+            if not request.get("paper_draft_enhancement"):
+                text = text.replace(INCLUDES, "% " + quotation + "\n" + INCLUDES)
+            elif change != "reuse":
+                plan = [dict(extra, figure_id="../unsafe")] if change == "invalid" else [extra]
+                text = text.replace('{"synthetic":true', '{"plotting_plan":' + json.dumps(plan) + ',"synthetic":true')
+                if change != "missing":
+                    new = "\\includegraphics{figures/sensitivity.png}\n"
+                    text = text.replace(INCLUDES, new + (INCLUDES if change == "obsolete" else ""))
+        return {"output": text}
+
+    monkeypatch.setattr(bridge, "fixture_model_response", respond)
+    draft = write()
+    start = len(calls)
+    if change in {"invalid", "missing", "obsolete"}:
+        with pytest.raises(AgentOutputError, match="figure plan|missing or changed"):
+            write(draft, feedback)
+        assert len(calls) == start + 1 and len(renders) == 1
+        return
+    updated = write(draft, feedback)
+    revision = calls[start:]
+    enhancer, *figure_calls = revision
+    assert enhancer["upstream_role"] == "content_refinement" and enhancer["paper_draft_enhancement"]
+    assert all(x in enhancer["prompt"] for x in (question, quotation, "plotting_plan", "framework.png"))
+    assert sum(1 for r in revision if r.get("paper_draft_enhancement")) == 1
+    for role in ("figure_plan", "figure_critic", "figure_caption"):
+        dispatched = [r for r in figure_calls if r["upstream_role"] == role]
+        assert len(dispatched) == (1 if change == "replace" else 2)
+        assert all(question in r["prompt"] and "rebuttal/matched/3" in r["prompt"] for r in dispatched)
+    report = store.json(updated.evidence_ref)
+    assert report["stages"].index("scientisttwo_draft_enhancer") < report["stages"].index("official_plotting_agent")
+    assert report["plotting"]["revision"]["feedback_sha256"] == digest(canonical(feedback))
+    assert report["plotting"]["revision"]["plan_changed"] == (change == "replace")
+    assert report["plotting"]["plotting_plan"] == ([extra] if change == "replace" else [DIAGRAM, PLOT])
+    assert set(updated.rendered.figure_refs) == ({"sensitivity"} if change == "replace" else {"framework", "results"})
+    assert set(draft.rendered.figure_refs) == {"framework", "results"}
+    verify_bound_manifest(store, store.json(updated.rendered.manifest_ref), expected_image_digest=IMAGE)
+    assert len(bridge.verify_writer_tool_routes(store)) == len(calls)
+    before = len(calls), len(renders)
+    assert write(draft, feedback) == updated
+    assert (len(calls), len(renders)) == before
+    plan = report["plotting"]
+    worklog = report["revision"]["decisions"]["enhancement"]["worklog"]
+    with pytest.raises(IntegrityError, match="Draft Enhancer handoff"):
+        plotting.verify_revision_plan(plan, worklog, b"substituted feedback")
+    plan["plotting_plan"][0]["objective"] = "Changed after staging"
+    with pytest.raises(IntegrityError, match="Draft Enhancer handoff"):
+        plotting.verify_revision_plan(plan, worklog, canonical(feedback))
+
+
+def test_paper_audit_derives_tools_from_frozen_writer_calls(paper_writing, monkeypatch):
+    from scientisttwo.research import live_pilot, paper_audit
+
+    controller, write, calls, _ = paper_writing
+    store = controller.store
     write(write())
     keys = bridge.verify_writer_tool_routes(store)
     assert len(keys) == len(calls)
@@ -475,17 +551,41 @@ def hybrid(writing, context, monkeypatch):
     return controller, prepare, order, calls, renders
 
 
-def test_official_figures_precede_first_search_and_replay_once_in_runtime(hybrid, context):
+def test_official_figures_overlap_search_and_replay_once_in_runtime(hybrid, context, monkeypatch):
     from scientisttwo.research.manuscript import build_evidence_ledger
 
     controller, prepare, order, calls, renders = hybrid
     store = controller.store
     _, initial, inputs = context
+    from threading import Event, get_ident
+
+    # A barrier proves overlap without sleeps or assumptions about thread scheduling.
+    search_started, plot_started = Event(), Event()
+    owner = get_ident()
+    original_send = controller.literature_transport
+    original_invoke = controller.backend.invoke
+
+    def send(url, **kw):
+        assert get_ident() != owner
+        search_started.set()
+        assert plot_started.wait(5)
+        return original_send(url, **kw)
+
+    def invoke(role, request, schema):
+        assert get_ident() == owner
+        if request.get("upstream_role") == "figure_plan":
+            plot_started.set()
+            assert search_started.wait(5)
+        return original_invoke(role, request, schema)
+
+    monkeypatch.setattr(controller, "literature_transport", send)
+    monkeypatch.setattr(controller.backend, "invoke", invoke)
     ref = prepare()
     prefix = ["outline", "figure_plan", "figure_style", "diagram_render", "figure_critic",
               "figure_caption", "figure_plan", "figure_style", "plot_code", "figure_critic",
               "figure_caption"]
-    assert order[:len(prefix)] == prefix and order[len(prefix)] == "search"
+    assert order[0] == "outline" and "search" in order
+    assert [r for r in order if r != "search"] == prefix
     assert len(renders) == 1
     before = order.copy()
     assert prepare() == ref
@@ -543,5 +643,7 @@ def test_budget_for_figures_is_shared_with_literature_and_section_writer(hybrid)
     controller.config.workflow.paperorchestra_max_calls = 12
     with pytest.raises(ValueError, match="budget"):
         prepare()
-    assert order[-1] == "figure_caption" and "search" not in order
-    assert len(order) == 11 and len(renders) == 1
+    model_roles = [r for r in order if r != "search"]
+    assert model_roles[-1] == "figure_caption"
+    assert len(model_roles) == 11 and len(renders) == 1
+    assert not controller.store.get("paperorchestra-literature/draft")

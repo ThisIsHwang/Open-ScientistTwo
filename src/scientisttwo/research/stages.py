@@ -319,7 +319,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
         }, PaperFullSetHandoff if self.paper_mode else FullSetHandoff)
         if handoff.action == "ReuseSnapshot":
             self.store.set("full-handoff/" + key, self.store.put_json(handoff, "full-stage-handoff"))
-            return parent, None
+            return parent, None, None
         if handoff.action == "ScalingPatch" and not set(handoff.change_plan.changed_files) <= set(self.adapter.context().get("scaling_paths", [])):
             raise AgentOutputError("Scaling edits exceed task-declared scaling paths; classify scientific changes explicitly")
         try:
@@ -345,7 +345,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
             "handoff": handoff.model_dump(), "source_proof": proof,
             "subset_recheck_required": handoff.action == "ScientificChange",
         }, "full-stage-handoff"))
-        return candidate, handoff.revised_idea
+        return candidate, handoff.revised_idea, handoff.change_plan
 
     def research_baseline_result(self, base, phase):
         """Prepared references stay immutable; reconstructed baselines may be repaired."""

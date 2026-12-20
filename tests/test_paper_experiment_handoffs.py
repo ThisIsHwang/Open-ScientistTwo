@@ -203,6 +203,96 @@ def test_scientific_handoff_replays_executable_change_without_new_search(paper, 
         replay.close()
 
 
+@pytest.mark.parametrize("action, unrelated", [
+    ("ScalingPatch", False), ("ScientificChange", False), ("ScalingPatch", True),
+])
+def test_full_repairs_can_edit_only_evolved_and_adapted_files(paper, tmp_path, monkeypatch, action, unrelated):
+    controller, store, _ = paper
+    context = controller.adapter.context
+    monkeypatch.setattr(controller.adapter, "context", lambda: {
+        **context(), "scaling_paths": ["train.py"],
+        "editable_files": ["custom.py", "train.py", "unrelated.py"],
+    })
+    respond = controller.backend.responder
+    prefix = "search/1/1"
+    seen = []
+
+    def scripted(role, inputs):
+        if role == "engineer":
+            parent = inputs["parent"]
+            assert inputs["change_plan"]["changed_files"] == ["custom.py", "train.py"]
+            files = {item["path"]: item["content"] for item in parent["files"]}
+            assert inputs["feedback"]["observation"]["id"] == f"{prefix}/full/{len(seen)}"
+            if not seen:
+                assert "BATCH = 16" in files["train.py"]
+                if action == "ScientificChange":
+                    assert inputs["idea"]["hypothesis"] == "Reduce batch size to lower error"
+                path, before, after = "train.py", "BATCH = 16", "BATCH = 8"
+                if unrelated:
+                    assert "unrelated.py" in parent["new_files"]
+                    path, before = "unrelated.py", None
+            else:
+                assert "BATCH = 8" in files["train.py"]
+                path, before, after = "custom.py", "OFFSET = 0.25", "OFFSET = 0.125"
+            seen.append(path)
+            return {
+                "parent_source_ref": parent["parent_source_ref"],
+                "edits": [{"path": path, "before": before, "after": after, "reason": "Tune"}],
+                "description": "Tune the full-set candidate",
+                "revised_hypothesis": f"Expect lower error with {after}",
+            }
+        value = respond(role, inputs)
+        if role == "full_set_coder" and inputs["subset_result"]["id"] == prefix + "/subset/0":
+            parent = inputs["parent"]
+            text = next(f["content"] for f in parent["files"] if f["path"] == "train.py")
+            return {
+                "action": action,
+                "reason": "Adapt batch size for the full set",
+                "change_plan": {"changed_files": ["train.py"], "reason": "Batch size"},
+                "patch": {
+                    "parent_source_ref": parent["parent_source_ref"],
+                    "edits": [{"path": "train.py", "before": text, "after": text + "\nBATCH = 16\n",
+                               "reason": "Adjust batch size"}],
+                    "description": "Full-set adaptation",
+                },
+                "revised_idea": {**inputs["idea"], "hypothesis": "Reduce batch size to lower error"}
+                if action == "ScientificChange" else None,
+            }
+        if role == "critic" and inputs["evidence"]["observation"]["id"] in {
+            prefix + "/full/0", prefix + "/full/1",
+        }:
+            value.update(decision="Engineer", reason="Tune the full-set implementation")
+        if role == "paper_attribution":
+            value.update(decision="Reject", supporting_control_ids=[])
+        return value
+
+    controller.backend.responder = scripted
+    state = controller.run()
+    if unrelated:
+        assert state["outcome"] == "invalid_agent_output", state
+        assert "Repair exceeds the prior declared file scope" in state["reason"]
+        assert not store.get("request/" + prefix + "/full/1/critic")
+        return
+    assert state["outcome"] == "unsupported_contribution", state
+    assert seen == ["train.py", "custom.py"]
+    assert store.get("paper/successes")[-1] == prefix + "/full/2"
+    assert verify_paper(store, controller.config)[0]["full_good"] == 4
+    replay = audit._ReplayStore(tmp_path / "handoff", store)
+    try:
+        assert action in {item["action"] for item in audit._handoffs(store, replay, controller.adapter)}
+    finally:
+        replay.close()
+    repairs = [item for item in audit_parent_edits(store, controller.adapter)
+               if item["parent_edit"].startswith(prefix + "/full/")]
+    assert [r["changed_paths"] for r in repairs] == [["train.py"], ["custom.py"]]
+    proof = store.json(repairs[0]["proof_ref"])
+    proof["change_plan"]["changed_files"].append("unapproved.py")
+    store.db.execute("UPDATE calls SET output_ref=? WHERE key=?",
+                     (store.put_json(proof), "parent-edit/" + repairs[0]["parent_edit"]))
+    with pytest.raises(IntegrityError, match="approved file scope"):
+        verify_paper(store, controller.config)
+
+
 def test_unscored_schema_does_not_accept_self_assigned_scores():
     from scientisttwo.research.contracts import PaperAblationDesigns
 

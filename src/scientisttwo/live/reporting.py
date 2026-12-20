@@ -106,6 +106,7 @@ def write_report(store, config, synthetic):
             "full_set_good": store.get("paper/successes", []),
             "rounds": [item for i in range(5) if (item := paper_record(f"round/{i}"))],
             "integrity_ref": store.get("paper/current_integrity"),
+            "score_replay_ref": store.get("paper/score_replay"),
             "table_summary_ref": store.get("paper/table_summary"),
             "internal_review_score": review.get("score"),
             "review_system": "ScholarPeer v2 Appendix G, independent Codex max execution",

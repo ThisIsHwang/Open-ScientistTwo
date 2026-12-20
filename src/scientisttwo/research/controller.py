@@ -26,7 +26,7 @@ from ..live.evaluation import compare_observations, observation_metrics, metric_
 from ..live.evidence_context import build_evidence_context
 from ..live.output_contracts import AgentOutputError, applies, invocation_scope, validate_output
 from ..live.parent_edits import (
-    MethodChange, ParentPatch, ParentEditError, parent_context, apply_parent_patch,
+    MethodChange, ParentChangePlan, ParentPatch, ParentEditError, parent_context, apply_parent_patch,
     validate_executable_parent_change,
 )
 from ..live.supplementary import (
@@ -619,7 +619,16 @@ class ResearchController(ResearchStages):
             if phase == "full" and self.research_enabled:
                 if trial is None:
                     raise IntegrityError("Full-stage handoff requires a committed screened trial")
-                candidate, revised_idea = self.research_handoff(key + "/full-handoff", trial)
+                candidate, revised_idea, handoff_plan = self.research_handoff(key + "/full-handoff", trial)
+                if self.paper_mode and implementation_parent is not None and handoff_plan is not None:
+                    # Both patches were applied to this lineage. The full-set
+                    # engineer may repair either, never unrelated editable files.
+                    change_plan = ParentChangePlan(
+                        changed_files=list(dict.fromkeys(
+                            change_plan.changed_files + handoff_plan.changed_files
+                        )),
+                        reason="Repair the evolved implementation or its approved full-set adaptation.",
+                    )
                 if revised_idea is not None:
                     if self.paper_mode:
                         idea = revised_idea
@@ -1499,7 +1508,9 @@ class ResearchController(ResearchStages):
                         require_search_credentials(self.config.workflow.paper.search_provider)
                     except ValueError as error:
                         raise EvidenceUnavailable(str(error)) from error
+                from .score_replay import POLICY
                 self.store.set("paper/protocol", self.store.put_json({
+                    "score_replay": POLICY,
                     "paper": "arXiv:2609.19644v1", "mode": self.config.workflow.profile,
                     "coding_harness": "synthetic" if self.backend.synthetic else paper_tools.VERSION,
                     "model": self.config.model, "effort": self.config.provider.reasoning_effort,
@@ -1514,6 +1525,7 @@ class ResearchController(ResearchStages):
                     "control_review": "planner_and_executed_source",
                     "ablation_reference": "selected_full_observation",
                     "engineering": "hypothesis_and_code",
+                    "search_repair_scope": "implementation_and_full_handoff",
                     "full_set_refinement": "single_engineer_result_comparison",
                     "assumptions": ["Initial count is configurable", "k=0 precedes four evolution rounds",
                                     "Published ScholarPeer v2 listings with independent Codex orchestration and integrity audits"],
@@ -1793,6 +1805,9 @@ class ResearchController(ResearchStages):
             raise
 
     def finalize(self, frozen):
+        if self.paper_mode:
+            from .score_replay import run as verify_frozen_scores
+            verify_frozen_scores(self, frozen)
         self.transition(
             "final",
             "final",

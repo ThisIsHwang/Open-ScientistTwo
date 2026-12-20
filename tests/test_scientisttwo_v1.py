@@ -420,7 +420,12 @@ def test_scientisttwo_end_to_end(tmp_path):
         assert roles.count("paper_tables") == 0 and roles.count("rebuttal_planner") == 1
         assert roles.count("paper_meta") == 1 and "meta" not in roles
         assert store.get("paper/table_summary") is None
-        assert not any("paper-recheck/" in r[0] for r in store.db.execute("SELECT key FROM live_operations"))
+        replay = store.json(store.get("paper/score_replay"))
+        assert replay["integrity_ref"] == store.get("paper/current_integrity")
+        assert store.get("live_frozen")["best"]["id"] in replay["checks"]
+        assert len(replay["checks"]) == store.db.execute(
+            "SELECT count(*) FROM live_operations WHERE key LIKE 'experiment/paper-recheck/%'"
+        ).fetchone()[0]
         proof = store.json(store.get("paper/current_integrity"))
         assert len(proof["observed"]) >= 5
         assert proof["citations"]["cited_count"] == 1 and proof["alignment"]["supported"]

@@ -108,10 +108,10 @@ steps, including local choices where the paper leaves parameters open.
 | --- | --- |
 | Extract limitations and rank novel seeds | Accumulate extraction and verification feedback for up to 16 rounds. Seed generation supplies public topical search terms. Each seed is assessed against two retrieved scholarly sources and the previous seeds. Duplicate or insufficiently distinct seeds can be regenerated once. Sort accepted seeds by novelty. Evolved ideas and later method changes carry no new seed novelty score. |
 | Evaluate and evolve ideas | Interpret Figure 9 as an initial batch at `k=0`, followed by up to four rounds. `initial_count` defaults to two and accepts one through four. Each later round pairs the next unused seed with an idea informed by earlier results. Use the same reproduced subset code as the starting point for both candidate types. Stop after four full-set successes. Zero successes end the search before drafting. |
-| Compare against the baseline | Reproduce the reference on the subset and compare subset candidates with that measurement. Compare full-set candidates with the published value in the declared units. A task with a relative guardrail such as `max_degradation` also requires a measured full-set reference to check that constraint. The baseline has no engineering loop. Permit up to two hypothesis and code refinements per candidate stage. Screen successful measurements for task compliance. |
+| Compare against the baseline | Reproduce the reference on the subset and compare subset candidates with that measurement. Compare full-set candidates with the published value in the declared units. A task with a relative guardrail such as `max_degradation` also requires a measured full-set reference to check that constraint. The baseline has no engineering loop. Permit up to two hypothesis and code refinements per candidate stage. A full-set repair of an evolved candidate can edit the union of its original change plan and the approved full-set changes. A changed scientific hypothesis requires fresh subset approval. Screen successful measurements for task compliance. |
 | Select and ablate | The selector sees eligible full-set successes. Use the incumbent’s verified full-set result as the common reference for removals under the same protocol and seeds. Only the removal runs enter the ablation results. The ablation planner assesses isolation, and the rule checker inspects the executed change. A clean, matched removal that leaves performance flat or improves it can motivate refinement. Attribution requires a measured loss on an accepted removal. Allow one refinement attempt and repeat ablation after strict improvement. |
 | Draft | PaperOrchestra produces the manuscript and PDF using its own internal reviews. Bind claims to the evidence ledger, check citations and compare the submitted method with the implementation. Allow one correction pass for unresolved integrity findings. ScholarPeer reviews the resulting submission independently. |
-| Review and rebut | Use the raw ScholarPeer score on a 1–10 scale. Stop at 8 or above. Below 8 the planner receives the entire report. The implementation allows up to two rebuttal and re-review cycles after the initial assessment. |
+| Review and rebut | Use the raw ScholarPeer score on a 1–10 scale. Stop at 8 or above. Below 8 the planner receives the entire report. As in Table 5, round zero is the initial assessment. Allow up to two rebuttal and re-review cycles. |
 | Meta-review | Review the exact submission and latest ScholarPeer report. `Accept` ends refinement. `Refine` permits one attempt to improve the method. Strict improvement triggers new ablations, drafting and review. Retain the previous reviewed outputs when the new method fails to improve or establish attribution. |
 
 ### Review evidence and stopping
@@ -152,6 +152,8 @@ independent reference reviewer reads the manuscript and BibTeX alongside the
 retrieved records, including available excerpts. A separate tool-assisted
 alignment check uses the selected code, original problem and measurements.
 The writer receives their corrections before the submission goes to ScholarPeer.
+A positive verdict with outstanding corrections still requires revision.
+An analogous contradiction in a specification check excludes the observation.
 The ScholarPeer agents read the authoritative manuscript text. The figure
 critic and the initial formatting agent inspect visual inputs. Ordinary
 drafting does not rerun the entire experimental history. The ten table readings
@@ -163,9 +165,23 @@ minimization, reverse the subtraction. Divide by the absolute published value
 and multiply by 100. A zero published value leaves percentage gain undefined.
 Such a result still counts toward the number of successful tasks if the
 method meets the success criteria. Gain statistics omit undefined values.
-Protected final grading takes place after freeze.
-An offline audit checks recorded identities and decisions. Independent score
-reproduction requires executing the source again.
+### Score verification after freeze
+
+After the last meta decision, freeze the selected manuscript and method. Before
+protected grading, rerun the selected development code, measured removal controls,
+successful reviewer experiments and local measurements linked to claims, tables
+or figures. Follow derived values back to their inputs. Published numbers have
+no local executable. Unreported search history alone does not trigger replay.
+
+The controller uses the original proposal, phase, seeds and execution protocol.
+Every distinct reported observation consumes one experiment slot. Allow for this
+in the run budget. Check aggregate and per-seed scores against each declared
+metric tolerance. A failed reproduction blocks protected grading and preserves
+the original outputs. Replays never feed the search or reviewers. A resume reuses
+committed replay results. The offline audit validates their identities and values
+without another execution. Inspect `score_replay_ref` in the campaign summary
+and `verified_score_replays` in the paper audit. Older campaigns without replay
+evidence have no verified re-executions.
 
 ## Inspect, resume and audit
 

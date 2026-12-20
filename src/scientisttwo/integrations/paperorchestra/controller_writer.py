@@ -539,6 +539,8 @@ def _seal_attempt(store, output):
 def verify_writer_tool_routes(store):
     """Determine paper tool requirements from sealed writer logs, independent of request flags."""
     from ...research.paper_tools import ENHANCERS
+    from .plotting import REVIEWED_FIGURE_ROLES, figure_review_context, verify_revision_plan
+    from .runtime import _parse_refinement
 
     keys = set()
     prefix = "paperorchestra/controller/"
@@ -560,7 +562,8 @@ def verify_writer_tool_routes(store):
             if (digest(parent) != report["revision"]["initial_tex_sha256"]
                     or digest(feedback) != report["revision"]["feedback_sha256"]):
                 raise IntegrityError("PaperOrchestra revision source or feedback changed")
-        enhanced = False
+        direct = revision and report["revision"]["mode"] == "scientisttwo_draft_enhancer"
+        enhanced, figure_context = False, None
         for index in range(1, report["model_calls"] + 1):
             name = f"{key}/upstream/{index:04d}"
             member = files.get(f"model_calls/{index:03d}.json")
@@ -581,10 +584,18 @@ def verify_writer_tool_routes(store):
                     or sent.get("paper_draft_enhancement", False) is not enhance
                     or sent.get("paper_diagram_generation", False) is not (role == "diagram_render")):
                 raise IntegrityError("PaperOrchestra tool route differs from sealed writer call: " + name)
-            if (enhance and role == "content_refinement"
-                    and report["revision"]["mode"] == "scientisttwo_draft_enhancer"
-                    and (parent.decode() not in record["prompt"] or feedback.decode() not in record["prompt"])):
-                raise IntegrityError("Draft Enhancer did not receive its manuscript and feedback")
+            if direct and role == "content_refinement":
+                if parent.decode() not in record["prompt"] or feedback.decode() not in record["prompt"]:
+                    raise IntegrityError("Draft Enhancer did not receive its manuscript and feedback")
+                staged = json.loads(_parse_refinement(record["raw_response"]))
+                if store.read(files["final_paper.tex"]["ref"]) != (staged["latex"] + "\n").encode():
+                    raise IntegrityError("Compiled manuscript differs from the Draft Enhancer handoff")
+                if "plotting" in report:
+                    verify_revision_plan(report["plotting"], staged["json"], feedback)
+                    figure_context = figure_review_context(feedback.decode(), staged["latex"])
+            if direct and role in REVIEWED_FIGURE_ROLES:
+                if not figure_context or not record["prompt"].endswith(figure_context):
+                    raise IntegrityError("Figure revision lacks the reviewed manuscript or feedback")
             enhanced |= enhance
             keys.add(name)
         if revision and not enhanced:
