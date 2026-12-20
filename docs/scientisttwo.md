@@ -106,13 +106,30 @@ steps, including local choices where the paper leaves parameters open.
 
 | Published step | Behavior in this implementation |
 | --- | --- |
-| Extract limitations and rank novel seeds | Accumulate extraction and verification feedback for up to 16 rounds. Seed generation supplies public topical search terms. Each seed is assessed against two retrieved scholarly sources and the previous seeds. Duplicate or insufficiently distinct seeds can be regenerated once. Sort accepted seeds by novelty. Evolved ideas and later method changes carry no new seed novelty score. |
+| Extract limitations and rank novel seeds | Accumulate extraction and verification feedback for up to 16 rounds. Seed generation supplies public topical search terms. Each seed is assessed against two retrieved scholarly sources and the previous seeds. Keep a cumulative record of rejected proposals and verifier feedback. Regenerate until the requested number of distinct accepted seeds is reached, subject to available resources. Sort accepted seeds by novelty. Evolved ideas and later method changes carry no new seed novelty score. |
 | Evaluate and evolve ideas | Interpret Figure 9 as an initial batch at `k=0`, followed by up to four rounds. `initial_count` defaults to two and accepts one through four. Each later round pairs the next unused seed with an idea informed by earlier results. Use the same reproduced subset code as the starting point for both candidate types. Stop after four full-set successes. Zero successes end the search before drafting. |
-| Compare against the baseline | Reproduce the reference on the subset and compare subset candidates with that measurement. Compare full-set candidates with the published value in the declared units. A task with a relative guardrail such as `max_degradation` also requires a measured full-set reference to check that constraint. The baseline has no engineering loop. Permit up to two hypothesis and code refinements per candidate stage. A full-set repair of an evolved candidate can edit the union of its original change plan and the approved full-set changes. A changed scientific hypothesis requires fresh subset approval. Screen successful measurements for task compliance. |
+| Compare against the baseline | Reproduce the reference on the subset and compare subset candidates with that measurement. Compare full-set candidates with the published value in the declared units. A task with a relative guardrail such as `max_degradation` also requires a measured full-set reference to check that constraint. The baseline has no engineering loop. Permit up to two hypothesis and code refinements per candidate stage. A full-set repair of an evolved candidate can edit the union of its original change plan and the approved full-set changes. The first full trial cites the approved subset trial as its direct parent. The full-set coder can reuse its snapshot or edit declared scaling paths. The full engineer can revise the method after full evaluation. Screen successful measurements for task compliance. |
 | Select and ablate | The selector sees eligible full-set successes. Use the incumbent’s verified full-set result as the common reference for removals under the same protocol and seeds. Only the removal runs enter the ablation results. The ablation planner assesses isolation, and the rule checker inspects the executed change. A clean, matched removal that leaves performance flat or improves it can motivate refinement. Attribution requires a measured loss on an accepted removal. Allow one refinement attempt and repeat ablation after strict improvement. |
-| Draft | PaperOrchestra produces the manuscript and PDF using its own internal reviews. Bind claims to the evidence ledger, check citations and compare the submitted method with the implementation. Allow one correction pass for unresolved integrity findings. ScholarPeer reviews the resulting submission independently. |
+| Draft | PaperOrchestra runs its literature and plotting agents in parallel after outlining. The section writer and internal reviewers produce the manuscript and PDF. Generation failures permit up to three complete attempts. Bind claims to the evidence ledger, check citations and compare the submitted method with the implementation. Allow one correction pass for unresolved integrity findings. ScholarPeer reviews the resulting submission independently. |
 | Review and rebut | Use the raw ScholarPeer score on a 1–10 scale. Stop at 8 or above. Below 8 the planner receives the entire report. As in Table 5, round zero is the initial assessment. Allow up to two rebuttal and re-review cycles. |
 | Meta-review | Review the exact submission and latest ScholarPeer report. `Accept` ends refinement. `Refine` permits one attempt to improve the method. Strict improvement triggers new ablations, drafting and review. Retain the previous reviewed outputs when the new method fails to improve or establish attribution. |
+
+### Seed and scaling decisions
+
+The limitation verifier can approve any number of supported findings. After
+16 unapproved rounds the controller stops, following the general failure rule
+in Listing 1. Each accepted seed requires a positive novelty score and an
+explicit acceptance decision. Zero denotes no novelty on the local scale.
+An exact duplicate of a rejected proposal receives its prior feedback without
+another search. Model calls, elapsed time, tokens and index requests remain
+bounded. A generation or verification call cannot spend the reserved budget
+for finishing the study. A partially filled pool cannot advance.
+
+The standard runners switch datasets through the evaluation protocol. A custom
+runner can declare files for scale-specific changes. File boundaries and parent
+digests are checked automatically. The meaning of arbitrary edits still needs
+review. Older manifests can contain a fixed proposal limit or a different
+scale-up contract. Replay them with the source revision that created them.
 
 ### Review evidence and stopping
 
@@ -165,6 +182,7 @@ minimization, reverse the subtraction. Divide by the absolute published value
 and multiply by 100. A zero published value leaves percentage gain undefined.
 Such a result still counts toward the number of successful tasks if the
 method meets the success criteria. Gain statistics omit undefined values.
+
 ### Score verification after freeze
 
 After the last meta decision, freeze the selected manuscript and method. Before

@@ -9,6 +9,7 @@ resuming does not silently repeat them.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -344,7 +345,7 @@ class _Requests:
         self.remaining = remaining
         self.discovery: list[dict] = []
 
-    def get(self, url: str) -> dict:
+    def get(self, url: str, *, admission=None) -> dict:
         _validate_url(url)
         if self.config.providers == ["browser"]:
             if not self.discovery or url not in {
@@ -384,31 +385,35 @@ class _Requests:
         provider = urlsplit(url).hostname
         result: dict = {"key": key, "url": url}
         for attempt in range(self.config.max_retries + 1):
-            used = self.store.get("research/literature/request_count", 0)
-            if used >= self.config.max_requests:
-                result.update(status="request_budget_exhausted", retrieved_at=_now())
-                break
-            previous = self.store.get("research/literature/last_request/" + provider, 0)
-            interval = 3.0 if "arxiv" in provider else 1.0
-            wait = max(0.0, interval - (time.time() - previous))
-            if self.waited + wait > self.config.max_wait_seconds:
-                result.update(status="wait_budget_exhausted", retrieved_at=_now())
-                break
-            if wait:
-                time.sleep(wait)
-                self.waited += wait
-            # Commit admission before external I/O. An interrupted admission is not retried.
-            started = _now()
-            with self.store.db:
-                for name, value in (
-                    (key, {"started": started, "attempt": attempt}),
-                    ("research/literature/request_count", used + 1),
-                    ("research/literature/last_request/" + provider, time.time()),
-                ):
-                    self.store.db.execute(
-                        "INSERT OR REPLACE INTO metadata VALUES(?,?)",
-                        (name, canonical(value).decode()),
-                    )
+            # Outline workers share admission and provider pacing. External I/O stays outside.
+            with admission or nullcontext():
+                used = self.store.get("research/literature/request_count", 0)
+                if used >= self.config.max_requests:
+                    result.update(status="request_budget_exhausted", retrieved_at=_now())
+                    break
+                previous = self.store.get("research/literature/last_request/" + provider, 0)
+                interval = 3.0 if "arxiv" in provider else 1.0
+                wait = max(0.0, interval - (time.time() - previous))
+                if self.waited + wait > self.config.max_wait_seconds:
+                    result.update(status="wait_budget_exhausted", retrieved_at=_now())
+                    break
+                if wait:
+                    time.sleep(wait)
+                    self.waited += wait
+                if admission is not None and self.remaining:
+                    self.remaining()
+                # Commit admission before external I/O. An interrupted admission is not retried.
+                started = _now()
+                with self.store.db:
+                    for name, value in (
+                        (key, {"started": started, "attempt": attempt}),
+                        ("research/literature/request_count", used + 1),
+                        ("research/literature/last_request/" + provider, time.time()),
+                    ):
+                        self.store.db.execute(
+                            "INSERT OR REPLACE INTO metadata VALUES(?,?)",
+                            (name, canonical(value).decode()),
+                        )
             result.update(retrieved_at=started, attempts=attempt + 1)
             try:
                 response = self.transport(
@@ -813,6 +818,7 @@ def retrieve_literature(
     transport: Transport | None = None,
     replay_only: bool = False,
     remaining=None,
+    prior_wait: float = 0.0,
 ) -> dict:
     """Freeze a bounded search bundle; repeated identical requests perform no I/O.
 
@@ -853,6 +859,7 @@ def retrieve_literature(
     requests = _Requests(
         store, config, transport or public_transport, replay_only=replay_only, remaining=remaining
     )
+    requests.waited = max(0.0, prior_wait)
     sources = ([] if config.providers in (["browser"], ["vertex_google"], ["google"], ["google_scholar"], ["public"], ["openalex_s2"]) else
                LocalLiteratureProvider(store, config, local_sources).search(query))
     providers = {"browser": browser_search.BrowserLiteratureProvider, "arxiv": ArxivLiteratureProvider, "crossref": CrossrefLiteratureProvider,

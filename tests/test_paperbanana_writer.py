@@ -70,18 +70,18 @@ def stage(tmp_path):
 def test_both_figure_types_receive_separate_evidence_and_approved_images(stage, tmp_path):
     diagram_png, plot_png = png(1), png(2)
     report, requests = stage([DIAGRAM, PLOT], [
-        "Diagram layout", "Diagram style", digest(diagram_png), APPROVAL, "Workflow caption",
-        "Plot layout", "Plot style", "program", APPROVAL, "Plot caption",
+        "Diagram layout", "Plot layout", "Diagram style", "Plot style", digest(diagram_png),
+        "program", APPROVAL, APPROVAL, "Workflow caption", "Plot caption",
     ], image={digest(diagram_png): diagram_png}.__getitem__, render=lambda *_: plot_png)
     assert [r.role for r in requests] == [
-        "figure_plan", "figure_style", "diagram_render", "figure_critic", "figure_caption",
-        "figure_plan", "figure_style", "plot_code", "figure_critic", "figure_caption",
+        "figure_plan", "figure_plan", "figure_style", "figure_style", "diagram_render",
+        "plot_code", "figure_critic", "figure_critic", "figure_caption", "figure_caption",
     ]
-    assert [r.response_kind for r in requests] == ["text", "text", "text", "json", "text"] * 2
+    assert [r.response_kind for r in requests] == ["text"] * 6 + ["json"] * 2 + ["text"] * 2
     assert "method-sentinel" in requests[0].prompt and "measurement-sentinel" not in requests[0].prompt
-    assert "measurement-sentinel" in requests[5].prompt and "method-sentinel" not in requests[5].prompt
-    assert "Diagram style" in requests[2].prompt and "4:3" in requests[2].prompt
-    assert "Plot style" in requests[7].prompt and "16:9" in requests[7].prompt
+    assert "measurement-sentinel" in requests[1].prompt and "method-sentinel" not in requests[1].prompt
+    assert "Diagram style" in requests[4].prompt and "4:3" in requests[4].prompt
+    assert "Plot style" in requests[5].prompt and "16:9" in requests[5].prompt
     framework, results = report["figures"]
     assert framework["renders"][0]["tool"] == diagram.MODEL_TOOL
     assert results["renders"][0]["program_sha256"] == digest(b"program")
@@ -91,7 +91,7 @@ def test_both_figure_types_receive_separate_evidence_and_approved_images(stage, 
         assert item["sha256"] == digest(raw) == item["renders"][0]["sha256"]
         assert (writeup / "figures" / item["name"]).read_bytes() == raw
         assert len(item["critic_history"]) == 1
-        for request in requests[i * 5 + 3:i * 5 + 5]:
+        for request in requests[6 + i::2]:
             assert [m.sha256 for m in request.media] == [digest(raw)]
     plotting.verify_figures(report, INCLUDES, writeup)
 
@@ -560,8 +560,18 @@ def test_official_figures_overlap_search_and_replay_once_in_runtime(hybrid, cont
     from threading import Event, get_ident
 
     # A barrier proves overlap without sleeps or assumptions about thread scheduling.
-    search_started, plot_started = Event(), Event()
+    from scientisttwo.integrations.paperorchestra import literature
+    search_started, plot_started, synthesis_pending = Event(), Event(), Event()
     owner = get_ident()
+    original_future = literature.Future
+
+    class BarrierFuture(original_future):
+        def set_result(self, value):
+            super().set_result(value)
+            if get_ident() != owner:
+                synthesis_pending.set()
+
+    monkeypatch.setattr(literature, "Future", BarrierFuture)
     original_send = controller.literature_transport
     original_invoke = controller.backend.invoke
 
@@ -576,16 +586,19 @@ def test_official_figures_overlap_search_and_replay_once_in_runtime(hybrid, cont
         if request.get("upstream_role") == "figure_plan":
             plot_started.set()
             assert search_started.wait(5)
+            assert synthesis_pending.wait(10)
         return original_invoke(role, request, schema)
 
     monkeypatch.setattr(controller, "literature_transport", send)
     monkeypatch.setattr(controller.backend, "invoke", invoke)
     ref = prepare()
-    prefix = ["outline", "figure_plan", "figure_style", "diagram_render", "figure_critic",
-              "figure_caption", "figure_plan", "figure_style", "plot_code", "figure_critic",
+    prefix = ["outline", "figure_plan", "figure_plan", "figure_style", "figure_style",
+              "diagram_render", "plot_code", "figure_critic", "figure_critic", "figure_caption",
               "figure_caption"]
     assert order[0] == "outline" and "search" in order
-    assert [r for r in order if r != "search"] == prefix
+    assert [r for r in order if r not in {"search", "literature_review"}] == prefix
+    assert order.count("literature_review") == 1
+    assert order.index("literature_review") < order.index("figure_style")
     assert len(renders) == 1
     before = order.copy()
     assert prepare() == ref
@@ -597,7 +610,9 @@ def test_official_figures_overlap_search_and_replay_once_in_runtime(hybrid, cont
         controller, "draft", dict(inputs, sources=controller.sources, paperorchestra_literature_ref=ref),
         ledger, pdf_tools=bridge.ContainerPdfTools(IMAGE, executor=FakeContainer()))
     report = store.json(result.evidence_ref)
-    assert order[len(before):len(before) + 2] == ["literature_review", "section_writing"]
+    assert order[len(before)] == "section_writing"
+    assert order.count("literature_review") == 1
+    assert report["literature"]["parallel_synthesis"] == store.json(ref)["synthesis"]
     assert report["stages"][:3] == ["official_outline_agent", "official_plotting_agent",
                                     "official_hybrid_literature_agent"]
     assert report["model_calls"] == report["completed_calls"] == len(calls)
@@ -607,7 +622,11 @@ def test_official_figures_overlap_search_and_replay_once_in_runtime(hybrid, cont
     assert {key: store.read(value) for key, value in result.rendered.figure_refs.items()} == {
         "framework": png(10), "results": png(21)}
     files = store.json(report["attempt_ref"])["files"]
-    for index, request in enumerate(calls, 1):
+    # Runtime files have canonical branch order even when a different branch
+    # reached the controller first. Check every prompt against the actual call.
+    ordered = [x for x in calls if x["upstream_role"] != "literature_review"]
+    ordered.insert(len(prefix), next(x for x in calls if x["upstream_role"] == "literature_review"))
+    for index, request in enumerate(ordered, 1):
         log = store.json(files[f"model_calls/{index:03d}.json"]["ref"])
         assert log["role"] == request["upstream_role"]
         assert log["prompt"] == request["prompt"]
@@ -629,7 +648,7 @@ def test_pre_discovery_stage_checks_committed_calls_images_and_worker_when_resum
         with store.db:
             store.db.execute("UPDATE calls SET output_ref=? WHERE key=?", (store.put_json(response), key))
     elif fault == "image":
-        request = store.json(store.get("request/draft/upstream/0005"))
+        request = store.json(store.get("request/draft/upstream/0008"))
         (store.root / request["inputs"]["media"][0]["artifact_ref"]).write_bytes(png(99))
     else:
         controller.config.workflow.paperorchestra_plot_image = "sha256:" + "d" * 64
@@ -644,6 +663,114 @@ def test_budget_for_figures_is_shared_with_literature_and_section_writer(hybrid)
     with pytest.raises(ValueError, match="budget"):
         prepare()
     model_roles = [r for r in order if r != "search"]
-    assert model_roles[-1] == "figure_caption"
-    assert len(model_roles) == 11 and len(renders) == 1
+    assert len(model_roles) <= 12 and len(renders) == 1
+    assert model_roles.count("literature_review") <= 1
+    assert len([r for r in model_roles if r != "literature_review"]) == 11
     assert not controller.store.get("paperorchestra-literature/draft")
+
+
+@pytest.mark.parametrize("failure", ["literature", "figure", "provider"])
+def test_parallel_failure_stops_both_branches_without_publishing(hybrid, monkeypatch, failure):
+    from scientisttwo.integrations.paperorchestra.runtime import WriteupFailure
+
+    controller, prepare, order, _, _ = hybrid
+    prior = list(controller.sources)
+    invoke = controller.backend.invoke
+
+    def fail(role, request, schema):
+        branch = request.get("upstream_role")
+        if failure == "provider" and branch == "literature_review":
+            raise IntegrityError("missing authorization")
+        result = invoke(role, request, schema)
+        if (failure == "literature" and branch == "literature_review"
+                or failure == "figure" and branch == "figure_plan"):
+            return result.model_copy(update={"payload": {"output": " "}})
+        return result
+
+    monkeypatch.setattr(controller.backend, "invoke", fail)
+    with pytest.raises(IntegrityError if failure == "provider" else WriteupFailure):
+        prepare()
+    assert controller.sources == prior
+    assert controller.store.get("paperorchestra-literature/draft") is None
+    assert order.count("literature_review") <= 1
+    assert "section_writing" not in order
+
+
+def test_parallel_synthesis_replay_checks_ledger_response_and_prompt(hybrid, context):
+    from scientisttwo.integrations.paperorchestra.literature import replay_synthesis
+    from scientisttwo.integrations.paperorchestra.runtime import ModelRequest
+    from scientisttwo.research.manuscript import build_evidence_ledger
+
+    controller, prepare, order, _, _ = hybrid
+    store = controller.store
+    _, initial, _ = context
+    plan = store.json(prepare())
+    ledger = build_evidence_ledger(store, [store.json(x["observation_ref"])
+        for x in initial["observations"].values()], controller.sources)
+    proof = plan["synthesis"]
+    record = store.json(proof["call_ref"])
+    key = "draft/upstream/literature"
+
+    def request(prompt):
+        return ModelRequest("literature_review", prompt, controller.config.model, "latex", (), 30)
+
+    original = request(record["prompt"])
+    assert replay_synthesis(store, key, original, plan, True, ledger).raw_text == record["raw_response"]
+    with pytest.raises(IntegrityError, match="different manuscript evidence"):
+        replay_synthesis(store, key, original, plan, True, initial)
+    with pytest.raises(IntegrityError, match="committed model response"):
+        replay_synthesis(store, key, request(record["prompt"] + "."), plan, True, ledger)
+    proof["call_ref"] = store.put_json(dict(record, raw_response="substitute"))
+    with pytest.raises(IntegrityError, match="committed model response"):
+        replay_synthesis(store, key, original, plan, True, ledger)
+    assert order.count("literature_review") == 1
+
+
+def test_five_figure_workers_can_render_together_then_accept_more_plans(stage):
+    from threading import Barrier, get_ident
+
+    barrier = Barrier(5)
+    owner = get_ident()
+    plans = [dict(PLOT, figure_id=f"results{i}") for i in range(6)]
+
+    def render(program, timeout):
+        i = int(program)
+        assert get_ident() != owner
+        if i < 5:
+            barrier.wait(timeout=10)
+        return png(i)
+
+    replies = (["layout"] * 5 + ["style"] * 5 + list("01234") + [APPROVAL] * 5
+               + [f"Caption {i}" for i in range(5)]
+               + ["layout", "style", "5", APPROVAL, "Caption 5"])
+    report, calls = stage(plans, replies, render=render, max_calls=30)
+    assert len(calls) == 30
+    assert [i["sha256"] for i in report["figures"]] == [digest(png(i)) for i in range(6)]
+    assert [i["caption"] for i in report["figures"]] == [f"Caption {i}" for i in range(6)]
+
+
+def test_parallel_figures_keep_separate_critic_loops_and_caption_receipts(hybrid, monkeypatch):
+    controller, prepare, order, _, _ = hybrid
+    store = controller.store
+    original = bridge.fixture_model_response
+
+    def respond(request):
+        if request["upstream_role"] == "figure_critic" and order.count("figure_critic") == 1:
+            return {"output": json.dumps(dict(critic_suggestions="Revise", revised_description="Fix labels"))}
+        return original(request)
+
+    monkeypatch.setattr(bridge, "fixture_model_response", respond)
+    ref = prepare()
+    saved = store.json(store.json(ref)["plotting_ref"])
+    first, second = saved["report"]["figures"]
+    assert [len(item["renders"]) for item in (first, second)] == [2, 1]
+    assert first["caption_call"] > second["caption_call"]
+    count = len(order)
+    assert prepare() == ref and len(order) == count
+    first["caption_call"] = second["caption_call"]
+    replaced = store.put_json(saved)
+    with store.db:
+        store.db.execute("UPDATE calls SET output_ref=? WHERE key=?",
+                         (store.put_json({"ref": replaced}), "paperorchestra/plots/draft"))
+    with pytest.raises(IntegrityError, match="captioned artifact"):
+        prepare()

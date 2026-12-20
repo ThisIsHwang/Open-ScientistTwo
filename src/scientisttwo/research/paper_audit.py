@@ -91,6 +91,92 @@ def _verify_tool_calls(store, config):
     return count
 
 
+def _verified_limitations(store, config):
+    """Check all extraction rounds and the verifier's complete handoff."""
+    from ..live.models import PaperLimitationAssessment
+    from .audit import _agent
+
+    schema = PaperLimitationAssessment.model_json_schema()
+    prior = []
+    for i in range(config.limitation_rounds):
+        extractor, extracted = _agent(store, f"limitations/{i}")
+        verifier, verified = _agent(store, f"verify/{i}")
+        extracted = PaperLimitationAssessment.model_validate(extracted).model_dump()
+        verified = PaperLimitationAssessment.model_validate(verified).model_dump()
+        require(
+            extractor["role"] == "limitations" and verifier["role"] == "verify_limitations"
+            and extractor["schema"] == verifier["schema"] == schema
+            and extractor["inputs"]["prior_findings"] == verifier["inputs"]["prior_findings"] == prior
+            and extractor["inputs"]["previous"] == (prior[-1]["verification"] if prior else None)
+            and verifier["inputs"]["assessment"] == extracted,
+            f"incorrect limitation handoff in round {i}",
+        )
+        if verified["relevant"]:
+            calls = store.db.execute(
+                "SELECT count(*) FROM calls WHERE key LIKE 'live-agent/limitations/%' OR key LIKE 'live-agent/verify/%'"
+            ).fetchone()[0]
+            require(calls == 2 * (i + 1), "unexpected limitation rounds")
+            return verified
+        prior.append({"extraction": extracted, "verification": verified})
+    raise IntegrityError("Seed pool lacks verified limitations")
+
+
+def _verify_seed_collection(store, config, assessments):
+    """Replay the §3.1 pool, including duplicate proposals with no paid assessment."""
+    from .audit import _agent, _metadata
+    from .contracts import SeedProposal
+    from .stages import _scored_idea, _seed_collision
+
+    limitations = _verified_limitations(store, config)
+    pending = {row[0].removeprefix("live-agent/").removesuffix("/generate")
+               for row in store.db.execute("SELECT key FROM calls WHERE key LIKE 'live-agent/seed/%/generate'")}
+    checked = {row[0].removeprefix("live-agent/").removesuffix("/novelty")
+               for row in store.db.execute("SELECT key FROM calls WHERE key LIKE 'live-agent/seed/%/novelty'")}
+    rejected = dict(_metadata(store, "paper/rejected/seed/"))
+    require(checked == set(assessments), "unrecorded seed assessment")
+    accepted, history = [], []
+    previous, attempt = None, 0
+    while len(accepted) < config.workflow.seed_ideas:
+        index = len(accepted)
+        key = f"seed/{index}/{attempt}"
+        require(key in pending, "missing seed generation: " + key)
+        pending.remove(key)
+        request, output = _agent(store, key + "/generate")
+        inputs = request["inputs"]
+        idea = SeedProposal.model_validate(output).idea()
+        require(
+            request["role"] == ("initial_idea" if not index and not attempt else "additional_idea")
+            and request["schema"] == SeedProposal.model_json_schema()
+            and inputs["index"] == index and inputs["attempt"] == attempt
+            and inputs["count"] == config.workflow.seed_ideas
+            and inputs["limitations"] == limitations
+            and inputs["existing_ideas"] == [seed.model_dump() for seed in accepted]
+            and inputs["previous_assessment"] == previous
+            and inputs.get("rejection_history") == history,
+            "seed generation or feedback differs: " + key,
+        )
+        reason = _seed_collision(idea, accepted, history)
+        assessment = {}
+        if reason is None:
+            require(key in checked, "missing seed assessment: " + key)
+            checked.remove(key)
+            assessment, other_seeds = assessments[key]
+            require(other_seeds == [{"title": s.title, "hypothesis": s.hypothesis} for s in accepted],
+                    "wrong seed comparison pool: " + key)
+            verdict = assessment["assessment"]
+            if verdict["seed_decision"] == "Accept" and verdict["score"] > 0:
+                accepted.append(_scored_idea(idea, assessment))
+                previous, attempt = None, 0
+                continue
+            reason = ("No novelty (0/10). " if verdict["score"] == 0 else "") + verdict["feedback"]
+        history.append({"feedback": reason, "rejected_idea": {"title": idea.title, "hypothesis": idea.hypothesis}})
+        previous = {**assessment, **history[-1]}
+        recorded = rejected.pop(f"{index}/{attempt}", None)
+        require(recorded and store.json(recorded) == previous, "wrong seed rejection: " + key)
+        attempt += 1
+    require(not pending and not rejected and not checked, "unexpected seed generation or judgment")
+
+
 def _verified_seed_order(store, config):
     """Derive seed order from the independent assessments, including regeneration."""
     from .audit import _agent, _metadata
@@ -103,13 +189,14 @@ def _verified_seed_order(store, config):
         require(not store.db.execute(
             "SELECT 1 FROM calls WHERE key LIKE 'live-agent/seed/%/novelty/query%'"
         ).fetchone(), "unexpected standalone seed query")
-    accepted = {}
+    accepted, assessments = {}, {}
+    limit = config.workflow.novelty_attempts
     for key, ref in _metadata(store, "novelty/"):
         path = key.split("/")
         require(
             len(path) == 4 and path[0] == "seed" and path[3] == "novelty"
             and path[1].isdigit() and path[2].isdigit()
-            and int(path[2]) < config.workflow.novelty_attempts,
+            and (limit is None or int(path[2]) < limit),
             "unexpected novelty assessment: " + key,
         )
         index = int(path[1])
@@ -146,9 +233,14 @@ def _verified_seed_order(store, config):
             and canonical(result) == canonical(store.json(ref)),
             "invalid seed assessment: " + key,
         )
+        if limit is None:
+            require("seed_decision" in answer, "missing novelty decision: " + key)
+            assessments[key.removesuffix("/novelty")] = (result.model_dump(mode="json"), inputs["other_seeds"])
         if answer.get("seed_decision") == "Accept" and answer["score"] > 0:
             require(index not in accepted, "repeated seed acceptance")
             accepted[index] = (idea.title, answer["score"])
+    if limit is None:
+        _verify_seed_collection(store, config, assessments)
     require(set(accepted) == set(range(config.workflow.seed_ideas)), "incomplete accepted seeds")
     return sorted(accepted.values(), key=lambda item: (-item[1], item[0]))
 
@@ -193,6 +285,45 @@ def _verify_repair(store, previous, current, *, repair_paths=None):
     )
 
 
+def _verify_scaling_handoff(store, prefix, screened, request, change):
+    """The first full-set attempt must implement the screened hypothesis."""
+    from .contracts import PaperScalingHandoff
+
+    key = prefix + "/full-handoff"
+    first = prefix + "/full/0"
+    inputs = request["inputs"]
+    try:
+        adaptation = PaperScalingHandoff.model_validate(change)
+    except ValueError as exc:
+        raise IntegrityError("Invalid scaling-only handoff: " + key) from exc
+    saved = store.json(store.get("full-handoff/" + key))
+    trial = store.cached("live-trial/" + first, {"key": first})
+    require(
+        request["schema"] == PaperScalingHandoff.model_json_schema()
+        and inputs["idea"] == screened["idea"]
+        and inputs["subset_result"] == screened["result"]
+        and inputs["scaling_paths"] == inputs["full_contract"].get("scaling_paths", [])
+        and saved.get("handoff", saved) == adaptation.model_dump()
+        and not saved.get("subset_recheck_required")
+        and trial and trial["idea"] == screened["idea"]
+        and trial["parents"] == [*screened["parents"], screened["id"]],
+        "scaling handoff changed the screened idea or execution: " + key,
+    )
+    if adaptation.action == "ReuseSnapshot":
+        require(trial["candidate"] == screened["candidate"], "full-set snapshot changed")
+    else:
+        paths = set(adaptation.change_plan.changed_files)
+        proof = saved["source_proof"]
+        require(
+            paths <= set(inputs["scaling_paths"])
+            and paths == {edit.path for edit in adaptation.patch.edits}
+            and sorted(paths) == proof["changed_paths"]
+            and proof["parent_source_ref"] == inputs["parent"]["parent_source_ref"]
+            and proof["candidate_proposal_sha256"] == digest(canonical(trial["candidate"])),
+            "full-set patch differs from the declared scaling scope",
+        )
+
+
 def _verify_search(store, config):
     """Replay the phase transitions and derive search successes from committed trials."""
     from .audit import _agent, _observation
@@ -202,6 +333,9 @@ def _verify_search(store, config):
     history, successes = [], []
     protocol = store.json(store.get("paper/protocol"))
     engineered = protocol.get("engineering") == "hypothesis_and_code"
+    if config.workflow.novelty_attempts is None:
+        require(protocol.get("novelty_stage") == "seed_only" and protocol.get("seed_query") == "proposal",
+                "missing seed collection protocol")
     ranked = _verified_seed_order(store, config) if protocol.get("novelty_stage") == "seed_only" else []
     queue = iter(ranked)
     offered = []
@@ -316,10 +450,17 @@ def _verify_search(store, config):
                 and request["inputs"]["subset_result"]["id"] == history[-1],
                 "full-set handoff differs from the screened trial",
             )
-            if engineered:
+            scaling_only = protocol.get("full_set_handoff") == "scaling_only"
+            require(
+                scaling_only == (request["schema"].get("title") == "PaperScalingHandoff"),
+                "full-set handoff protocol differs from the recorded schema",
+            )
+            if engineered or scaling_only:
                 screened = store.cached("live-trial/" + history[-1], {"key": history[-1]})
                 require(request["inputs"]["idea"] == screened["idea"], "screened hypothesis changed")
-            if (
+            if scaling_only:
+                _verify_scaling_handoff(store, prefix, screened, request, change)
+            elif (
                 change["action"] == "ScientificChange"
                 and trial(handoff + "/rescreen", "subset") != "Good"
             ):

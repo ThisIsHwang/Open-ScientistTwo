@@ -58,7 +58,7 @@ def test_fourth_success_on_seed_skips_planned_evolution_and_checks_membership(tm
             verify_paper(store, controller.config)
 
 
-def test_repaired_full_success_and_failed_handoff_rescreen(tmp_path):
+def test_repaired_full_success_preserves_hypothesis_until_full_critique(tmp_path):
     controller, store, _ = make(tmp_path)
     scripted = controller.backend.responder
 
@@ -66,12 +66,8 @@ def test_repaired_full_success_and_failed_handoff_rescreen(tmp_path):
         if role == "engineer":
             return {**with_offset(inputs["candidate"], 0.4).model_dump(),
                     "revised_hypothesis": "Reduce offset to 0.4 to lower error"}
-        if role == "full_set_coder":
-            controller.backend.handoff = (
-                "scientific" if inputs["subset_result"]["id"] == "search/0/0/subset/0" else None
-            )
         value = scripted(role, inputs)
-        if role == "paper_rules" and inputs["purpose"] == "full_handoff_rescreen":
+        if role == "paper_rules" and inputs["result"]["id"] == "search/0/0/full/0":
             value["supported"] = False
         if role == "critic" and inputs["evidence"]["observation"]["id"] == "search/0/1/full/0":
             value["decision"] = "Engineer"
@@ -84,8 +80,18 @@ def test_repaired_full_success_and_failed_handoff_rescreen(tmp_path):
         assert controller.run()["outcome"] == "unsupported_contribution"
         assert store.get("paper/successes")[0] == "search/0/1/full/1"
         assert verify_paper(store, controller.config)[0]["full_good"] == 4
-        store.db.execute(
-            "DELETE FROM calls WHERE key='live-trial/search/0/0/full-handoff/rescreen'"
-        )
-        with pytest.raises(IntegrityError, match="missing search trial"):
+        ref = store.get("paper/protocol")
+        protocol = store.json(ref)
+        protocol.pop("full_set_handoff")
+        store.set("paper/protocol", store.put_json(protocol))
+        with pytest.raises(IntegrityError, match="handoff protocol differs"):
+            verify_paper(store, controller.config)
+        store.set("paper/protocol", ref)
+        key = "search/0/1/full/0"
+        trial = store.cached("live-trial/" + key, {"key": key})
+        assert trial["parents"] == ["search/0/1/subset/0"]
+        trial["idea"]["hypothesis"] = "Unscreened replacement"
+        store.db.execute("UPDATE calls SET output_ref=? WHERE key=?",
+                         (store.put_json(trial), "live-trial/" + key))
+        with pytest.raises(IntegrityError, match="scaling handoff changed"):
             verify_paper(store, controller.config)

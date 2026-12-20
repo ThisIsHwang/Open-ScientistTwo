@@ -1,30 +1,33 @@
 """Run the pinned PaperOrchestra literature writer with ScientistTwo retrieval.
 
-The official outline starts both index discovery and figure generation. Commit
-a source ledger once both are complete, before writing the literature sections. The agent receives stable bibliography keys from
-that ledger and never makes independent HTTP calls.
+The official outline starts literature discovery and synthesis alongside the
+figure agent. Only the controller dispatches model requests. The section writer
+receives both branches after their sealed responses have been checked.
 """
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing
 from datetime import date
 import json
 from pathlib import Path
 import re
+import shutil
 import tempfile
 from threading import Event
 import time
 from types import SimpleNamespace
 
-from ...research.manuscript import _bib_key, _source_verification
+from ...research.manuscript import _bib_key, _source_index, _source_verification
 from ...store import IntegrityError, Store, canonical, digest
 from .evidence import _CITE, export_evidence_bundle, verified_abstract
 from .runtime import (
     UPSTREAM_REVISION,
     RuntimeConfig,
+    WriteupFailure,
     _Abort,
+    _OutputAbort,
     _Runtime,
     compatible_template,
     verify_upstream,
@@ -100,10 +103,10 @@ def _queries(tasks, *, outline_policy):
             continue
         section = task["section"]
         if not isinstance(section, str):
-            raise ValueError("Invalid search section in outline")
+            raise WriteupFailure("Invalid search section in outline")
         kind = task.get("search_type", "exploration")
         if outline_policy and kind not in _QUERY_LIMITS:
-            raise ValueError("Unknown PaperOrchestra search type")
+            raise WriteupFailure("Unknown PaperOrchestra search type")
         if outline_policy and kind == "targeted":
             # The official outline requests either Author (Exact Paper Title)
             # or "research paper or technical report introducing 'Name'".
@@ -134,13 +137,14 @@ def public_tasks(tasks):
         yield section, query
 
 
-def _index_search(controller, query, kind, cutoff):
-    from ...research.literature import LiteratureConfig, retrieve_literature
+def _index_config(controller, kind):
+    from ...research.literature import LiteratureConfig, NetworkDisabledError
 
     controller.budget.remaining()
-    frozen = controller.store.get("research_local_sources")
-    if not frozen:
+    if not controller.store.get("research_local_sources"):
         raise IntegrityError("Missing original literature snapshot")
+    if not controller.allow_network_literature:
+        raise NetworkDisabledError("Configured network literature providers require allow_network=True")
     config = LiteratureConfig.model_validate({
         **controller.config.workflow.literature,
         "max_sources": _QUERY_LIMITS[kind],
@@ -148,10 +152,58 @@ def _index_search(controller, query, kind, cutoff):
     })
     if config.providers != ["openalex_s2"]:
         raise IntegrityError("Writer indexes differ from the declared literature provider")
+    return config
+
+
+def _prefetch_candidates(controller, queries, cutoff):
+    """Fetch only the public OpenAlex pages. S2 runs later in outline order."""
+    from datetime import timedelta
+    from threading import Lock
+    from ...live.runtime import LiveBudgetExhausted
+    from ...research.literature import _Requests, public_transport
+    from ...research.scholarpeer.indexes import openalex_url
+
+    last_day = date.fromisoformat(cutoff) - timedelta(days=1)
+    pages, owners = {}, {}
+    for _, query, kind in queries:
+        config = _index_config(controller, kind)
+        url = openalex_url(query, last_day, config.max_results_per_provider)
+        pages[url] = config
+        owners.setdefault(url, (query, kind))
+    root = controller.store.root
+    deadline = time.monotonic() + controller.budget.remaining()
+    transport = controller.literature_transport or public_transport
+    admission = Lock()
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise LiveBudgetExhausted("PaperOrchestra candidate search deadline reached")
+        return seconds
+
+    def fetch(url):
+        remaining()
+        with closing(Store(root)) as store:
+            client = _Requests(store, pages[url], transport, remaining=remaining)
+            receipt = client.get(url, admission=admission)
+            if receipt["status"] == "unknown_completion":
+                raise ValueError("Uncommitted literature request")
+            return owners[url], client.waited
+
+    with ThreadPoolExecutor(max_workers=10) as workers:
+        return dict(workers.map(fetch, pages))
+
+
+def _index_search(controller, query, kind, cutoff, prior_wait=0.0):
+    from ...research.literature import retrieve_literature
+
+    config = _index_config(controller, kind)
+    frozen = controller.store.get("research_local_sources")
     return retrieve_literature(
         controller.store, config, f"paperorchestra:{kind} {query} before:{cutoff}",
         controller.store.json(frozen), allow_network=controller.allow_network_literature,
         transport=controller.literature_transport, remaining=controller.budget.remaining,
+        prior_wait=prior_wait,
     )
 
 
@@ -190,12 +242,15 @@ def _discover_outline(controller, tasks, cutoff):
     sources = {row["id"]: row for row in controller.sources}
     chosen, searches, seen = {}, [], set()
     counts = {"targeted": 0, "introduction": 0, "related_work": 0}
-    for section, query, kind in _queries(tasks, outline_policy=True):
+    queries = list(_queries(tasks, outline_policy=True))
+    waits = _prefetch_candidates(controller, queries, cutoff) if provider == "openalex_s2" else {}
+    for section, query, kind in queries:
         group = "targeted" if kind == "targeted" else (
             "introduction" if section == "Introduction" else "related_work"
         )
         bundle = (
-            _index_search(controller, query, kind, cutoff) if provider == "openalex_s2"
+            _index_search(controller, query, kind, cutoff, waits.pop((query, kind), 0.0))
+            if provider == "openalex_s2"
             else controller.paper_search(query, count=_QUERY_LIMITS[kind], minimum=0)
         )
         search = {
@@ -284,12 +339,15 @@ def discover(controller, tasks, cutoff):
     }
 
 
-def _parallel_discovery(controller, tasks, cutoff, render):
-    """Run the outline's index requests alongside plotting without sharing a SQLite connection.
+def _parallel_discovery(controller, tasks, cutoff, render, runtime, idea):
+    """Run both agents in parallel with a single owner for paid model calls.
 
-    Only the worker writes literature receipts. All model calls and budget reservations
-    remain on the controller thread. Publish the new sources after both tasks succeed.
+    A literature worker owns its SQLite connection and staging tree. It submits
+    exactly one model request. The controller serves it between figure calls or
+    at the join, so CLI attachments and budget reservations never race. A stable
+    operation key makes resume independent of search and rendering latency.
     """
+    from .controller_writer import ControllerTransport
     from ...live.runtime import LiveBudgetExhausted
     from ...research.literature import public_transport
 
@@ -310,24 +368,97 @@ def _parallel_discovery(controller, tasks, cutoff, render):
     def fetch(url, *, timeout, max_bytes):
         return send(url, timeout=min(remaining(), timeout), max_bytes=max_bytes)
 
-    def search():
+    pending, response = Future(), Future()
+    transport = runtime.transport
+    output = runtime.output
+    outline_hash = digest(canonical(json.loads((output / "outline.json").read_bytes())))
+
+    class Synthesis:
+        synthetic = transport.synthetic
+
+        def __call__(self, request):
+            if pending.done() or request.role != "literature_review" or request.media:
+                raise IntegrityError("Unexpected parallel literature call")
+            pending.set_result((request, self.ledger))
+            return response.result()
+
+    def search_and_write():
         with closing(Store(root)) as index_store:
             view = SimpleNamespace(
                 store=index_store, config=config, sources=sources, literature_transport=fetch,
                 budget=SimpleNamespace(remaining=remaining), allow_network_literature=authorized,
             )
-            return discover(view, tasks, cutoff)
+            plan = json.loads(canonical(discover(view, tasks, cutoff)))
+            plan["outline_sha256"] = outline_hash
+            remaining()
+            writeup = output / "literature_staging"
+            writeup.mkdir()
+            for name in ("outline.json", "template.tex", "guidelines.md"):
+                shutil.copyfile(output / name, writeup / name)
+            sender = Synthesis()
+            verified = _source_index(sources)
+            sender.ledger = dict(transport.ledger, sources=verified,
+                                 source_verification=_source_verification(index_store, verified))
+            materials = writeup / "materials"
+            _export_materials(index_store, materials, sender.ledger, idea, True)
+            worker = _Runtime(runtime.root, writeup, sender, None, runtime.config,
+                              started=runtime.started, phase="literature_review")
+            worker.setup_modules()
+            artifacts = writeup / "literature_agent_output"
+            artifacts.mkdir()
+            summary = write_literature(worker, materials, writeup, writeup / "outline.json",
+                                       artifacts, plan)
+            if len(worker.calls) != 1 or worker.calls[0]["status"] != "completed":
+                raise IntegrityError("Missing parallel literature synthesis")
+            plan["synthesis"] = {
+                "call_ref": index_store.put_json(worker.calls[0], "paperorchestra-literature-call"),
+                "prompt_sha256": digest(worker.calls[0]["prompt"].encode()),
+                "ledger_sha256": digest(canonical(sender.ledger)),
+                "summary_sha256": digest(canonical(summary)),
+            }
+            return plan
 
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="paperorchestra-index") as pool:
-        job = pool.submit(search)
+    def dispatch():
+        if job.done():
+            job.result()  # propagate an early discovery or synthesis error
+        if pending.done() and not response.done():
+            request, ledger = pending.result()
+            remaining()
+            if len(runtime.calls) + 1 > runtime.config.max_model_calls:
+                raise _Abort("PaperOrchestra model-call budget exhausted")
+            channel = ControllerTransport(controller, transport.key, ledger, None)
+            channel.parallel_synthesis = True
+            response.set_result(channel(request))
+        if response.done():
+            if len(runtime.calls) + 1 > runtime.config.max_model_calls:
+                raise _Abort("PaperOrchestra model-call budget exhausted")
+            if runtime.observed_tokens + response.result().observed_tokens >= runtime.config.max_tokens:
+                raise _Abort("PaperOrchestra observed-token budget exhausted")
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="paperorchestra-literature") as pool:
+        job = pool.submit(search_and_write)
+        transport.before_dispatch = dispatch
         try:
             plotting_ref = render()
+            wait((pending, job), return_when=FIRST_COMPLETED)
+            dispatch()
             plan = job.result()
         finally:
+            transport.before_dispatch = None
             stop.set()
+            response.cancel()  # also unblocks a late request if the figure agent failed
     controller.budget.remaining()
     controller.sources[:] = sources
     return plan, plotting_ref
+
+
+def _export_materials(store, materials, ledger, idea, outline_discovery):
+    export_evidence_bundle(
+        store, materials, ledger=ledger, outline_discovery=outline_discovery,
+        upstream_revision=UPSTREAM_REVISION,
+        title=idea.get("title") or "Evidence-grounded research manuscript",
+        hypothesis=idea.get("hypothesis") or "Report the recorded development experiments and their limits.",
+    )
 
 
 def prepare_literature(controller, key, best, ledger):
@@ -355,16 +486,8 @@ def prepare_literature(controller, key, best, ledger):
     with tempfile.TemporaryDirectory(dir=store.root) as tmp:
         out = Path(tmp)
         materials = out / "materials"
-        export_evidence_bundle(
-            store,
-            materials,
-            ledger=ledger,
-            outline_discovery=getattr(workflow, "paperorchestra_discovery", "legacy") == "outline",
-            upstream_revision=UPSTREAM_REVISION,
-            title=idea.get("title") or "Evidence-grounded research manuscript",
-            hypothesis=idea.get("hypothesis")
-            or "Report the recorded development experiments and their limits.",
-        )
+        _export_materials(store, materials, ledger, idea,
+                          getattr(workflow, "paperorchestra_discovery", "legacy") == "outline")
         for name in ("template.tex", "guidelines.md"):
             data = (root / "templates/iclr2025" / name).read_bytes()
             (out / name).write_bytes(
@@ -374,16 +497,20 @@ def prepare_literature(controller, key, best, ledger):
         runtime.setup_modules()
         try:
             outline = write_outline(runtime, materials, out, out / "outline.json", cutoff=cutoff)
-            plan = outline.get("intro_related_work_plan", {})
+            plan = outline.get("intro_related_work_plan") if isinstance(outline, dict) else None
             if not (
-                isinstance(plan.get("introduction_strategy"), dict)
+                isinstance(plan, dict)
+                and isinstance(plan.get("introduction_strategy"), dict)
                 and isinstance(plan.get("related_work_strategy"), dict)
             ):
-                raise ValueError("Outline must include Introduction and Related Work strategies")
+                raise WriteupFailure("Outline must include Introduction and Related Work strategies")
             if len(runtime.calls) != 1 or runtime.calls[0]["status"] != "completed":
                 raise IntegrityError("Incomplete PaperOrchestra outline")
             agent = _agent(runtime, materials, out, out)
-            tasks = agent._collect_search_tasks(outline)
+            try:
+                tasks = agent._collect_search_tasks(outline)
+            except (TypeError, AttributeError, KeyError) as error:
+                raise WriteupFailure("Malformed PaperOrchestra literature plan") from error
             plan = plotting_ref = None
             if getattr(workflow, "paperorchestra_plotting", "supplied") == "paperbanana":
                 from .plotting import prepare_plots
@@ -393,13 +520,16 @@ def prepare_literature(controller, key, best, ledger):
 
                 if (workflow.paperorchestra_discovery == "outline"
                         and workflow.paper.search_provider == "openalex_s2"):
-                    plan, plotting_ref = _parallel_discovery(controller, tasks, cutoff, render)
+                    plan, plotting_ref = _parallel_discovery(
+                        controller, tasks, cutoff, render, runtime, idea)
                 else:
                     # Interactive and legacy providers can require a controller-thread handoff.
                     plotting_ref = render()
         except _Abort as error:
-            if transport.error is not None:
+            if transport.error is not None and not isinstance(transport.error, _Abort):
                 raise transport.error
+            if isinstance(error, _OutputAbort):
+                raise WriteupFailure(str(error)) from error
             raise ValueError(str(error)) from error
         except (TypeError, AttributeError, KeyError) as error:
             raise ValueError("Malformed PaperOrchestra literature plan") from error
@@ -424,37 +554,56 @@ def prepare_literature(controller, key, best, ledger):
 
 def replay_outline(store, key, request, plan, synthetic):
     """Replay exactly the committed outline and charge its tokens once in the runtime."""
+    return _replay(store, key, request, synthetic, plan["outline_call_ref"], "outline",
+                   "json", plan["prompt_sha256"])
+
+
+def replay_synthesis(store, key, request, plan, synthetic, ledger):
+    proof = plan["synthesis"]
+    if digest(canonical(ledger)) != proof["ledger_sha256"]:
+        raise IntegrityError("Parallel synthesis used different manuscript evidence")
+    return _replay(store, key, request, synthetic, proof["call_ref"], "literature_review",
+                   "latex", proof["prompt_sha256"])
+
+
+def _replay(store, key, request, synthetic, ref, role, kind, prompt_sha256):
     from .runtime import ModelResponse
 
-    record = store.json(plan["outline_call_ref"])
-    original = store.json(store.get("request/" + key))
+    record = store.json(ref)
+    ref = store.get("request/" + key)
+    if not ref:
+        raise IntegrityError("Missing committed writing request")
+    original = store.json(ref)
     result = store.cached("live-agent/" + key, original)
     if (
         not result
         or original["role"] != "paperorchestra_model"
-        or original["inputs"]["upstream_role"] != "outline"
+        or original["inputs"]["upstream_role"] != role
         or record["status"] != "completed"
-        or record["role"] != "outline"
+        or record["role"] != role
         or record["synthetic"] != synthetic
         or result["synthetic"] != synthetic
         or result["model"] != request.model_name
-        or request.role != "outline"
+        or request.role != role
+        or original["inputs"]["prompt"] != request.prompt
+        or record["response_kind"] != kind
+        or record["media"] or original["inputs"]["media"]
         or request.media
-        or request.response_kind != "json"
+        or request.response_kind != kind
         or record["prompt"] != request.prompt
-        or digest(request.prompt.encode()) != plan["prompt_sha256"]
+        or digest(request.prompt.encode()) != prompt_sha256
         or record["raw_response"] != result["payload"]["output"]
         or record["observed_tokens"]
         != sum(result["usage"].get(k, 0) for k in ("input_tokens", "output_tokens"))
     ):
-        raise IntegrityError("Outline is not bound to the committed model response")
+        raise IntegrityError(f"{role.title()} is not bound to the committed model response")
     return ModelResponse(record["raw_response"], record["observed_tokens"], request.model_name)
 
 
 def _sections(text):
     matches = list(re.finditer(r"(?m)^\s*\\section\s*\{([^{}]+)\}", text))
     if [m[1].strip() for m in matches[:3]] != ["Introduction", "Related Work", "Methodology"]:
-        raise ValueError("Expected Introduction, Related Work and Methodology in template order")
+        raise WriteupFailure("Expected Introduction, Related Work and Methodology in template order")
     return matches
 
 
@@ -467,7 +616,7 @@ def merge_sections(template, written, keys):
         visible = re.sub(r"(?m)(?<!\\)%.*$", "", body)
         visible = re.sub(r"\\label\{[^}]+\}", "", visible).strip()
         if not visible or "Introduction here." in visible or "Related work here." in visible:
-            raise ValueError("Literature writer left an empty section")
+            raise WriteupFailure("Literature writer left an empty section")
         sections.append(body)
     combined = "\n".join(sections)
     cite = {
@@ -476,7 +625,7 @@ def merge_sections(template, written, keys):
         for key in group.split(",")
     }
     if not cite or not cite.issubset(keys):
-        raise ValueError("Missing or unknown literature citations")
+        raise WriteupFailure("Missing or unknown literature citations")
     result = template
     for i in (1, 0):
         result = (
@@ -532,7 +681,7 @@ def write_literature(runtime, materials, writeup, outline_path, output, plan):
     updated.write_text(merged)
     template.write_text(merged)
     outline_path.write_bytes((output / "outline_v1.json").read_bytes())
-    return {
+    summary = {
         "provider": plan["provider"],
         "cutoff": plan["cutoff"],
         "searches": plan["searches"],
@@ -549,3 +698,8 @@ def write_literature(runtime, materials, writeup, outline_path, output, plan):
         } if outline_policy else {}),
         "template_sha256": digest(merged.encode()),
     }
+    if proof := plan.get("synthesis"):
+        if digest(canonical(summary)) != proof["summary_sha256"]:
+            raise IntegrityError("Parallel literature sections differ from replay")
+        summary["parallel_synthesis"] = proof
+    return summary

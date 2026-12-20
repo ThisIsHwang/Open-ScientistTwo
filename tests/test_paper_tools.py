@@ -15,7 +15,7 @@ from scientisttwo.live.models import Candidate
 from scientisttwo.live.parent_edits import ParentPatch
 from scientisttwo.process import ProcessResult
 from scientisttwo.research import paper_tools as tools
-from scientisttwo.research.contracts import FullSetEngineering
+from scientisttwo.research.contracts import FullSetEngineering, PaperScalingHandoff
 from scientisttwo.research.live_pilot import DirectPilotExecutor, _validated_dispatches
 from scientisttwo.research.policy import PAPER_PROFILE
 from scientisttwo.research.paper_audit import _verify_tool_calls
@@ -268,6 +268,44 @@ def test_virtual_patch_checks_and_isolation(tmp_path):
     assert workspace.call("read_file", {"path": "@staged/train.py"})["text"].startswith("x = 2")
     assert workspace.call("read_file", {"path": "train.py"})["text"].startswith("x = 1")
     assert not (tmp_path / "train.py").exists()
+
+
+def test_full_set_coder_stages_only_reuse_or_declared_scaling(tmp_path):
+    parent = {
+        **candidate(1),
+        "editable_paths": ["train.py"],
+        "new_files": [],
+        "parent_source_ref": "artifacts/" + "b" * 64 + ".json",
+    }
+    schema = structured_schema(PaperScalingHandoff.model_json_schema())
+
+    def workspace(paths):
+        inputs = {"parent": parent, "scaling_paths": paths}
+        (tmp_path / "workspace.json").write_bytes(tools.encode({"inputs": inputs, "schema": schema}))
+        ws = tools.Workspace(tmp_path)
+        ws.call("read_file", {"path": "train.py"})
+        return ws
+
+    reuse = PaperScalingHandoff(action="ReuseSnapshot", reason="Use the full input").model_dump()
+    scaling = {
+        "action": "ScalingPatch",
+        "reason": "Adapt input size",
+        "change_plan": {"changed_files": ["train.py"], "reason": "Adapt input size"},
+        "patch": {
+            "parent_source_ref": parent["parent_source_ref"],
+            "description": "Adapt input size",
+            "edits": [{"path": "train.py", "before": "x = 1", "after": "x = 2", "reason": "Scale"}],
+        },
+    }
+    automatic = workspace([])
+    with pytest.raises(ValueError, match="Reuse the screened"):
+        automatic.stage({**scaling, "action": "ScientificChange"})
+    with pytest.raises(ValueError, match="declared scaling"):
+        automatic.stage(scaling)
+    with pytest.raises(ValueError, match="Reuse the screened"):
+        automatic.stage({**scaling, "action": "ReuseSnapshot"})
+    assert automatic.stage(reuse)["changed"] == []
+    assert workspace(["train.py"]).stage(scaling)["changed"] == ["train.py"]
 
 
 def test_full_set_mcp_stages_plan_hypothesis_and_edits_together(tmp_path):

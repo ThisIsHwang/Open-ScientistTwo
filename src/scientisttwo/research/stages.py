@@ -1,4 +1,5 @@
 """Scientific role handoffs for the shared research-v2 engine."""
+import itertools
 import math
 import unicodedata
 
@@ -10,7 +11,7 @@ from ..live.source_tree import candidate_snapshot, compare_source_trees
 from ..live.runtime import LiveBudgetExhausted
 from ..store import canonical, IntegrityError
 from .contracts import (BaselinePlan, FullSetHandoff, SelectionReview, AblationDesigns, PaperAblationDesigns,
-                        ControlReview, MethodDisposition, PaperFullSetHandoff,
+                        ControlReview, MethodDisposition, PaperScalingHandoff,
                         SeedProposal, recorded_hypothesis)
 from .literature import (LiteratureConfig, NoveltyAssessment, SeedNoveltyAssessment,
                          retrieve_literature, validate_novelty)
@@ -48,7 +49,7 @@ class ResearchAdmissionDeferred(RuntimeError):
     """An optional block was not admitted so existing evidence can be closed out."""
 
 
-def _seed_collision(idea, existing):
+def _seed_collision(idea, existing, rejected=()):
     def normalize(text):
         return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
@@ -58,7 +59,18 @@ def _seed_collision(idea, existing):
             return f"Supply a nonempty {field}."
         if any(value == normalize(getattr(seed, field)) for seed in existing):
             return f"Duplicate {field}. Propose a different mechanism from the existing seeds."
+    if any(all(normalize(entry["rejected_idea"][field]) == normalize(getattr(idea, field))
+               for field in ("title", "hypothesis")) for entry in rejected):
+        return "This proposal was already rejected. Address the earlier feedback before resubmitting."
     return None
+
+
+def _scored_idea(idea, assessment):
+    return Hypothesis.model_validate({
+        **idea.model_dump(),
+        "novelty_score": assessment["assessment"]["score"],
+        "novelty_scope": "Independent assessment against retrieved sources; " + assessment["effective_status"],
+    })
 
 
 class ResearchStages(PaperStages, DiagnosticStages):
@@ -192,17 +204,15 @@ class ResearchStages(PaperStages, DiagnosticStages):
         for source in bundle["sources"]:
             if not any(s["id"] == source["id"] for s in self.sources):
                 self.sources.append(source)
-        scope = "Independent assessment against retrieved sources; " + result["effective_status"]
-        scored = Hypothesis.model_validate({
-            **idea.model_dump(), "novelty_score": assessment.score, "novelty_scope": scope,
-        })
-        return scored, result
+        return _scored_idea(idea, result), result
 
     def research_seeds(self, limitations, count):
         ideas = []
+        rejected = []
+        limit = self.config.workflow.novelty_attempts
         for index in range(count):
             previous = None
-            for attempt in range(self.config.workflow.novelty_attempts):
+            for attempt in (itertools.count() if limit is None else range(limit)):
                 key = f"seed/{index}/{attempt}"
                 if self.paper_mode and attempt:
                     self.admit_block(key + "/regenerate", model_calls=2)
@@ -219,10 +229,11 @@ class ResearchStages(PaperStages, DiagnosticStages):
                         "URLs or identifiers of unpublished work."}
                        if self.paper_mode else {}),
                     "previous_assessment": previous,
+                    **({"rejection_history": list(rejected)} if limit is None else {}),
                 }, SeedProposal if self.paper_mode else Hypothesis)
                 if self.paper_mode:
                     public_query, idea = idea.public_query, idea.idea()
-                    rejection = _seed_collision(idea, ideas)
+                    rejection = _seed_collision(idea, ideas, rejected)
                     if rejection:
                         previous = {"feedback": rejection}
                     else:
@@ -240,12 +251,14 @@ class ResearchStages(PaperStages, DiagnosticStages):
                                 "rejected_idea": {"title": idea.title, "hypothesis": idea.hypothesis}}
                     self.store.set("paper/rejected/" + key,
                                    self.store.put_json(previous, "rejected-seed"))
+                    if limit is None:
+                        rejected.append({"rejected_idea": previous["rejected_idea"], "feedback": rejection})
                     continue
                 if any(v.title == idea.title for v in ideas):
                     raise AgentOutputError("Seed titles must be distinct")
                 assessed, previous = self.research_novelty(key + "/novelty", idea)
                 # Evidence insufficiency is recorded, not converted to certified novelty.
-                if previous["effective_status"] == "verified_scope" or attempt + 1 == self.config.workflow.novelty_attempts:
+                if previous["effective_status"] == "verified_scope" or attempt + 1 == limit:
                     ideas.append(assessed)
                     break
             else:
@@ -296,11 +309,18 @@ class ResearchStages(PaperStages, DiagnosticStages):
         parent, ref, options, context = self.parent_input(trial)
         extra = {}
         if self.paper_mode:
-            # The full-set coder receives G and h as well as the screened implementation.
-            # A revised hypothesis may only cite documents and results in this request.
+            # §3.2 scales the screened implementation. Method changes belong to
+            # the engineering loop after a full-set evaluation and critique.
             permitted = {"task", "original-paper", *trial["idea"]["source_ids"]}
             sources = [s for s in self.sources if s["id"] in permitted]
             extra = {
+                "instruction": (
+                    "Adapt the screened implementation to the full benchmark without changing "
+                    "its hypothesis, algorithm or evaluation protocol. Return ReuseSnapshot if "
+                    "the current code can run as is. Use ScalingPatch only for necessary scaling "
+                    "changes within scaling_paths. If no scaling paths are declared, use "
+                    "ReuseSnapshot. Preserve argv and all other files."
+                ),
                 "problem": self.experiment_problem(),
                 "idea": trial["idea"],
                 "subset_critique": trial["decision"],
@@ -316,12 +336,12 @@ class ResearchStages(PaperStages, DiagnosticStages):
             "subset_result": trial["result"], "full_contract": self.adapter.context(),
             "scaling_paths": self.adapter.context().get("scaling_paths", []),
             **extra,
-        }, PaperFullSetHandoff if self.paper_mode else FullSetHandoff)
+        }, PaperScalingHandoff if self.paper_mode else FullSetHandoff)
         if handoff.action == "ReuseSnapshot":
             self.store.set("full-handoff/" + key, self.store.put_json(handoff, "full-stage-handoff"))
             return parent, None, None
         if handoff.action == "ScalingPatch" and not set(handoff.change_plan.changed_files) <= set(self.adapter.context().get("scaling_paths", [])):
-            raise AgentOutputError("Scaling edits exceed task-declared scaling paths; classify scientific changes explicitly")
+            raise AgentOutputError("Scaling edits exceed task-declared scaling paths")
         try:
             candidate, proof = apply_parent_patch(self.store, parent, ref, handoff.patch,
                 declared_paths=handoff.change_plan.changed_files, **options)
@@ -331,21 +351,18 @@ class ResearchStages(PaperStages, DiagnosticStages):
         except ParentEditError as error:
             raise AgentOutputError(str(error)) from error
         self.adapter.validate(candidate)
-        if handoff.revised_idea:
-            if self.paper_mode:
-                permitted = set(extra["reference_contract"]["source_ids"])
-                offered = set(extra["reference_contract"]["evidence_ids"])
-            else:
-                permitted = {s["id"] for s in self.sources}
-                offered = {t["id"] for t in self.trials}
-            if (not set(handoff.revised_idea.source_ids) <= permitted
-                    or not set(handoff.revised_idea.evidence_ids) <= offered):
+        revised_idea = None if self.paper_mode else handoff.revised_idea
+        if revised_idea:
+            permitted = {s["id"] for s in self.sources}
+            offered = {t["id"] for t in self.trials}
+            if (not set(revised_idea.source_ids) <= permitted
+                    or not set(revised_idea.evidence_ids) <= offered):
                 raise AgentOutputError("Full-stage hypothesis cites unoffered source or experimental evidence")
         self.store.set("full-handoff/" + key, self.store.put_json({
             "handoff": handoff.model_dump(), "source_proof": proof,
             "subset_recheck_required": handoff.action == "ScientificChange",
         }, "full-stage-handoff"))
-        return candidate, handoff.revised_idea, handoff.change_plan
+        return candidate, revised_idea, handoff.change_plan
 
     def research_baseline_result(self, base, phase):
         """Prepared references stay immutable; reconstructed baselines may be repaired."""
@@ -660,13 +677,43 @@ class ResearchStages(PaperStages, DiagnosticStages):
         return output
 
     def research_draft(self, key, best, evidence, *, manuscript_revision=None):
+        if (not self.paper_mode or manuscript_revision is not None
+                or self.config.workflow.writer_backend != "paperorchestra"):
+            return self._draft_attempt(key, key, best, evidence, manuscript_revision)
+        from ..integrations.paperorchestra.controller_writer import failed_writer_receipts
+        from ..integrations.paperorchestra.runtime import WriteupFailure
+
+        # perform_writeup permits three complete attempts, not three retries of each
+        # sub-agent. Keep the first namespace unchanged for resumable campaigns.
+        sources = list(self.sources)
+        for number in range(1, 4):
+            attempt = key if number == 1 else f"{key}/writeup/{number}"
+            writer_key = attempt + "/manuscript"
+            failure_key = "paperorchestra/writeup-failure/" + writer_key
+            identity = {"attempt": number, "best": best,
+                        "evidence": [o.model_dump(mode="json") for o in evidence]}
+            failure = self.store.cached(failure_key, identity)
+            if failure is None:
+                try:
+                    return self._draft_attempt(key, attempt, best, evidence, None)
+                except WriteupFailure as error:
+                    # Restore only the in-memory source selection. Index receipts,
+                    # model charges, PDF probes and frozen failed attempts survive.
+                    self.sources[:] = sources
+                    failure = {"reason": str(error), "calls": failed_writer_receipts(self.store, writer_key)}
+                    self.store.cache(failure_key, identity, failure)
+            elif failure["calls"] != failed_writer_receipts(self.store, writer_key):
+                raise IntegrityError("Discarded writer receipts changed on resume")
+        raise AgentOutputError("PaperOrchestra failed after 3 writeup attempts: " + failure["reason"])
+
+    def _draft_attempt(self, key, attempt_key, best, evidence, manuscript_revision):
         from .manuscript import (ManuscriptRecord, build_evidence_ledger, validate_manuscript,
                                  legacy_draft_view, render_manuscript, CompilationPolicy,
                                  freeze_research_history, writer_history_contract)
         from .reviews import WritingCriticReview, validate_review_references
         from .compiler import IsolatedCompiler
         from .writer_comparisons import include_phase_baselines, register_writer_comparisons
-        self.admit_block(key + "/writing", model_calls=self.writing_calls(),
+        self.admit_block(attempt_key + "/writing", model_calls=self.writing_calls(),
                          closing=True)
         from .manuscript import paper_comparison_context
         paper_comparison = (paper_comparison_context(self.config.workflow.paper, self.baselines, best)
@@ -706,7 +753,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
             from ..integrations.paperorchestra.literature import prepare_literature
             # Search from the official outline before committing the final
             # source ledger. Never mutate an existing measurement snapshot.
-            literature_ref = prepare_literature(self, key + "/manuscript", best, ledger)
+            literature_ref = prepare_literature(self, attempt_key + "/manuscript", best, ledger)
             initial_entries = ledger["entries"]
             ledger = build_evidence_ledger(self.store, evidence, self.sources, paper_comparison=paper_comparison,
                 diagnostics=self.research_diagnostics, history_refs=history_snapshot["trial_refs"],
@@ -766,7 +813,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
             rendered = result.rendered
             return result.manuscript
 
-        manuscript = write(key + "/manuscript", role, inputs)
+        manuscript = write(attempt_key + "/manuscript", role, inputs)
         # The paper profile already runs PaperOrchestra's internal reviews.
         # Only the general research workflow adds a separate editorial loop.
         critique = None

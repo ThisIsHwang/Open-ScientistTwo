@@ -77,7 +77,9 @@ class ResearchPolicy(Record):
     ] = "research-pilot"
     paper: PaperProblem | None = None
     seed_ideas: int = Field(default=3, ge=2, le=8)
-    novelty_attempts: int = Field(default=2, ge=1, le=3)
+    # Pilots and older manifests use a fixed attempt count. §3.1 fills the
+    # ScientistTwo seed pool subject to campaign resources only.
+    novelty_attempts: int | None = Field(default=2, ge=1, le=3)
     max_ablation_plans: int = Field(default=3, ge=1, le=6)
     writing_refinements: int = Field(default=1, ge=0, le=2)
     baseline_mode: Literal["prepared_reference", "reconstruct_from_sources"] = "prepared_reference"
@@ -115,6 +117,8 @@ class ResearchPolicy(Record):
 
     @model_validator(mode="after")
     def pdf_contract(self):
+        if self.novelty_attempts is None and self.profile != PAPER_PROFILE:
+            raise ValueError("Pilot novelty screening requires an attempt count")
         if self.paperorchestra_literature == "hybrid" and self.profile != PAPER_PROFILE:
             raise ValueError("Hybrid literature requires the ScientistTwo search profile")
         if self.writer_backend == "paperorchestra":
@@ -150,6 +154,7 @@ def profile_updates(name=PAPER_PROFILE, *, problem: PaperProblem | None = None):
                 paperorchestra_reflections=3,
                 paperorchestra_max_calls=54,
                 seed_ideas=(problem.initial_count if problem else 2) + 4,
+                novelty_attempts=None,
                 baseline_mode="reconstruct_from_sources",
                 max_ablation_plans=6,
                 network_literature=True,

@@ -88,10 +88,9 @@ def catalog(schema):
             "task command or adapter entry point. Preserve the execution protocol."
         )
     if "patch" in fields and "action" in fields:
-        submission += (
-            " Submit the full handoff. For ReuseSnapshot, set patch, change_plan and "
-            "revised_idea to null."
-        )
+        submission += " Submit the full handoff. For ReuseSnapshot, set "
+        submission += ("patch, change_plan and revised_idea to null." if "revised_idea" in fields
+                       else "patch and change_plan to null. Keep the screened hypothesis unchanged.")
     elif "patch" in fields:
         submission += " Submit idea, change_plan and the matching parent patch together."
     elif "supported" in fields:
@@ -236,6 +235,16 @@ class Workspace:
         raw = encode(artifact)
         if len(raw) > MAX_ARTIFACT:
             raise ValueError("Structured output exceeds the relay limit")
+        if ("scaling_paths" in self.inputs and "action" in artifact
+                and "patch" in artifact and "revised_idea" not in artifact):
+            if artifact["action"] == "ScalingPatch":
+                paths = (artifact["change_plan"] or {}).get("changed_files")
+                if not artifact["patch"] or not paths or not set(paths) <= set(self.inputs["scaling_paths"]):
+                    raise ValueError("Use a patch confined to the declared scaling paths")
+            elif artifact["action"] != "ReuseSnapshot" or any(
+                artifact[name] is not None for name in ("patch", "change_plan")
+            ):
+                raise ValueError("Reuse the screened snapshot or submit a scaling patch")
         changes = {}
         if "files" in artifact:
             changes = {f["path"]: f["content"] for f in artifact["files"]}

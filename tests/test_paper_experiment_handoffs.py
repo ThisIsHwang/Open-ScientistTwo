@@ -12,6 +12,7 @@ from scientisttwo.research.contracts import (
     FullSetEngineering,
     PaperFullSetHandoff,
     PaperMethodChange,
+    PaperScalingHandoff,
     ResultComparison,
     UnscoredHypothesis,
 )
@@ -154,59 +155,74 @@ def test_screening_handoff_evolution_and_full_set_refinement(paper):
         verify_paper(store, controller.config)
 
 
-def test_scientific_handoff_cannot_cite_an_earlier_unoffered_result(paper):
-    controller, _, _ = paper
-    respond = controller.backend.responder
-
-    def stale_evidence(role, inputs):
-        if role == "full_set_coder":
-            controller.backend.handoff = "scientific"
-        value = respond(role, inputs)
-        if role == "full_set_coder" and inputs["subset_result"]["id"] == "search/0/1/subset/0":
-            value["revised_idea"]["evidence_ids"] = ["search/0/0/subset/0"]
-        return value
-
-    controller.backend.responder = stale_evidence
-    state = controller.run()
-    assert state["outcome"] == "invalid_agent_output", state
-    assert "unoffered source or experimental evidence" in state["reason"]
-    assert controller.trials[-1]["id"] == "search/0/1/subset/0"
-
-
-def test_scientific_handoff_replays_executable_change_without_new_search(paper, tmp_path):
-    controller, store, roles = paper
+def test_full_coder_cannot_submit_a_new_hypothesis_even_with_a_valid_legacy_reply(paper):
+    controller, store, _ = paper
     respond = controller.backend.responder
 
     def scientific(role, inputs):
         if role == "full_set_coder":
-            controller.backend.handoff = "scientific" if roles.count(role) == 0 else None
+            assert "ScientificChange" not in inputs["instruction"]
+            controller.backend.handoff = "scientific"
         value = respond(role, inputs)
-        if role == "full_set_coder" and value["action"] == "ScientificChange":
-            # Leave the distinct 0.25 change for the next evolved implementation.
-            edit = value["patch"]["edits"][0]
-            edit["after"] = edit["after"].replace("OFFSET = 0.25", "OFFSET = 0.375")
-        if role == "paper_attribution":
-            value.update(decision="Reject", supporting_control_ids=[])
+        if role == "full_set_coder":
+            assert PaperFullSetHandoff.model_validate(value).action == "ScientificChange"
+            with pytest.raises(ValidationError):
+                PaperScalingHandoff.model_validate(value)
         return value
 
     controller.backend.responder = scientific
     state = controller.run()
-    assert state["outcome"] == "unsupported_contribution", state
-    assert "paper_query" not in roles and roles.count("novelty_checker") == 6
-    assert controller.trials[1]["idea"]["novelty_score"] is None
-    replay = audit._ReplayStore(tmp_path / "replay", store)
+    assert state["status"] == "blocked", state
+    assert controller.trials[-1]["id"] == "search/0/0/subset/0"
+    assert not store.get("full-handoff/search/0/0/full-handoff")
+    assert not any("/rescreen" in row["key"] for row in controller.budget.summary())
+
+
+def test_full_coder_schema_and_tool_expose_only_scaling_actions():
+    schema = structured_schema(PaperScalingHandoff.model_json_schema())
+    fields = schema["properties"]
+    assert set(fields["action"]["enum"]) == {"ReuseSnapshot", "ScalingPatch"}
+    assert "revised_idea" not in fields
+    stage = next(t for t in paper_tools.catalog(schema) if t["name"] == "stage_artifact")
+    assert "revised_idea" not in stage["description"]
+    with pytest.raises(ValidationError):
+        PaperScalingHandoff(action="ReuseSnapshot", reason="Reuse", revised_idea=None)
+    with pytest.raises(ValidationError):
+        PaperScalingHandoff(action="ScalingPatch", reason="No edits supplied")
+
+
+def test_replay_accepts_historical_unscored_scientific_handoff(tmp_path, monkeypatch):
+    from scientisttwo.research import stages
+    from test_research_workflow import campaign
+
+    # Generate a historical-shaped receipt in the pilot, which still supports
+    # scientific changes and the corresponding subset rescreen.
+    controller, store, _, agents, _ = campaign(tmp_path, handoff="scientific")
+    monkeypatch.setattr(stages, "FullSetHandoff", PaperFullSetHandoff)
+    respond = agents.responder
+
+    def legacy(role, inputs):
+        reply = respond(role, inputs)
+        if role == "full_set_coder":
+            reply["revised_idea"].update(novelty_score=None, novelty_scope="not_assessed")
+        return reply
+
+    agents.responder = legacy
     try:
-        checks = audit._handoffs(store, replay, controller.adapter)
-        assert [v["action"] for v in checks].count("ScientificChange") == 1
-        assert verify_paper(store, controller.config)[0]["full_good"] == 4
+        state = controller.run()
+        assert state["status"] == "complete", state
+        replay = audit._ReplayStore(tmp_path / "legacy-replay", store)
+        try:
+            checks = audit._handoffs(store, replay, controller.adapter)
+            assert checks and all(row["action"] == "ScientificChange" for row in checks)
+        finally:
+            replay.close()
     finally:
-        replay.close()
+        store.close()
 
 
-@pytest.mark.parametrize("action, unrelated", [
-    ("ScalingPatch", False), ("ScientificChange", False), ("ScalingPatch", True),
-])
-def test_full_repairs_can_edit_only_evolved_and_adapted_files(paper, tmp_path, monkeypatch, action, unrelated):
+@pytest.mark.parametrize("unrelated", [False, True])
+def test_full_repairs_can_edit_only_evolved_and_adapted_files(paper, tmp_path, monkeypatch, unrelated):
     controller, store, _ = paper
     context = controller.adapter.context
     monkeypatch.setattr(controller.adapter, "context", lambda: {
@@ -225,8 +241,7 @@ def test_full_repairs_can_edit_only_evolved_and_adapted_files(paper, tmp_path, m
             assert inputs["feedback"]["observation"]["id"] == f"{prefix}/full/{len(seen)}"
             if not seen:
                 assert "BATCH = 16" in files["train.py"]
-                if action == "ScientificChange":
-                    assert inputs["idea"]["hypothesis"] == "Reduce batch size to lower error"
+                assert inputs["idea"]["hypothesis"] == "Reduce offset"
                 path, before, after = "train.py", "BATCH = 16", "BATCH = 8"
                 if unrelated:
                     assert "unrelated.py" in parent["new_files"]
@@ -246,7 +261,7 @@ def test_full_repairs_can_edit_only_evolved_and_adapted_files(paper, tmp_path, m
             parent = inputs["parent"]
             text = next(f["content"] for f in parent["files"] if f["path"] == "train.py")
             return {
-                "action": action,
+                "action": "ScalingPatch",
                 "reason": "Adapt batch size for the full set",
                 "change_plan": {"changed_files": ["train.py"], "reason": "Batch size"},
                 "patch": {
@@ -255,8 +270,6 @@ def test_full_repairs_can_edit_only_evolved_and_adapted_files(paper, tmp_path, m
                                "reason": "Adjust batch size"}],
                     "description": "Full-set adaptation",
                 },
-                "revised_idea": {**inputs["idea"], "hypothesis": "Reduce batch size to lower error"}
-                if action == "ScientificChange" else None,
             }
         if role == "critic" and inputs["evidence"]["observation"]["id"] in {
             prefix + "/full/0", prefix + "/full/1",
@@ -276,10 +289,12 @@ def test_full_repairs_can_edit_only_evolved_and_adapted_files(paper, tmp_path, m
     assert state["outcome"] == "unsupported_contribution", state
     assert seen == ["train.py", "custom.py"]
     assert store.get("paper/successes")[-1] == prefix + "/full/2"
+    assert not any("/rescreen" in row["key"] for row in controller.budget.summary())
     assert verify_paper(store, controller.config)[0]["full_good"] == 4
     replay = audit._ReplayStore(tmp_path / "handoff", store)
     try:
-        assert action in {item["action"] for item in audit._handoffs(store, replay, controller.adapter)}
+        actions = {item["action"] for item in audit._handoffs(store, replay, controller.adapter)}
+        assert actions == {"ScalingPatch", "ReuseSnapshot"}
     finally:
         replay.close()
     repairs = [item for item in audit_parent_edits(store, controller.adapter)
@@ -460,6 +475,7 @@ def test_engineer_updates_hypothesis_with_code_through_both_phases_and_evolution
     assert seen == list(repairs)
     assert controller.trials[0]["idea"]["novelty_score"] == 5
     assert controller.trials[1]["idea"]["novelty_score"] is None
+    assert controller.trials[2]["parents"] == ["search/0/0/subset/0", "search/0/0/subset/1"]
     assert controller.best["idea"]["hypothesis"] == evolved_full
     assert verify_paper(store, controller.config)[0]["full_good"] == 4
     assert any(

@@ -17,6 +17,7 @@ from ..live.models import (
     ControlPlans,
     Draft,
     LimitationAssessment,
+    PaperLimitationAssessment,
     LiveMetaReview,
     LiveReview,
     Seeds,
@@ -333,6 +334,11 @@ class ResearchController(ResearchStages):
         cached = self.store.cached("live-agent/" + key, request)
         if cached:
             return schema.model_validate(AgentResult.model_validate(cached).payload)
+        if (key.startswith(("limitations/", "verify/", "seed/"))
+                and self.paper_mode and self.config.workflow.novelty_attempts is None):
+            # Rejections and contract corrections can consume the initial pool
+            # estimate. Protect closing work again before each new dispatch.
+            self.admit_block("dispatch/" + key, model_calls=1)
         for attempt in range(self.config.model_retries + 1):
             operation = f"model/{key}/{attempt}"
             prior = self.budget.reserve(operation, "model", request)
@@ -620,6 +626,10 @@ class ResearchController(ResearchStages):
                 if trial is None:
                     raise IntegrityError("Full-stage handoff requires a committed screened trial")
                 candidate, revised_idea, handoff_plan = self.research_handoff(key + "/full-handoff", trial)
+                if self.paper_mode:
+                    # Preserve the source-edit lineage and also record the
+                    # accepted subset trial, including any prior engineering.
+                    parents = (*parents, trial["id"])
                 if self.paper_mode and implementation_parent is not None and handoff_plan is not None:
                     # Both patches were applied to this lineage. The full-set
                     # engineer may repair either, never unrelated editable files.
@@ -631,17 +641,11 @@ class ResearchController(ResearchStages):
                     )
                 if revised_idea is not None:
                     if self.paper_mode:
-                        idea = revised_idea
-                    else:
-                        idea, _ = self.research_novelty(key + "/full-handoff/novelty", revised_idea)
-                    self.admit_block(key + "/full-handoff/rescreen",
-                                     model_calls=4 if self.paper_mode else 2, experiments=2)
+                        raise IntegrityError("Full-set coding must preserve the screened hypothesis")
+                    # Only general pilots allow a separate scientific proposal here.
+                    idea, _ = self.research_novelty(key + "/full-handoff/novelty", revised_idea)
+                    self.admit_block(key + "/full-handoff/rescreen", model_calls=2, experiments=2)
                     recheck = self.runner.execute(key + "/full-handoff/rescreen", candidate, "subset")
-                    if (self.paper_mode and recheck.status == "success"
-                            and not self.paper_screen(recheck.id, candidate, recheck, "full_handoff_rescreen")):
-                        rejected = CriticDecision(decision="Bad", reason="Specification violation on rescreen")
-                        self.record(recheck.id, idea, candidate, recheck, rejected, (trial["id"],))
-                        return None
                     comparison = self.comparison(recheck, self.baselines["subset"])
                     critique = self.ask(key + "/full-handoff/rescreen/critic", "critic", {
                         "idea": idea.model_dump(), "candidate": candidate.model_dump(),
@@ -653,8 +657,6 @@ class ResearchController(ResearchStages):
                     }, CriticDecision)
                     if not comparison["improved"]:
                         critique = CriticDecision(decision="Bad", reason="Scientific full-stage change failed renewed screening")
-                    elif self.paper_mode and critique.decision == "Engineer":
-                        critique = CriticDecision(decision="Bad", reason="No rescreen repairs allowed. " + critique.reason)
                     trial = self.record(recheck.id, idea, candidate, recheck, critique, (trial["id"],))
                     if critique.decision != "Good":
                         return None
@@ -1525,6 +1527,7 @@ class ResearchController(ResearchStages):
                     "control_review": "planner_and_executed_source",
                     "ablation_reference": "selected_full_observation",
                     "engineering": "hypothesis_and_code",
+                    "full_set_handoff": "scaling_only",
                     "search_repair_scope": "implementation_and_full_handoff",
                     "full_set_refinement": "single_engineer_result_comparison",
                     "assumptions": ["Initial count is configurable", "k=0 precedes four evolution rounds",
@@ -1546,6 +1549,9 @@ class ResearchController(ResearchStages):
             )
             limitations = None
             previous_findings = []
+            limitation_schema = (PaperLimitationAssessment
+                                 if self.paper_mode and self.config.workflow.novelty_attempts is None
+                                 else LimitationAssessment)
             for i in range(self.config.limitation_rounds):
                 history = {"prior_findings": list(previous_findings)} if self.paper_mode else {}
                 limitations = self.ask(
@@ -1560,7 +1566,7 @@ class ResearchController(ResearchStages):
                             "of the original method. Retain supported prior findings and resolve verifier feedback."}
                             if self.paper_mode else {}),
                     },
-                    LimitationAssessment,
+                    limitation_schema,
                 )
                 extracted = limitations.model_dump()
                 verification = {"task": self.adapter.context(), "assessment": extracted}
@@ -1572,7 +1578,7 @@ class ResearchController(ResearchStages):
                         "to guide novel improvements. Otherwise describe the missing limitations in reason."
                     ))
                 limitations = self.ask(
-                    f"verify/{i}", "verify_limitations", verification, LimitationAssessment,
+                    f"verify/{i}", "verify_limitations", verification, limitation_schema,
                 )
                 if self.paper_mode:
                     previous_findings.append({"extraction": extracted, "verification": limitations.model_dump()})

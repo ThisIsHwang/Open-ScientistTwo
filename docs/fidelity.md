@@ -7,32 +7,43 @@ boundaries, resource limits and failure handling require implementation choices.
 
 | Source | Default behavior | Scope and assumptions |
 | --- | --- | --- |
-| §3.1 and A.2 | Verify limitations for up to 16 rounds. Generate and rank seed hypotheses by novelty against two works each. | Six seeds by default, two initial candidates and four held in reserve. Generate public keywords with the hypothesis. The initial count and one regeneration per rejected seed are local choices. OpenAlex and Semantic Scholar replace Google Search. |
-| §3.2 and Table 1 | Reconstruct a subset baseline. Screen ideas there before full evaluation against the published target. Revise hypothesis and code together. | Up to two rounds of joint hypothesis and code refinement per candidate stage. Relative degradation constraints need an additional measured full reference. A different split or metric implementation limits any comparison with the paper. |
+| §3.1 and A.2 | Verify limitations for up to 16 rounds. Generate and rank seed hypotheses by novelty against two works each. | Six seeds by default, two initial candidates and four held in reserve. Generate public keywords with the hypothesis. The initial count and the rejection of a zero novelty score are local choices. Continue until the accepted pool is full or resources run out. OpenAlex and Semantic Scholar replace Google Search. |
+| §3.2 and Table 1 | Reconstruct a subset baseline. Screen ideas there before full evaluation against the published target. Scale the approved subset implementation directly. Engineers can revise hypothesis and code after evaluation. | Up to two rounds of joint hypothesis and code refinement per candidate stage. Relative degradation constraints need an additional measured full reference. A different split or metric implementation limits any comparison with the paper. |
 | §3.3 | Run the initial batch, then up to four rounds with one unused seed and one evolved idea. Stop at four successes. End an unsuccessful search before drafting. | The evolver sees prior eligible trials and diagnostics. Both seed and evolved ideas start from the reproduced subset implementation. Seed-only novelty scores do not transfer to revised hypotheses. |
 | §3.4 | Select among successful full results. Test component removal and allow one refinement. | At most six plans, following Appendix B’s five to six examples per paper. Each removal reuses the verified incumbent measurement. Require assessed, unconfounded positive removal evidence to support a contribution. |
-| §3.5 and A.2 | [PaperOrchestra](paperorchestra.md) drafts in ICLR 2025 format. Plotting follows the outline. Literature discovery precedes section writing. | Up to three internal editing rounds on the initial draft. Later review responses go directly to the enhancer. Allow one integrity correction before the next review. GPT image generation and isolated Matplotlib replace provider-specific rendering. Local reference examples and style guides require prepared assets. |
+| §3.5 and A.2 | [PaperOrchestra](paperorchestra.md) drafts in ICLR 2025 format. After the outline, the literature and plotting agents feed the section writer in parallel. | Up to three complete write-up attempts for recoverable generation errors, each with up to three internal editing rounds. Later review responses go directly to the enhancer. Allow one integrity correction before the next review. GPT image generation and isolated Matplotlib replace provider-specific rendering. Local reference examples and style guides require prepared assets. |
 | §§3.5–3.6 | [ScholarPeer](scholarpeer.md) review, rebuttal, supplemental work, enhancement and meta-review. Stop at score 8. Allow one method refinement. | Table 5 shows round zero and two subsequent feedback cycles. External manuscript evaluation is separately authorized. |
 | §4.2 and Appendix B | Re-execute reported observations after freeze. Screen experimental code, use a separate reviewer for retrieved references and inspect implementation alignment in a coding workspace. Preserve controller measurements. | Ten repeated table reads belong to the AutoSOTA comparison. Ordinary runs compute change directly from full measurements versus the published score. A zero denominator yields no percentage. |
 | A.2 | Codex max for every research role. Scope tool access by role and record approved artifacts. | This replaces Gemini and Claude Code. Image receipts identify the Codex image tool. The underlying image model is not attested by the CLI. |
 
 ## Operational differences
 
-The default index lookup and figure generation overlap. Model calls, including
-literature synthesis, remain serialized for deterministic accounting. The
-[upstream example driver](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/paper_writer_with_plotting.py#L64-L68)
-can restart a failed write-up three times in total. This controller records failed
-attempts and preserves completed calls for resume. It does not blindly resubmit
-uncertain model requests. Review requests for runs beyond the adapter's declared
-operations are reported as unsupported.
+The [upstream driver](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/paper_writer_with_plotting.py#L114-L158)
+starts the literature and plotting agents together. The default controller
+does the same, including the Introduction and Related Work synthesis. A single
+dispatch thread owns Codex requests, image attachments and the shared budget.
+Up to ten OpenAlex workers pool candidates before sequential Semantic Scholar
+verification. The pinned example passes three search workers to its Google
+agent. This implementation follows [the ten-worker experiment in Appendix C](https://arxiv.org/html/2604.05018v2#A3).
+Up to five figure workers run each figure's own critic loop. Index requests
+obey provider limits. Google-specific SDK retries and the timing
+of concurrent network calls are provider details.
+
+The [three-attempt limit](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/paper_writer_with_plotting.py#L64-L68)
+includes the first draft. Only confirmed generation errors and TeX compilation
+errors qualify for [a fresh attempt](paperorchestra.md#write-up-attempts).
+The original driver catches all ordinary exceptions. Here, an unknown charge,
+missing evidence, authorization failure or exhausted budget stops the run.
+The controller records failed attempts and preserves completed calls for resume.
+Experiments outside the adapter's declared operations are recorded as unsupported.
 
 ## Execution boundaries
 
 Run budgets, source and artifact digests, isolated workers, immutable evaluation
 protocols, permission gates and a protected final split are implementation
-controls. A failed or uncertain dispatch can stop a campaign. A successful
-tool receipt establishes use of the tool, not scientific validity. Numerical
-improvement is not proof of significance, novelty or external acceptance.
+controls. A failed or uncertain dispatch can stop a campaign. A tool receipt establishes
+use of the tool. Scientific validity, statistical significance, novelty and
+external acceptance require separate evaluation.
 
 The [CPU example](../README.md#offline-cpu-example), pilot fixtures, provider
 tests and benchmark preparation utilities are separate diagnostics.

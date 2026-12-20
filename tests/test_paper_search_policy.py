@@ -3,7 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
-from scientisttwo.live.models import DevelopmentSpec, Observation
+from scientisttwo.live.models import DevelopmentSpec, LiveSpec, Observation
 from scientisttwo.research import audit
 from scientisttwo.research.contracts import SeedProposal, SelectionReview
 from scientisttwo.research.paper_audit import verify_paper
@@ -12,8 +12,11 @@ from test_research_workflow import with_offset
 from test_scientisttwo_v1 import make
 
 
-def test_seed_query_is_public_scoped_and_bound_to_the_frozen_lookup(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_seed_query_is_public_scoped_and_bound_to_the_frozen_lookup(tmp_path, legacy):
     controller, store, roles = make(tmp_path, reject=True)
+    if legacy:
+        controller.config.workflow.novelty_attempts = 2
     respond = controller.backend.responder
     searches = []
 
@@ -21,6 +24,7 @@ def test_seed_query_is_public_scoped_and_bound_to_the_frozen_lookup(tmp_path):
         value = respond(role, inputs)
         if role in {"initial_idea", "additional_idea"}:
             assert "public_query" in inputs["objective"]
+            assert ("rejection_history" in inputs) is not legacy
             assert all("public_query" not in idea for idea in inputs["existing_ideas"])
             value["public_query"] = f"synthetic offset tests, method-{inputs['index']}"
         if role == "novelty_checker":
@@ -107,8 +111,10 @@ def test_seed_coverage_is_not_novelty_and_duplicates_get_feedback(tmp_path):
         store.close()
 
 
-def test_zero_novelty_stops_before_experimentation_when_retries_exhausted(tmp_path):
+def test_legacy_zero_novelty_obeys_frozen_attempt_limit(tmp_path):
     controller, store, roles = make(tmp_path)
+    controller.config.workflow.novelty_attempts = 2
+    assert LiveSpec.model_validate_json(controller.config.model_dump_json()) == controller.config
     respond = controller.backend.responder
 
     def scripted(role, inputs):
@@ -125,6 +131,95 @@ def test_zero_novelty_stops_before_experimentation_when_retries_exhausted(tmp_pa
         assert "No distinction" in state["reason"]
         assert roles.count("novelty_checker") == controller.config.workflow.novelty_attempts
         assert "baseline_plan" not in roles and "implement" not in roles
+    finally:
+        store.close()
+
+
+def test_pool_retries_until_complete_and_audits_all_rejections(tmp_path):
+    controller, store, roles = make(tmp_path, reject=True)
+    respond = controller.backend.responder
+    limitations = [f"Actionable finding {i}" for i in range(19)]
+
+    def scripted(role, inputs):
+        result = respond(role, inputs)
+        if role in {"limitations", "verify_limitations"}:
+            if role == "verify_limitations":
+                assert inputs["assessment"]["limitations"] == limitations
+            result["limitations"] = limitations
+        if role in {"initial_idea", "additional_idea"}:
+            assert inputs["limitations"]["limitations"] == limitations
+            index, attempt = inputs["index"], inputs["attempt"]
+            history = inputs["rejection_history"]
+            assert len(history) == (11 if index else attempt)
+            if index == 0:
+                if attempt >= 2:
+                    assert "No novelty (0/10)" in history[0]["feedback"]
+                    assert "already rejected" in history[1]["feedback"]
+                    result["hypothesis"] = f"Revised mechanism {attempt}"
+                if attempt == 1:
+                    result["hypothesis"] = "  SYNTHETIC offset mechanism 0 "
+                if attempt > 2:
+                    assert history[-1]["feedback"] == f"Improve mechanism {attempt - 1}"
+        if role == "novelty_checker" and not inputs["other_seeds"]:
+            mechanism = inputs["idea"]["hypothesis"]
+            if mechanism == "Synthetic offset mechanism 0":
+                result.update(score=0, feedback="No distinction")
+            elif mechanism != "Revised mechanism 11":
+                result.update(seed_decision="Regenerate", feedback="Improve mechanism " + mechanism.split()[-1])
+        return result
+
+    controller.backend.responder = scripted
+    try:
+        assert controller.config.workflow.novelty_attempts is None
+        assert controller.run()["outcome"] == "no_successful_idea"
+        assert roles.count("initial_idea") == 1
+        assert roles.count("additional_idea") == 16
+        assert roles.count("novelty_checker") == 16
+        assert not store.get("novelty/seed/0/1/novelty")
+        assert verify_paper(store, controller.config)
+        store.set("paper/rejected/seed/0/10", store.get("paper/rejected/seed/0/9"))
+        with pytest.raises(IntegrityError, match="wrong seed rejection"):
+            verify_paper(store, controller.config)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("resource", ["calls", "tokens", "deadline"])
+def test_seed_retries_keep_the_campaign_and_closing_budgets(tmp_path, resource):
+    controller, store, roles = make(tmp_path)
+    invoke = controller.backend.invoke
+    closing = controller.closing_calls()
+    estimate = controller.config.workflow.estimated_tokens_per_call
+    controller.config.max_calls = closing + 14  # two limitation calls and six attempts
+    controller.config.token_stop_threshold = (closing + 12) * estimate
+
+    def scripted(role, inputs, schema):
+        result = invoke(role, inputs, schema)
+        if role in {"initial_idea", "additional_idea"}:
+            result.payload["hypothesis"] += f" attempt {inputs['attempt']}"
+        if role == "novelty_checker":
+            n = roles.count(role)
+            if n < 6:
+                result.payload.update(score=0, feedback="No distinction")
+            if n == 3 and resource == "tokens":
+                result.usage["input_tokens"] = 12 * estimate
+            if n == 3 and resource == "deadline":
+                store.set("live_deadline", 0)
+        return result
+
+    controller.backend.invoke = scripted
+    try:
+        state = controller.run()
+        assert state["outcome"] == "budget_exhausted"
+        assert roles.count("novelty_checker") == (6 if resource == "calls" else 3)
+        if resource == "calls":
+            assert "seed/1/0/generate" in state["reason"]
+            assert len(roles) == controller.config.max_calls - closing
+        elif resource == "tokens":
+            assert "reserved closing work" in state["reason"]
+        else:
+            assert "wall-clock" in state["reason"]
+        assert "baseline_coder" not in roles and "implement" not in roles
     finally:
         store.close()
 
@@ -170,26 +265,26 @@ def test_engineering_exhaustion_is_bad_and_evolver_gets_bounded_logs(tmp_path, m
         store.close()
 
 
-def test_changed_handoff_must_pass_specification_screen_before_full_run(tmp_path):
+def test_scaling_patch_cannot_touch_files_outside_declared_scaling_paths(tmp_path):
     controller, store, roles = make(tmp_path, reject=True)
-    controller.backend.handoff = "scientific"
+    controller.backend.handoff = "scaling"
     respond = controller.backend.responder
 
     def scripted(role, inputs):
         result = respond(role, inputs)
         if role == "critic" and roles.count("critic") == 1:
             result["decision"] = "Good"
-        if role == "paper_rules" and inputs["purpose"] == "full_handoff_rescreen":
-            result["supported"] = False
+        if role == "full_set_coder":
+            assert inputs["scaling_paths"] == []
+            result.pop("revised_idea", None)
         return result
 
     controller.backend.responder = scripted
     try:
-        assert controller.run()["outcome"] == "no_successful_idea"
-        key = "search/0/0/full-handoff/rescreen"
-        assert not store.json(store.get("paper/rules/" + key))["decision"]["supported"]
-        recheck = next(t for t in controller.trials if t["id"] == key)
-        assert recheck["decision"]["decision"] == "Bad"
+        state = controller.run()
+        assert state["outcome"] == "invalid_agent_output", state
+        assert "Scaling edits exceed task-declared scaling paths" in state["reason"]
+        assert not store.get("full-handoff/search/0/0/full-handoff")
         assert not any(t["result"]["phase"] == "full" for t in controller.trials)
     finally:
         store.close()

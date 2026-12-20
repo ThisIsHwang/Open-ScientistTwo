@@ -26,11 +26,11 @@ from ...models import Record
 from ...research.manuscript import PUBLISHED_TARGET, ManuscriptRecord, RenderedManuscript
 from ...store import IntegrityError, canonical, digest, file_digest
 from .evidence import PUBLISHED_COMPARISON_INSTRUCTION, export_evidence_bundle, verify_evidence_bundle
-from .pdf_tools import ContainerPdfTools
+from .pdf_tools import ContainerPdfTools, PdfCompilationError
 from .writer_context import build_writer_context, writing_scope_instruction
 from .runtime import (
     ModelResponse, RuntimeConfig, SOURCE_HASHES, UPSTREAM_REVISION,
-    run_paperorchestra, verify_upstream,
+    WriteupFailure, run_paperorchestra, verify_upstream,
 )
 
 
@@ -223,6 +223,8 @@ class BudgetedPdfTools:
                 raise AmbiguousCall("PDF operation outcome is unknown; refusing duplicate execution: " + key)
             saved = store.json(prior["result_ref"])
             if prior["status"] != "success":
+                if saved.get("compilation_failure") is True:
+                    raise PdfCompilationError(saved["error"])
                 raise AgentOutputError("Prior PaperOrchestra PDF operation failed: " + saved["error"])
             for ref in saved["outputs"].values():
                 store.read(ref)
@@ -258,7 +260,8 @@ class BudgetedPdfTools:
                          "worker_sha256": file_digest(worker)}
                 budget.finish(key, "success", saved, time.monotonic() - started)
             except Exception as error:
-                budget.finish(key, "failed", {"request": request, "error": str(error)},
+                budget.finish(key, "failed", {"request": request, "error": str(error),
+                              "compilation_failure": isinstance(error, PdfCompilationError)},
                               time.monotonic() - started)
                 raise
         self.receipts.append({"operation_key": key, **saved})
@@ -340,6 +343,8 @@ class ControllerTransport:
         self.index, self.refined, self.error = 0, False, None
         self.previous_latex = previous_latex
         self.literature_plan = None
+        self.before_dispatch = None
+        self.parallel_synthesis = False
         self.writer_context = build_writer_context(controller.store, ledger)
         self.writing_scope = getattr(controller.config.workflow, "paperorchestra_writing_scope", "upstream")
         self.scope_instruction = writing_scope_instruction(self.writing_scope)
@@ -355,11 +360,20 @@ class ControllerTransport:
         key = f"{self.key}/upstream/{self.index:04d}"
         store = self.controller.store
         try:
+            if self.before_dispatch is not None:
+                self.before_dispatch()
             if request.model_name != self.controller.config.model:
                 raise IntegrityError("PaperOrchestra requested a different controller model")
             if self.index == 1 and self.literature_plan:
                 from .literature import replay_outline
                 return replay_outline(store, key, request, self.literature_plan, self.synthetic)
+            if self.parallel_synthesis or (request.role == "literature_review"
+                    and self.literature_plan and self.literature_plan.get("synthesis")):
+                key = f"{self.key}/upstream/literature"
+                if not self.parallel_synthesis:
+                    from .literature import replay_synthesis
+                    return replay_synthesis(store, key, request, self.literature_plan,
+                                            self.synthetic, self.ledger)
             media, images, total_bytes = [], [], 0
             if len(request.media) > 16:
                 raise IntegrityError("Too many writer media attachments")
@@ -536,6 +550,45 @@ def _seal_attempt(store, output):
                           "paperorchestra_controller_attempt")
 
 
+def failed_writer_receipts(store, key):
+    """A discarded initial draft can still contain paid diagram and code-generation calls."""
+    records = []
+    probes = "paperorchestra/" + key + "/pdf/"
+    for row in store.db.execute(
+            "SELECT * FROM live_operations WHERE substr(key,1,?)=?", (len(probes), probes)):
+        if row["status"] == "running" or not row["result_ref"]:
+            raise AmbiguousCall("Unconfirmed writer PDF probe cannot authorize a fresh attempt")
+        saved = store.json(row["result_ref"])
+        if (digest(canonical(saved["request"])) != row["request_hash"]
+                or row["status"] != "success" and saved.get("compilation_failure") is not True):
+            raise IntegrityError("Unverified PDF probe cannot authorize a fresh attempt")
+    prefix = "model/" + key + "/"
+    for row in store.db.execute(
+            "SELECT * FROM live_operations WHERE substr(key,1,?)=? ORDER BY key", (len(prefix), prefix)):
+        if row["status"] == "running" or not row["result_ref"]:
+            raise AmbiguousCall("Unknown writer completion cannot authorize a fresh attempt")
+        name = row["key"].removeprefix("model/").removesuffix("/0")
+        request_ref = store.get("request/" + name)
+        inventory_ref = store.get("paperorchestra-evidence-inventory/" + name)
+        if row["status"] != "success" or not request_ref or not inventory_ref:
+            raise IntegrityError("Unconfirmed writer operation cannot authorize a fresh attempt")
+        request, proof = store.json(request_ref), store.json(inventory_ref)
+        sent = request["inputs"]
+        if (row["request_hash"] != digest(canonical(request))
+                or store.cached("live-agent/" + name, request) != store.json(row["result_ref"])
+                or request["role"] != "paperorchestra_model"
+                or sent.get("upstream_role") != proof["upstream_role"]
+                or sent.get("paper_draft_enhancement", False) is not False
+                or sent.get("paper_diagram_generation", False) is not (proof["upstream_role"] == "diagram_render")
+                or digest(sent["prompt"].encode()) != proof["upstream_prompt_sha256"]):
+            raise IntegrityError("Discarded writer call differs from its committed receipt")
+        records.append({"key": name, "request_ref": request_ref, "inventory_ref": inventory_ref,
+                        "response_ref": row["result_ref"]})
+    if not records:
+        raise IntegrityError("A fresh draft requires a confirmed writer completion")
+    return records
+
+
 def verify_writer_tool_routes(store):
     """Determine paper tool requirements from sealed writer logs, independent of request flags."""
     from ...research.paper_tools import ENHANCERS
@@ -543,6 +596,13 @@ def verify_writer_tool_routes(store):
     from .runtime import _parse_refinement
 
     keys = set()
+    failed = "paperorchestra/writeup-failure/"
+    for row in store.db.execute("SELECT key, output_ref FROM calls WHERE key LIKE ?", (failed + "%",)):
+        key = row["key"].removeprefix(failed)
+        calls = failed_writer_receipts(store, key)
+        if calls != store.json(row["output_ref"])["calls"]:
+            raise IntegrityError("Discarded writer receipts changed")
+        keys.update(item["key"] for item in calls)
     prefix = "paperorchestra/controller/"
     for row in store.db.execute("SELECT key, output_ref FROM calls WHERE key LIKE ?", (prefix + "%",)):
         key = row["key"].removeprefix(prefix)
@@ -564,13 +624,30 @@ def verify_writer_tool_routes(store):
                 raise IntegrityError("PaperOrchestra revision source or feedback changed")
         direct = revision and report["revision"]["mode"] == "scientisttwo_draft_enhancer"
         enhanced, figure_context = False, None
+        summary = report.get("literature") or {}
+        proof = summary.get("parallel_synthesis")
+        if proof:
+            plan = store.get("paperorchestra-literature/" + key)
+            if (revision or not plan or store.json(plan).get("synthesis") != proof
+                    or proof["ledger_sha256"] != digest(canonical(store.json(manifest["ledger_ref"])))
+                    or proof["summary_sha256"] != digest(canonical(
+                        {k: v for k, v in summary.items() if k != "parallel_synthesis"}))):
+                raise IntegrityError("Parallel literature evidence or summary changed")
+        synthesis_count = 0
         for index in range(1, report["model_calls"] + 1):
             name = f"{key}/upstream/{index:04d}"
             member = files.get(f"model_calls/{index:03d}.json")
-            ref = store.get("request/" + name)
-            if not member or not ref:
+            if not member:
                 raise IntegrityError("Missing PaperOrchestra model log or request")
             record = store.json(member["ref"])
+            if proof and record["role"] == "literature_review":
+                synthesis_count += 1
+                name = f"{key}/upstream/literature"
+                if store.json(proof["call_ref"]) != dict(record, index=1):
+                    raise IntegrityError("Parallel literature model log changed")
+            ref = store.get("request/" + name)
+            if not ref:
+                raise IntegrityError("Missing PaperOrchestra model log or request")
             request = store.json(ref)
             result = store.cached("live-agent/" + name, request)
             role, sent = record["role"], request["inputs"]
@@ -598,6 +675,8 @@ def verify_writer_tool_routes(store):
                     raise IntegrityError("Figure revision lacks the reviewed manuscript or feedback")
             enhanced |= enhance
             keys.add(name)
+        if proof and synthesis_count != 1:
+            raise IntegrityError("Missing or duplicate parallel literature response")
         if revision and not enhanced:
             raise IntegrityError("PaperOrchestra revision is missing its Draft Enhancer call")
     return keys
@@ -703,10 +782,15 @@ def _run_official(controller, key, inputs, ledger, identity, pdf_tools, previous
     runtime_ref = store.put_json(report, "paperorchestra_controller_runtime")
     store.set("paperorchestra-attempt/" + key + f"/{number:04d}", runtime_ref)
     if result.status != "success":
+        initial_draft = previous_latex is None and getattr(controller, "paper_mode", False)
         if transport.error is not None:
             raise transport.error
         if pdf.error is not None:
+            if initial_draft and isinstance(pdf.error, PdfCompilationError):
+                raise WriteupFailure(str(pdf.error)) from pdf.error
             raise pdf.error
+        if initial_draft and report.get("generation_failure"):
+            raise WriteupFailure(str(result.error))
         raise AgentOutputError("PaperOrchestra writing failed: " + str(result.error))
     latex = result.final_tex.read_text()
     if previous_latex is not None and (latex == previous_latex or

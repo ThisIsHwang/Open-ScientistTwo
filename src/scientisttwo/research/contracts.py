@@ -27,12 +27,13 @@ class RepeatHandoff(Record):
                 and self.command == parent["command"] and self.seeds == seeds)
 
 
-class FullSetHandoff(Record):
-    action: Literal["ReuseSnapshot", "ScalingPatch", "ScientificChange"]
+class PaperScalingHandoff(Record):
+    """Scale the screened implementation while preserving its scientific hypothesis."""
+
+    action: Literal["ReuseSnapshot", "ScalingPatch"]
     reason: str = Field(min_length=1)
     patch: ParentPatch | None = None
     change_plan: ParentChangePlan | None = None
-    revised_idea: Hypothesis | None = None
 
     @model_validator(mode="after")
     def coherent(self):
@@ -41,6 +42,16 @@ class FullSetHandoff(Record):
                 raise ValueError("ReuseSnapshot cannot contain source edits")
         elif self.patch is None or self.change_plan is None:
             raise ValueError("Source changes require a bound patch and declared scope")
+        return self
+
+
+class FullSetHandoff(PaperScalingHandoff):
+    # General pilots also support a newly screened method at this boundary.
+    action: Literal["ReuseSnapshot", "ScalingPatch", "ScientificChange"]
+    revised_idea: Hypothesis | None = None
+
+    @model_validator(mode="after")
+    def scientific_change(self):
         if (self.action == "ScientificChange") != (self.revised_idea is not None):
             raise ValueError("Scientific changes require a revised hypothesis, and other handoffs cannot change it")
         return self
@@ -88,6 +99,7 @@ class ResultComparison(CriticDecision):
 
 
 class PaperFullSetHandoff(FullSetHandoff):
+    # Historical paper records used this schema. Only offline replay still needs it.
     revised_idea: UnscoredHypothesis | None = None
 
 

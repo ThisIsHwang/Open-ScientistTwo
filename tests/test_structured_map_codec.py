@@ -12,7 +12,7 @@ from scientisttwo.backends import (
     strict_json_loads, structured_schema, STRUCTURED_WIRE_CONTRACT_KEY,
 )
 from scientisttwo.live.models import (
-    Candidate, ControlPlans, Draft, Hypothesis, LimitationAssessment, LiveMetaReview,
+    Candidate, ControlPlans, Draft, Hypothesis, LimitationAssessment, PaperLimitationAssessment, LiveMetaReview,
     LiveReview, Revision, Seeds, SourceFile,
 )
 from scientisttwo.live.parent_edits import MethodChange, ParentPatch
@@ -21,7 +21,7 @@ from scientisttwo.models import CriticDecision, Record, Refinement
 from scientisttwo.research.contracts import (
     AblationDesigns, BaselinePlan, ControlReview, FullSetHandoff, MethodDisposition,
     SelectionReview, SupplementaryDesigns, PaperSupplementaryDesigns, RepeatHandoff,
-    FullSetEngineering, ResultComparison, SeedProposal,
+    FullSetEngineering, PaperScalingHandoff, ResultComparison, SeedProposal,
 )
 from scientisttwo.research.controller import PROMPTS
 from scientisttwo.research.literature import NoveltyAssessment, SeedNoveltyAssessment
@@ -42,7 +42,8 @@ ROLE_SCHEMAS = {
     "paper_rules": [Finding], "paper_attribution": [Attribution],
     "paper_references": [ReferenceFinding], "paper_alignment": [Finding], "paper_meta": [MetaVerdict], "paper_tables": [TableReading],
     **{"peer_" + k: [v] for k, v in PEER_SCHEMAS.items()},
-    "limitations": [LimitationAssessment], "verify_limitations": [LimitationAssessment],
+    "limitations": [LimitationAssessment, PaperLimitationAssessment],
+    "verify_limitations": [LimitationAssessment, PaperLimitationAssessment],
     "seeds": [Seeds], "implement": [Candidate, ParentPatch], "critic": [CriticDecision],
     "engineer": [Candidate, ParentPatch], "evolve": [MethodChange], "refine": [MethodChange],
     "ablations": [ControlPlans], "ablation_critic": [Refinement], "draft": [Draft],
@@ -50,7 +51,7 @@ ROLE_SCHEMAS = {
     "initial_idea": [Hypothesis, SeedProposal], "additional_idea": [Hypothesis, SeedProposal],
     "novelty_checker": [NoveltyAssessment, SeedNoveltyAssessment], "baseline_plan": [BaselinePlan],
     "baseline_coder": [Candidate], "baseline_engineer": [Candidate],
-    "full_set_coder": [FullSetHandoff], "selection_review": [SelectionReview],
+    "full_set_coder": [FullSetHandoff, PaperScalingHandoff], "selection_review": [SelectionReview],
     "full_set_engineer": [FullSetEngineering], "result_comparison": [ResultComparison],
     "ablation_planner": [AblationDesigns], "ablation_coder": [ParentPatch],
     "control_reviewer": [ControlReview], "method_disposition": [MethodDisposition],

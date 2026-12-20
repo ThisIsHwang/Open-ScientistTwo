@@ -173,6 +173,14 @@ class _Abort(BaseException):
     """Cross upstream broad Exception handlers without permitting silent fallback."""
 
 
+class WriteupFailure(ValueError):
+    """A completed generation failed and the initial writer may start a fresh draft."""
+
+
+class _OutputAbort(_Abort):
+    """A malformed, committed model response. Other aborts must never open another attempt."""
+
+
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -393,13 +401,16 @@ class _Runtime:
             record.update(observed_tokens=response.observed_tokens,
                           response_model_name=response.model_name, raw_response=response.raw_text)
             self.remaining()
-            parsed = parser(response.raw_text)
-            if parsed is None:
-                raise ValueError("Upstream model output did not parse")
-            record["status"] = "completed"
-            _write_json(log, record)
             if self.observed_tokens > self.config.max_tokens:
                 raise _Abort("PaperOrchestra observed-token threshold crossed; no further calls allowed")
+            try:
+                parsed = parser(response.raw_text)
+                if parsed is None:
+                    raise ValueError("Upstream model output did not parse")
+            except (ValueError, TypeError, KeyError, AttributeError) as error:
+                raise WriteupFailure(str(error)) from error
+            record["status"] = "completed"
+            _write_json(log, record)
             return {"raw_response": response.raw_text, "parsed_response": parsed}
         except _Abort as error:
             record.update(status="stopped", error=str(error))
@@ -408,7 +419,8 @@ class _Runtime:
         except Exception as error:
             record.update(status="failed", error=f"{type(error).__name__}: {error}")
             _write_json(log, record)
-            raise _Abort("PaperOrchestra model call failed: " + record["error"]) from error
+            abort = _OutputAbort if isinstance(error, WriteupFailure) else _Abort
+            raise abort("PaperOrchestra model call failed: " + record["error"]) from error
 
     def compile(self, work_dir, output_pdf, tex_name):
         work, target = self.owned_path(work_dir), self.owned_path(output_pdf)
@@ -650,7 +662,7 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
                                if literature_plan else "Frozen evidence-backed literature replaces HybridLiteratureAgent retrieval."),
                               "Model calls use an explicit bounded transport instead of upstream SDKs.",
                               "PDF compilation, extraction and rendering use an isolated adapter.",
-                              "Official agent methods run once; upstream whole-paper retry loop is bypassed.",
+                              "This runtime records one attempt. The paper controller owns whole-draft retries.",
                               "Strict JSON/LaTeX parsing rejects malformed responses without hidden retries.",
                               f"Content reflections={config.max_reflections}; review ensemble={config.review_ensemble}."],
               "stages": [], "error": None}
@@ -748,7 +760,7 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
             raw_tex.write_bytes(initial_bytes)
             report["stages"].append("authoritative_parent_manuscript")
         if not raw_tex.is_file():
-            raise _Abort("Official section writer did not produce a draft")
+            raise _OutputAbort("Official section writer did not produce a draft")
         refinement = output / "content_refinement_workdir"
         shutil.copytree(writeup, refinement)
         runtime.phase = "content_refinement"
@@ -813,6 +825,7 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
         report["outputs"] = {p.name: _sha(p.read_bytes()) for p in [final_tex, final_pdf]}
     except (_Abort, Exception) as error:
         report.update(status="failed", error=f"{type(error).__name__}: {error}")
+        report["generation_failure"] = isinstance(error, (WriteupFailure, _OutputAbort))
         if "revision" in report:
             report["revision"]["status"] = "failed"
         final_tex = final_pdf = None

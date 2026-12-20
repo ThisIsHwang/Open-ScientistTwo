@@ -24,6 +24,10 @@ class PdfToolsError(RuntimeError):
     """An isolated PDF operation failed or violated its artifact contract."""
 
 
+class PdfCompilationError(PdfToolsError):
+    """Worker-confirmed rejection of generated TeX or BibTeX."""
+
+
 def _sha(path):
     value = hashlib.sha256()
     with Path(path).open("rb") as stream:
@@ -247,6 +251,8 @@ class ContainerPdfTools:
                     raise PdfToolsError("PDF operation timed out; owned container cleanup requested")
                 if result.limit_exceeded:
                     raise PdfToolsError("PDF output resource limit exceeded")
+                if kind == "compile" and result.code == 65 and result.stderr.startswith("CompilationFailure:"):
+                    raise PdfCompilationError("PDF compilation failed: " + result.stderr[-4000:])
                 if result.code:
                     raise PdfToolsError("PDF container operation failed: " + result.stderr[-4000:])
                 actual = self._manifest(outputs)

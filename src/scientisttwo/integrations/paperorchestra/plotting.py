@@ -3,15 +3,20 @@ from __future__ import annotations
 
 import ast
 import base64
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from copy import copy
 import json
 from pathlib import Path
+from queue import SimpleQueue
 import re
+from threading import Lock, local
+import time
 from types import ModuleType
 
 from ...process import run_process
 from ...research import diagram
 from ...store import IntegrityError, canonical, digest, file_digest
-from .runtime import SOURCE_HASHES, _Abort, _parse_json, _write_json
+from .runtime import SOURCE_HASHES, WriteupFailure, _Abort, _OutputAbort, _parse_json, _write_json
 
 
 # No mounts, network, credentials or host Python execution. Transport the figure over stdout.
@@ -92,7 +97,7 @@ def plans_for(outline, *, required=True):
     if not plans and not required:
         return []
     if not isinstance(plans, list) or not plans:
-        raise ValueError("Missing live PaperOrchestra plotting plan")
+        raise WriteupFailure("Missing live PaperOrchestra plotting plan")
     identifiers = set()
     for plan in plans:
         if (not isinstance(plan, dict)
@@ -104,7 +109,7 @@ def plans_for(outline, *, required=True):
                 or not isinstance(plan.get("aspect_ratio", "16:9"), str)
                 or not all(isinstance(plan.get(k), str) and plan[k].strip()
                            for k in ("title", "objective"))):
-            raise ValueError("Invalid or duplicate PaperOrchestra figure plan")
+            raise WriteupFailure("Invalid or duplicate PaperOrchestra figure plan")
         identifiers.add(plan["figure_id"].casefold())
     return plans
 
@@ -112,12 +117,17 @@ def plans_for(outline, *, required=True):
 def controller_plotting(controller, previous=None):
     config = controller.config
     workflow = config.workflow
+    # Compute on the controller thread. Plot workers never access its SQLite budget.
+    deadline = time.monotonic() + controller.budget.remaining()
 
     def render(program, remaining):
+        remaining = min(remaining, deadline - time.monotonic())
+        if remaining <= 0:
+            raise _Abort("Campaign wall-clock budget exhausted")
         return render_plot(program, runtime=config.native.runtime, context=config.native.context,
             image=workflow.paperorchestra_plot_image or workflow.compiler_image,
             system_python=not workflow.paperorchestra_plot_image,
-            timeout=min(remaining, controller.budget.remaining()))
+            timeout=remaining)
 
     return Plotting(render=render,
         image=lambda sha: diagram.load(controller.store.root / "model-ledger", sha),
@@ -206,7 +216,7 @@ class Plotting:
             result_parsing_func=_parse_json if structured else lambda text: text.strip(),
         )["parsed_response"]
         if not value:
-            raise _Abort("Missing response for " + role)
+            raise _OutputAbort("Missing response for " + role)
         return value
 
     def prompt(self, task_name, role):
@@ -229,7 +239,7 @@ class Plotting:
                         + "\nCandidate pool\n" + json.dumps(data, ensure_ascii=False)
                         + "\nReturn the ten best IDs in " + key, structured=True)[key]
         if len(ids) > 10 or len(set(ids)) != len(ids) or not set(ids) <= items.keys():
-            raise _Abort("Unknown or duplicate PaperBanana example")
+            raise _OutputAbort("Unknown or duplicate PaperBanana example")
         self.record["references"] = ids
         return [items[i] for i in ids]
 
@@ -243,8 +253,7 @@ class Plotting:
                     or f.stat().st_size > diagram.MAX_IMAGE):
                 raise _Abort("Invalid reference image")
             target = self.runtime.output / "media" / (file_digest(f) + f.suffix.lower())
-            target.parent.mkdir(exist_ok=True)
-            target.write_bytes(f.read_bytes())
+            self._stage_media(target, f.read_bytes())
             images.append(target)
         return self.call("figure_plan", self.prompt(task_name, "PLANNER") + "\nReference examples\n"
                          + json.dumps(examples, ensure_ascii=False) + "\nTarget\n" + raw_content
@@ -292,14 +301,22 @@ class Plotting:
         self.record["renders"].append(info)
         return base64.b64encode(raw).decode()
 
+    def _stage_media(self, path, raw):
+        # Distinct workers can select an identical reference or render the same PNG.
+        with self.media_lock:
+            path.parent.mkdir(exist_ok=True)
+            if not path.exists():
+                path.write_bytes(raw)
+            if file_digest(path) != digest(raw) or path.stem != digest(raw):
+                raise IntegrityError("PaperBanana media changed before dispatch")
+
     def media(self, encoded):
         if not encoded:
             return []
         raw = base64.b64decode(encoded, validate=True)
         diagram.check_png(raw)
         f = self.runtime.output / "media" / (digest(raw) + ".png")
-        f.parent.mkdir(exist_ok=True)
-        f.write_bytes(raw)
+        self._stage_media(f, raw)
         return [f]
 
     def critique_and_revise_figure(self, task_name, raw_content, description,
@@ -316,8 +333,10 @@ class Plotting:
             if not suggestions or not revision:
                 raise ValueError
             return (figure_desc if revision == "No changes needed." else revision), suggestions
+        except (ValueError, AttributeError, KeyError, TypeError) as exc:
+            raise _OutputAbort("Invalid figure critique") from exc
         except Exception as exc:
-            raise _Abort("Invalid figure critique") from exc
+            raise _Abort("Figure critique service failed") from exc
 
     def generate_figure_caption(self, task_name, raw_content, description,
                                 figure_desc, base64_image, **kwargs):
@@ -339,29 +358,89 @@ class Plotting:
         self.prompts = prompts(runtime.root)
         if self.references and reference_hash(self.references) != self.reference_sha256:
             raise IntegrityError("PaperBanana reference pool changed")
+        self.media_lock = Lock()
+        workers = local()
         helpers = ModuleType("utils.paper_banana_utils")
         for name in ("retrieve_few_shot_examples", "predict_figure_content",
                      "style_figure_content", "generate_figure_visuals",
                      "critique_and_revise_figure", "generate_figure_caption"):
-            setattr(helpers, name, getattr(self, name))
+            def invoke(*args, method=name, **kwargs):
+                return getattr(workers.current, method)(*args, **kwargs)
+            setattr(helpers, name, invoke)
         runtime.modules[helpers.__name__] = helpers
         agent = runtime.load("methods.agents.plotting_agent")
         figures, items = writeup / "figures", []
         phase = runtime.phase
-        for plan in plans:
-            self.record = {"references": [], "renders": []}
-            result = agent.process_single_figure(
-                plan, str(materials), model_name=runtime.config.model_name,
-                image_model_name=diagram.MODEL_TOOL, max_critic_rounds=3,
-            )
+        try:
+            results = self._run_figures(agent, workers, materials, plans)
+        finally:
+            runtime.phase = phase
+        for plan, (result, record) in zip(plans, results, strict=True):
             raw = base64.b64decode(result.pop("base64_img"), validate=True)
             name = plan["figure_id"] + ".png"
             (figures / name).write_bytes(raw)
-            items.append(dict(result, **self.record, name=name, sha256=digest(raw)))
-        runtime.phase = phase
+            items.append(dict(result, **record, name=name, sha256=digest(raw)))
         _write_json(figures / "info.json", items)
         return {"plotting_plan": plans, "figures": items, "reference_sha256": self.reference_sha256,
                 "source_sha256": _source_hash(materials)}
+
+    def _run_figures(self, agent, workers, materials, plans):
+        """Follow PlottingAgent.run's five-worker fan-out with ordered model access.
+
+        Each worker runs the pinned single-figure agent, including its own critic
+        loop and isolated rendering. Serve the next model request of each active
+        figure in plan order so a restart always produces the same billing keys.
+        """
+        stopped = Future()
+
+        def process(plan, inbox):
+            def request(*args, **kwargs):
+                reply = Future()
+                inbox.put((args, kwargs, reply))
+                wait((reply, stopped), return_when=FIRST_COMPLETED)
+                if not reply.done():
+                    raise _Abort("Parallel figure processing stopped")
+                return reply.result()
+
+            try:
+                worker = workers.current = copy(self)
+                worker.record = {"references": [], "renders": []}
+                worker.call = request
+                result = agent.process_single_figure(
+                    plan, str(materials), model_name=self.runtime.config.model_name,
+                    image_model_name=diagram.MODEL_TOOL, max_critic_rounds=3,
+                )
+                return result, worker.record
+            finally:
+                inbox.put(None)
+
+        with ThreadPoolExecutor(max_workers=5, thread_name_prefix="paperorchestra-figure") as pool:
+            # Limit queued submissions to the number of running workers. A thread
+            # waiting for a model cannot release its slot for a queued job.
+            pending = iter(enumerate(plans))
+            active, completed, captions = {}, {}, {}
+            try:
+                while len(completed) < len(plans):
+                    while len(active) < 5 and (entry := next(pending, None)) is not None:
+                        index, plan = entry
+                        inbox = SimpleQueue()
+                        active[index] = (pool.submit(process, plan, inbox), inbox)
+                    for index, (job, inbox) in list(active.items()):
+                        message = inbox.get()
+                        if message is None:
+                            result, record = job.result()
+                            record["caption_call"] = captions[index]
+                            completed[index] = result, record
+                            del active[index]
+                        else:
+                            args, kwargs, reply = message
+                            answer = self.call(*args, **kwargs)
+                            if args[0] == "figure_caption":
+                                captions[index] = self.runtime.calls[-1]["index"]
+                            reply.set_result(answer)
+            finally:
+                stopped.set_result(None)
+        return [completed[i] for i in range(len(plans))]
 
 
 def _plot_request(runtime, materials, outline):
@@ -383,7 +462,7 @@ def _plot_request(runtime, materials, outline):
 
 
 def prepare_plots(runtime, materials, writeup, outline):
-    """Run the official figure agent before any literature request, once per draft."""
+    """Run the official figure agent from the common outline, once per draft."""
     transport = runtime.transport
     store = transport.controller.store
     request = _plot_request(runtime, materials, outline)
@@ -469,8 +548,11 @@ def _restore_plots(runtime, materials, writeup, outline, ref):
     figures = writeup / "figures"
     figures.mkdir(exist_ok=True)
     captions = [c for c in calls if c["role"] == "figure_caption"]
-    for plan, item, caption in zip(plans, report["figures"], captions, strict=True):
-        if (item["name"] != plan["figure_id"] + ".png" or item["figure_id"] != plan["figure_id"]
+    by_index = {c["index"]: c for c in captions}
+    for plan, item, ordered in zip(plans, report["figures"], captions, strict=True):
+        # Historical sequential artifacts have no explicit caption index.
+        caption = by_index.pop(item.get("caption_call", ordered["index"]), None)
+        if (not caption or item["name"] != plan["figure_id"] + ".png" or item["figure_id"] != plan["figure_id"]
                 or item["caption"] != caption["raw_response"].strip()
                 or [m["sha256"] for m in caption["media"]] != [item["sha256"]]):
             raise IntegrityError("Figure differs from its captioned artifact")

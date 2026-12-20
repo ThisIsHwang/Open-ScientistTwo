@@ -23,7 +23,7 @@ from ..live.parent_edits import apply_parent_patch, parent_context, validate_exe
 from ..live.source_tree import candidate_snapshot
 from ..models import AgentResult, Profile, TaskSpec
 from ..store import IntegrityError, Store, canonical, digest, file_digest
-from .contracts import FullSetHandoff, PaperFullSetHandoff, SelectionReview
+from .contracts import FullSetHandoff, PaperFullSetHandoff, PaperScalingHandoff, SelectionReview
 from .literature import (
     LiteratureConfig,
     NoveltyValidation,
@@ -274,11 +274,10 @@ def _handoffs(store, replay, adapter):
     for key, ref in _metadata(store, "full-handoff/"):
         saved = store.json(ref)
         request, payload = _agent(store, key)
-        schema = (
-            PaperFullSetHandoff
-            if request.get("schema", {}).get("title") == PaperFullSetHandoff.__name__
-            else FullSetHandoff
-        )
+        schema = {
+            PaperScalingHandoff.__name__: PaperScalingHandoff,
+            PaperFullSetHandoff.__name__: PaperFullSetHandoff,
+        }.get(request.get("schema", {}).get("title"), FullSetHandoff)
         handoff = schema.model_validate(payload)
         if canonical(saved.get("handoff", saved)) != canonical(handoff):
             raise IntegrityError("Full-stage handoff differs from its model response")

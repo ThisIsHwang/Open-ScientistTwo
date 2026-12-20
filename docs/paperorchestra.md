@@ -35,28 +35,34 @@ critic between writing and ScholarPeer.
 1. `OutlineAgent` plans the manuscript, figures and public search terms. The
    controller saves the outline before retrieval and uses the campaign's
    frozen publication cutoff. As in [PaperOrchestra §3](https://arxiv.org/html/2604.05018v2),
-   OpenAlex and Semantic Scholar discovery runs alongside the
-   [plotting plan](#figures-and-revisions). The index worker has its own SQLite
-   connection. The controller retains model dispatch, figure rendering and
-   budget accounting. It publishes the combined plan only after both succeed.
-   A resume reuses saved responses and verified figures. Interactive providers
-   retain a sequential handoff. Literature synthesis and model calls are serialized.
+   the literature agent handles OpenAlex and Semantic Scholar discovery and
+   writes the Introduction and Related Work alongside the [plotting agent](#figures-and-revisions).
+   It uses a private staging directory and SQLite connection. The controller
+   serves the synthesis request between figure calls or when the figures finish.
+   The branches share one model dispatch thread and one budget. The controller
+   publishes the combined plan only after both branches succeed. Interactive
+   providers retain a sequential handoff.
 2. `HybridLiteratureAgent` extracts exploratory queries and targeted citation
    hints. The [upstream search agent](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/agents/literature_review_agent.py#L426-L460)
    requests 10–15 papers per exploratory query and one per specific hint. The
    outline targets 10–20 sources for the Introduction and 30–50 for Related
    Work. These are discovery goals. A registry with no verified scholarly
    abstracts blocks writing.
-3. The default writer search uses dated OpenAlex and Semantic Scholar records.
-   It prefers verified Semantic Scholar hits. When the list falls short,
+3. Following [PaperOrchestra Appendix C](https://arxiv.org/html/2604.05018v2#A3),
+   up to ten workers pool candidate pages from OpenAlex. The controller
+   deduplicates requests, accounts for them before dispatch and applies the
+   provider interval. Actual concurrency depends on response times. Once this
+   phase completes, Semantic Scholar queries run in outline order at most
+   once per second across endpoints. The writer prefers verified Semantic Scholar hits. When the list falls short,
    it looks up OpenAlex titles on Semantic Scholar and ranks the first three
    matches using the [upstream year bonus and threshold](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/utils/scholar_utils.py#L61-L97).
    A new entry needs a Semantic Scholar match, a DOI or arXiv ID, a date within
    the cutoff and a verified abstract. The controller deduplicates publication
    identifiers and normalized titles, then freezes the registry. The writer's
    search policy is separate from ScholarPeer's conference and arXiv filter.
-4. The runtime restores the figures and runs the pinned literature synthesis
-   prompt. The adapter accepts Introduction
+4. The runtime restores the figures and verifies the committed literature
+   response against the pinned prompt, ledger and resulting sections. Resuming
+   a completed branch reuses its model receipts. The adapter accepts Introduction
    and Related Work edits, checks citation keys and keeps the controller's
    BibTeX file. `SectionWritingAgent` receives the amended outline, populated
    template, figure metadata and verified abstract excerpts.
@@ -72,6 +78,22 @@ separately. Inspect `runtime-report.json` for search operation keys, registered
 sources, citation coverage and the `official_hybrid_literature_agent` stage.
 `literature_agent_output/` contains the prepared TeX and updated outline.
 
+The live operations log records dispatch order. The runtime transcript presents
+the branches in a fixed order for replay. The `parallel_synthesis` field binds
+the literature call, evidence and section summary to that transcript.
+
+## Write-up attempts
+
+The [PaperOrchestra driver](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/paper_writer_with_plotting.py#L257-L265)
+permits three attempts in total. On a malformed generation, invalid generated
+sections or confirmed TeX compilation error, start again at the outline. Each
+new attempt has its own operation keys and must fit the remaining budget.
+Failed attempts retain their receipts and costs. The next attempt starts from
+the original source selection. Unknown dispatch results, insufficient retrieval
+evidence, infrastructure failures, authorization or integrity errors and
+exhausted budgets stop the attempt without automatic resubmission. A later
+manuscript correction uses the direct enhancer path below.
+
 ## Figures and revisions
 
 A live outline includes a nonempty `plotting_plan`. The pinned
@@ -80,6 +102,13 @@ uses the PaperBanana prompts for planning, styling, rendering, critique and
 captioning. The integration implements the service calls and allows up to
 three figure critique rounds. Each figure has a stable ID and a declared
 source in the research idea, experimental log or both.
+
+As in [the upstream plotting driver](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/agents/plotting_agent.py#L225-L240),
+up to five figure workers process plans concurrently. Each runs the pinned
+single-figure routine and has its own critique history. The controller serves
+model calls in plan order on each pass through the active workers. The
+caption receipt identifies the final image even when another figure needs
+more revisions. Missing outputs block the manuscript handoff.
 
 - **Plots** use the [Codex workspace](scientisttwo.md#codex-workspace) to
   stage a Matplotlib program. The controller runs it in a network-disabled,

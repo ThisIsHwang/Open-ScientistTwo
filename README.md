@@ -41,8 +41,9 @@ A search without a qualifying candidate ends before drafting.
 - [OpenAlex and Semantic Scholar](docs/scholarpeer.md#openalex-and-semantic-scholar)
   are the default discovery services. Each seed novelty check uses two papers.
 - [PaperOrchestra](docs/paperorchestra.md) generates the outline and then runs
-  index discovery alongside figure generation before writing and refinement. GPT image generation renders
-  diagrams. An isolated Matplotlib worker executes statistical plotting code.
+  literature retrieval and synthesis alongside figure generation. The section
+  writer waits for both. GPT image generation renders diagrams. An isolated
+  Matplotlib worker executes statistical plotting code.
 - [Score verification](docs/scientisttwo.md#score-verification-after-freeze) reruns
   reported development results after the last review and before protected grading.
 - [ScholarPeer](docs/scholarpeer.md) provides the review prompts. An optional

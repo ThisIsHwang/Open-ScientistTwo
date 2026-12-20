@@ -104,6 +104,11 @@ class LimitationAssessment(Record):
     reason: str
 
 
+class PaperLimitationAssessment(LimitationAssessment):
+    # Appendix A.2 limits extraction rounds, not cumulative findings.
+    limitations: list[str] = Field(min_length=1)
+
+
 class ControlPlan(Record):
     purpose: str
     changed_file: str | None
@@ -287,7 +292,9 @@ class LiveSpec(Record):
                                      "writing_refinements", "paperorchestra_discovery",
                                      "paperorchestra_literature", "paperorchestra_plotting",
                                      "paperorchestra_reflections", "paperorchestra_ensemble",
-                                     "paperorchestra_max_calls", "novelty_attempts"))
+                                     "paperorchestra_max_calls"))
+                    # Fixed at two in pre-§3.1 frozen campaigns.
+                    or self.workflow.novelty_attempts not in (None, 2)
                     or self.workflow.writer_backend != "paperorchestra"
                     or self.workflow.paperorchestra_writing_scope != "upstream"):
                 raise ValueError("ScientistTwo loop, search provider, baseline or PaperOrchestra settings changed")

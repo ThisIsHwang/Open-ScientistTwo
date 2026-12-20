@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import json
+from threading import Barrier, Lock, get_ident
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -55,6 +56,71 @@ def record(i, **changes):
         "externalIds": {"DOI": f"10.1234/{i}"},
         **changes,
     }
+
+
+def test_parallel_openalex_then_serial_s2_resume_and_replay(controller, tmp_path):
+    barrier = Barrier(10, timeout=8)
+    owner, lock = get_ident(), Lock()
+    started, completed, checked = [], [], []
+    tasks = [dict(section="Introduction", focus=f"topic {i}") for i in range(12)]
+    # Different S2 query but the same six-term OpenAlex search.
+    tasks += [dict(section="Methods", focus="one two three four five six " + word)
+              for word in ("first", "second")]
+
+    def send(url, **kwargs):
+        params = parse_qs(urlsplit(url).query)
+        if url.startswith(endpoints.OPENALEX):
+            with lock:
+                assert get_ident() != owner
+                started.append(url)
+                first_wave = len(started) <= 10
+            if first_wave:
+                barrier.wait()
+            with lock:
+                completed.append(url)
+            return response(results=[])
+        assert get_ident() == owner and len(completed) == 13
+        assert url.startswith(endpoints.SEMANTIC_SCHOLAR)
+        checked.append(params["query"][0])
+        return response(data=[record(len(checked))])
+
+    controller.literature_transport = send
+    queries = list(writer._queries(tasks, outline_policy=True))
+    # Simulate interruption between candidate collection and verification.
+    writer._prefetch_candidates(controller, queries, CUTOFF)
+    assert len(set(started)) == len(started) == 13 and not checked
+    plan = writer.discover(controller, tasks, CUTOFF)
+    assert checked == [query for _, query, _ in queries]
+    assert len(started) == 13 and controller.store.get("research/literature/request_count") == 27
+    controller.literature_transport = lambda *_a, **_k: pytest.fail("unexpected network access")
+    assert writer.discover(controller, tasks, CUTOFF) == plan
+    with closing(_ReplayStore(tmp_path / "audit", controller.store)) as replay:
+        assert len(_literature(controller.store, replay)) == len(tasks)
+
+
+def test_parallel_retries_cannot_overspend_or_repeat_unknown_completion(controller):
+    calls = []
+    tasks = [dict(section="Introduction", focus=f"topic {i}") for i in range(12)]
+
+    def send(url, **kwargs):
+        calls.append(url)
+        return lit.HTTPResponse(503, b"")
+
+    controller.literature_transport = send
+    controller.store.set("research/literature/request_count", 596)
+    with pytest.raises(EvidenceUnavailable):
+        writer.discover(controller, tasks, CUTOFF)
+    assert len(calls) == 4 and all(url.startswith(endpoints.OPENALEX) for url in calls)
+    assert controller.store.get("research/literature/request_count") == 600
+    # Lose only a completed call, keeping its durable pre-transport reservation.
+    key = controller.store.db.execute(
+        "SELECT key FROM metadata WHERE key LIKE 'research/literature/request/%' LIMIT 1"
+    ).fetchone()[0]
+    with controller.store.db:
+        controller.store.db.execute("DELETE FROM calls WHERE key=?", (key,))
+    with pytest.raises(ValueError, match="Uncommitted"):
+        writer.discover(controller, tasks, CUTOFF)
+    assert len(calls) == 4
 
 
 def test_all_outline_tasks_exceed_legacy_bounds_without_repeating_searches(controller, tmp_path):

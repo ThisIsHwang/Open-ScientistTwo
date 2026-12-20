@@ -10,6 +10,10 @@ import subprocess
 import time
 
 
+class CompilationFailure(RuntimeError):
+    """The fixed TeX command ran but rejected the generated source."""
+
+
 def sha(path):
     result = hashlib.sha256()
     with path.open("rb") as stream:
@@ -53,7 +57,8 @@ def run(job, inputs, output, work, execute=subprocess.run):
         commands.append({"argv": argv, "returncode": result.returncode})
         if result.returncode:
             # Logs are capped; generated source cannot cause unlimited response text.
-            raise RuntimeError("PDF tool failed: " + (result.stderr + result.stdout)[-8192:].decode("utf-8", errors="replace"))
+            failure = CompilationFailure if operation == "compile" and result.returncode in (1, 2) else RuntimeError
+            raise failure("PDF tool failed: " + (result.stderr + result.stdout)[-8192:].decode("utf-8", errors="replace"))
         return result
 
     if operation == "compile":
@@ -100,4 +105,4 @@ if __name__ == "__main__":
         run(job, Path("/input"), Path("/output"), Path("/tmp/work"))
     except Exception as error:
         print(type(error).__name__ + ": " + str(error), file=__import__("sys").stderr)
-        os._exit(1)
+        os._exit(65 if isinstance(error, CompilationFailure) else 1)

@@ -212,15 +212,14 @@ def _writer_results(client, openalex, semantic_scholar, cutoff):
     return results
 
 
-def index_results(client, query, cutoff, lower=None, page=1, *, writer=False, review_venues=None):
+def openalex_url(query, cutoff, size, lower=None, page=1):
     words = _terms(query)
-    size = client.config.max_results_per_provider
     filters = ["has_abstract:true", "is_retracted:false", f"to_publication_date:{cutoff}"]
     if lower:
         filters.append(f"from_publication_date:{lower}")
     # OpenAlex intersects search terms. Preserve the full topical query for S2 ranking.
     terms = [w for w in words.split() if w.lower() not in {"of", "in", "for", "and", "the", "a"}]
-    oa = (
+    return (
         OPENALEX
         + "?"
         + urlencode(
@@ -233,6 +232,12 @@ def index_results(client, query, cutoff, lower=None, page=1, *, writer=False, re
             }
         )
     )
+
+
+def index_results(client, query, cutoff, lower=None, page=1, *, writer=False, review_venues=None):
+    words = _terms(query)
+    size = client.config.max_results_per_provider
+    oa = openalex_url(query, cutoff, size, lower, page)
     s2 = (
         SEMANTIC_SCHOLAR
         + "?"
