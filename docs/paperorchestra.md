@@ -94,10 +94,11 @@ the literature call, evidence and section summary to that transcript.
 ## Write-up attempts
 
 The [PaperOrchestra driver](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/paper_writer_with_plotting.py#L257-L265)
-permits three attempts in total. On a malformed generation, invalid generated
-sections or confirmed TeX compilation error, start again at the outline. Each
-new attempt has its own operation keys and must fit the remaining budget.
-Failed attempts retain their receipts and costs. The next attempt starts from
+permits three attempts in total. Ordinary writer exceptions restart the initial
+draft at the outline. These include malformed generations, errors processing
+completed responses and confirmed TeX compilation failures. Each new attempt
+has its own operation keys and must fit the remaining budget. Failed attempts
+retain their error trace, receipts and costs. The next attempt starts from
 the original source selection. Unknown dispatch results, insufficient retrieval
 evidence, infrastructure failures, authorization or integrity errors and
 exhausted budgets stop the attempt without automatic resubmission. A later
@@ -116,10 +117,18 @@ source in the research idea, experimental log or both.
 
 As in [the upstream plotting driver](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/agents/plotting_agent.py#L225-L240),
 up to five figure workers process plans concurrently. Each runs the pinned
-single-figure routine and has its own critique history. The controller serves
-model calls in plan order on each pass through the active workers. The
-caption receipt identifies the final image even when another figure needs
+single-figure routine and has its own critique history. For direct local Codex,
+the controller assigns log slots in plan order, dispatches up to five pending
+model operations concurrently and waits for all replies before the next round.
+Every dispatch counts toward the call ceiling. The receipt records which
+figures were still running when the controller checked observed token usage.
+The caption receipt identifies the final image even when another figure needs
 more revisions. Missing outputs block the manuscript handoff.
+
+Each figure has its own attachment directory and database connection. Shared
+budgets, queues, external providers and ordered replay traces use sequential
+model dispatch. The same applies when the remaining call allowance cannot
+cover all pending requests.
 
 - **Plots** use the [Codex workspace](scientisttwo.md#codex-workspace) to
   stage a Matplotlib program. The controller runs it in a network-disabled,

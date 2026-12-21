@@ -11,6 +11,7 @@ dispatch is deliberately not retried. This is operational code, not a task or
 agent implementation change. Network/file polling is an operator-supplied transport;
 this module never configures SSH, copies credentials, or selects a model implicitly.
 """
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 import base64
 import binascii
@@ -23,6 +24,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+from threading import Lock
 import time
 import uuid
 from typing import ClassVar, TypedDict
@@ -444,6 +446,36 @@ class QueueExecutor:
                                       stderr="Relay call deadline expired; uncertain dispatch must not repeat"))
 
 
+FIGURE_ROLES = frozenset({
+    "figure_retrieval", "figure_plan", "figure_style", "plot_code", "diagram_render",
+    "figure_critic", "figure_caption",
+})
+
+
+def figure_request(request):
+    return (request["role"] == "paperorchestra_model"
+            and strict_json_loads(request["prompt"])["inputs"].get("upstream_role") in FIGURE_ROLES)
+
+
+class _FigureWave:
+    """The service owns the process lock for the entire wave. Only CLI work overlaps."""
+    def __init__(self, service):
+        self.service = service
+        self.lock = Lock()
+        self.running = set()
+        self.closed = False
+
+    def execute(self, identifier, *args, **kwargs):
+        # The durable claim already counts against the global call ceiling.
+        self.running.add(identifier)
+        self.lock.release()
+        try:
+            return self.service.executor(*args, **kwargs)
+        finally:
+            self.lock.acquire()
+            self.running.remove(identifier)
+
+
 class LocalService:
     """One local service, with a durable claim before every possible paid call.
 
@@ -486,12 +518,33 @@ class LocalService:
             raise RelayError("Another local service is dispatching") from error
         return descriptor
 
-    def serve(self, request):
+    @contextmanager
+    def figure_wave(self):
+        if not self.paper_timeouts or not self.paper_harness or self.synthetic:
+            raise RelayError("Concurrent figures require the direct paper controller")
+        fd = self._lock()
+        wave = self._active_figures = _FigureWave(self)
+        try:
+            yield wave
+        finally:
+            wave.closed = True
+            self._active_figures = None
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def serve(self, request, *, wave=None):
         self.policy.verify_relay_source()
         request_hash = validate_request(request, self.policy, paper_harness=self.paper_harness)
         if request["role"] == "experiment_executor":
             from ..research.agent_execution import active_execution
             active_execution(strict_json_loads(request["prompt"])["inputs"])
+        if wave is not None:
+            # LocalPaperAttempts holds the wave mutex from wire validation through
+            # the durable controller proof, except during the subprocess itself.
+            if (wave is not getattr(self, "_active_figures", None) or wave.closed or not wave.lock.locked()
+                    or len(wave.running) >= 5 or not figure_request(request)):
+                raise RelayError("Invalid concurrent paper figure dispatch")
+            return self._serve_locked(request, request_hash, wave=wave)
         lock = self._lock()
         try:
             return self._serve_locked(request, request_hash)
@@ -499,7 +552,7 @@ class LocalService:
             fcntl.flock(lock, fcntl.LOCK_UN)
             os.close(lock)
 
-    def _serve_locked(self, request, request_hash):
+    def _serve_locked(self, request, request_hash, *, wave=None):
         entry = self.claims / request["request_id"]
         if entry.exists():
             claim = read_json(entry / "claim.json", REQUEST_LIMIT + 4096)
@@ -513,10 +566,15 @@ class LocalService:
             raise UnknownDispatch("Claim exists without completion; no automatic redispatch")
         previous = sorted(self.claims.iterdir())
         tokens, unknown = 0, []
+        pending = sorted(wave.running) if wave is not None else []
+        if not set(pending) <= {item.name for item in previous}:
+            raise UnknownDispatch("Missing active figure claim")
         timeouts = self.paper_timeouts if self.paper_harness and not self.synthetic else None
         for item in previous:
             if not item.is_dir() or item.is_symlink():
                 raise RelayError("Unexpected claim ledger entry")
+            if item.name in pending:
+                continue
             if not (item / "response.json").is_file():
                 raise UnknownDispatch("An earlier dispatch has unknown completion; no further paid calls")
             receipt = read_json(item / "dispatch.json", 16 * 1024)
@@ -595,8 +653,12 @@ class LocalService:
                         stdin=request["prompt"], max_output_bytes=OUTPUT_LIMIT, **options,
                     )
                 else:
-                    raw = self.executor(argv, remaining, stdin=request["prompt"], max_output_bytes=OUTPUT_LIMIT,
-                                        **options)
+                    if wave is None:
+                        raw = self.executor(argv, remaining, stdin=request["prompt"],
+                                            max_output_bytes=OUTPUT_LIMIT, **options)
+                    else:
+                        raw = wave.execute(request["request_id"], argv, remaining, stdin=request["prompt"],
+                                           max_output_bytes=OUTPUT_LIMIT, **options)
                 observed_tokens, jsonl_diagnostic = usage_diagnostic(raw.stdout)
                 cli_diagnostics = {
                     "schema_version": "codex-dispatch-diagnostic-v1",
@@ -696,6 +758,7 @@ class LocalService:
         publish_new(entry / "dispatch.json", {
             "request_sha256": request_hash, "started_at": started, "completed_at": completed,
             "observed_tokens": observed_tokens, "prior_observed_tokens": tokens,
+            **({"concurrent_figures": pending} if pending else {}),
             **({"allow_timeout_retries": timeouts.allow_timeout_retries,
                 "prior_unknown_calls": len(unknown), "prior_unknown_sha256": sha(canonical(sorted(unknown)))}
                if timeouts is not None else {}),

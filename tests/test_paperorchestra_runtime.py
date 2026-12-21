@@ -84,6 +84,7 @@ def materials(tmp_path):
 
 
 def run(upstream, materials, tmp_path, *, responses=None, pdf=None, **options):
+    options.setdefault("max_reflections", 1)  # trace() models one reflection.
     transport = ScriptedTransport(trace() if responses is None else responses)
     result = run_paperorchestra(
         upstream, materials, tmp_path / "attempt", transport, pdf or SyntheticPdf(),
@@ -255,7 +256,7 @@ def test_evidence_fixture_runs_official_agents_with_exact_exported_values(upstre
                                hypothesis="No scientific claim", upstream_revision=UPSTREAM_REVISION)
         transport = EvidenceFixtureTransport(materials)
         result = run_paperorchestra(upstream, materials, tmp_path / "attempt", transport,
-            SyntheticPdf(), RuntimeConfig(allow_synthetic_pdf=True),
+            SyntheticPdf(), RuntimeConfig(max_reflections=1, allow_synthetic_pdf=True),
             expected_manifest_sha256=file_digest(materials / "manifest.json"))
         assert result.status == "success", result.error
         text = result.final_tex.read_text()
@@ -300,7 +301,7 @@ def run_revision(upstream, materials, tmp_path, *, responses=None, config=None):
     transport = ScriptedTransport(trace()[2:] if responses is None else responses)
     result = run_paperorchestra(
         upstream, materials, tmp_path / "revision", transport, SyntheticPdf(),
-        config or RuntimeConfig(allow_synthetic_pdf=True), initial_tex=parent,
+        config or RuntimeConfig(max_reflections=1, allow_synthetic_pdf=True), initial_tex=parent,
         revision_feedback="Qualify the unsupported mechanism claim; preserve all measurements.",
         expected_initial_tex_sha256=hashlib.sha256(TEX.encode()).hexdigest(),
     )

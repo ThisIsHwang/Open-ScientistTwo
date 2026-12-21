@@ -159,6 +159,8 @@ def test_completed_resume_has_no_new_operations(materials, fake_execution, tmp_p
     args = run_args(materials, fake_execution, output)
     first = RUNNER.invoke(cli.app, args)
     assert first.exit_code == 0, first.output + repr(first.exception)
+    config = json.loads((output / "integration-result.json").read_bytes())["request_binding"]["config"]
+    assert config["max_reflections"] == runtime.RuntimeConfig().max_reflections == 3
     constructions = len(fake_execution.constructions)
     second = RUNNER.invoke(cli.app, args)
     assert second.exit_code == 0, second.output + repr(second.exception)

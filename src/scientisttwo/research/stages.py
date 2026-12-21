@@ -840,7 +840,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
                 or self.config.workflow.writer_backend != "paperorchestra"):
             return self._draft_attempt(key, key, best, evidence, manuscript_revision)
         from ..integrations.paperorchestra.controller_writer import failed_writer_receipts
-        from ..integrations.paperorchestra.runtime import WriteupFailure
+        from ..integrations.paperorchestra.retry import failure_trace, retryable_writeup_error
 
         # perform_writeup permits three complete attempts, not three retries of each
         # sub-agent. Keep the first namespace unchanged for resumable campaigns.
@@ -855,11 +855,14 @@ class ResearchStages(PaperStages, DiagnosticStages):
             if failure is None:
                 try:
                     return self._draft_attempt(key, attempt, best, evidence, None)
-                except WriteupFailure as error:
+                except Exception as error:
+                    if not retryable_writeup_error(error):
+                        raise
                     # Restore only the in-memory source selection. Index receipts,
                     # model charges, PDF probes and frozen failed attempts survive.
                     self.sources[:] = sources
-                    failure = {"reason": str(error), "calls": failed_writer_receipts(self.store, writer_key)}
+                    failure = {"reason": str(error), "calls": failed_writer_receipts(self.store, writer_key),
+                               **failure_trace(error)}
                     self.store.cache(failure_key, identity, failure)
             elif failure["calls"] != failed_writer_receipts(self.store, writer_key):
                 raise IntegrityError("Discarded writer receipts changed on resume")

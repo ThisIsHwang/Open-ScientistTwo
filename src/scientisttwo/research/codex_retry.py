@@ -360,7 +360,8 @@ def reconcile_dispatch(store, policy, expected, claim, dispatch, response):
 
 
 class LocalPaperAttempts:
-    """One synchronous controller thread, even when a writer attaches staged images."""
+    """Each figure owns its own attempt state and SQLite connection."""
+    figure_wave = None
 
     def __init__(self, store, service, *, allow_timeout_retries=False):
         self.store, self.service = store, service
@@ -414,7 +415,8 @@ class LocalPaperAttempts:
                      "retry changed the prompt, schema, executable or attachments")
         folder = self.service.claims / wire["request_id"]
         _require(not folder.exists(), "attempt already claimed")
-        response = self.service.serve(wire)
+        response = (self.service.serve(wire) if self.figure_wave is None else
+                    self.service.serve(wire, wave=self.figure_wave))
         if not folder.exists():  # Request expired before service dispatch.
             raise AmbiguousCall("No committed dispatch for local Codex attempt")
         claim = relay.read_json(folder / "claim.json", relay.REQUEST_LIMIT + 4096)
@@ -429,6 +431,14 @@ class LocalPaperAttempts:
         return response
 
     def invoke(self, controller, key, request, schema):
+        if self.figure_wave is None:
+            return self._invoke(controller, key, request, schema)
+        # Hold through reservation and durable completion. The CLI alone may
+        # release this mutex. A later reservation then sees every known charge.
+        with self.figure_wave.lock:
+            return self._invoke(controller, key, request, schema)
+
+    def _invoke(self, controller, key, request, schema):
         store, budget = self.store, controller.budget
         call_key = "live-agent/" + key
         rows = _attempt_rows(store, key)

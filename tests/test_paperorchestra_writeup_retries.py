@@ -162,3 +162,66 @@ def test_peer_revisions_do_not_repeat_initial_paper(campaign, monkeypatch):
     monkeypatch.setattr(campaign, "_draft_attempt", attempt)
     with pytest.raises(WriteupFailure, match="invalid figure"):
         campaign.research_draft("revision", {}, [], manuscript_revision={"kind": "peer_rebuttal"})
+
+
+def test_runtime_error_after_accounted_section_restarts_from_outline(campaign, monkeypatch):
+    from scientisttwo.integrations.paperorchestra.runtime import RuntimeConfig, _Runtime
+
+    assert RuntimeConfig.from_controller(campaign).max_reflections == RuntimeConfig().max_reflections == 3
+    assert RuntimeConfig.from_controller(campaign, max_reflections=1).max_reflections == 1
+    saved = _Runtime.call
+    sections = []
+
+    def fail_first_section(self, *args, **kwargs):
+        result = saved(self, *args, **kwargs)
+        if self.phase == "section_writing":
+            sections.append(self.calls[-1]["status"])
+            if len(sections) == 1:
+                raise RuntimeError("fully accounted failure")
+        return result
+
+    monkeypatch.setattr(_Runtime, "call", fail_first_section)
+    state = campaign.run()
+    assert state["outcome"] == "development_improvement", state
+    assert sections == ["completed", "completed"]
+    key = "method/0/draft/0"
+    store = campaign.store
+    failed = store.json(store.get("paperorchestra-attempt/" + key + "/manuscript/0001"))
+    assert failed["exception"] == "RuntimeError" and failed["generation_failure"]
+    assert "fail_first_section" in [frame["function"] for frame in failed["trace"]]
+    verified = bridge.verify_writer_tool_routes(store)
+    for suffix in ("", "/writeup/2"):
+        assert key + suffix + "/manuscript/upstream/0001" in verified
+    assert key + "/writeup/3/manuscript/upstream/0001" not in verified
+    assert verify_paper(store, campaign.config)[0]["verified_reviews"] == 1
+
+
+def test_ordinary_failure_before_dispatch_keeps_three_attempt_limit_on_resume(campaign, monkeypatch):
+    keys = []
+
+    def fail(key, attempt, *args):
+        keys.append(attempt)
+        raise RuntimeError("writer startup")
+
+    monkeypatch.setattr(campaign, "_draft_attempt", fail)
+    for _ in range(2):
+        with pytest.raises(AgentOutputError, match="after 3 writeup attempts"):
+            campaign.research_draft("draft", {}, [])
+    assert keys == ["draft", "draft/writeup/2", "draft/writeup/3"]
+    campaign.store.set("request/draft/manuscript/upstream/0001", campaign.store.put_json({}))
+    with pytest.raises(AmbiguousCall, match="lacks a committed model operation"):
+        campaign.research_draft("draft", {}, [])
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, LiveBudgetExhausted, PermissionError, IntegrityError])
+def test_ordinary_wrapper_must_not_hide_a_controller_stop(campaign, monkeypatch, error):
+    keys = []
+
+    def fail(key, attempt, *args):
+        keys.append(attempt)
+        raise RuntimeError("writer failed") from error("stop")
+
+    monkeypatch.setattr(campaign, "_draft_attempt", fail)
+    with pytest.raises(RuntimeError, match="writer failed"):
+        campaign.research_draft("draft", {}, [])
+    assert keys == ["draft"]

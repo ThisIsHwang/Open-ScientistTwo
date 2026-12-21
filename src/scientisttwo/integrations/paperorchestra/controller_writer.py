@@ -667,8 +667,15 @@ def failed_writer_receipts(store, key):
             raise IntegrityError("Discarded writer call differs from its committed receipt")
         records.append({"key": name, "request_ref": request_ref, "inventory_ref": inventory_ref,
                         "response_ref": row["result_ref"]})
-    if not records:
-        raise IntegrityError("A fresh draft requires a confirmed writer completion")
+    # Upstream can also fail before creating its first request. Never accept
+    # an orphan request/cache entry as an attempt with zero model operations.
+    names = {item["key"] for item in records}
+    for table, namespace in (("metadata", "request/"), ("calls", "live-agent/")):
+        prefix = namespace + key + "/"
+        for row in store.db.execute(
+                f"SELECT key FROM {table} WHERE substr(key,1,?)=?", (len(prefix), prefix)):
+            if row["key"].removeprefix(namespace) not in names:
+                raise AmbiguousCall("Writer request lacks a committed model operation")
     return records
 
 

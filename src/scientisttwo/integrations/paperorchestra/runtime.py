@@ -83,7 +83,7 @@ def compatible_template(source: bytes):
 @dataclass(frozen=True)
 class RuntimeConfig:
     model_name: str = "scripted"
-    max_reflections: int = 1
+    max_reflections: int = 3
     review_ensemble: int = 3
     max_model_calls: int = 24
     max_tokens: int = 200_000
@@ -99,6 +99,7 @@ class RuntimeConfig:
     def from_controller(cls, controller, **options):
         cfg = controller.config
         limit = cfg.workflow.paperorchestra_max_calls
+        options.setdefault("max_reflections", getattr(cfg.workflow, "paperorchestra_reflections", cls.max_reflections))
         tokens = cfg.token_stop_threshold or 2_000_000
         seconds = controller.budget.remaining()
         return cls(
@@ -194,6 +195,10 @@ class ScriptedTransport:
         return result if isinstance(result, ModelResponse) else ModelResponse(result)
 
 
+class _PinnedSourceError(ValueError):
+    """An upstream identity mismatch invalidates every attempt."""
+
+
 class _Abort(BaseException):
     """Cross upstream broad Exception handlers without permitting silent fallback."""
 
@@ -234,7 +239,7 @@ def verify_upstream(root: Path | None = None) -> dict[str, str]:
         if (path.is_symlink() or not path.is_file()
                 or not path.resolve().is_relative_to(root)
                 or _sha(path.read_bytes()) != expected):
-            raise ValueError(f"Pinned PaperOrchestra source mismatch: {name}")
+            raise _PinnedSourceError(f"Pinned PaperOrchestra source mismatch: {name}")
     return dict(SOURCE_HASHES)
 
 
@@ -328,6 +333,7 @@ class _Runtime:
     pdf_operations: list[dict] = field(default_factory=list)
     modules: dict[str, ModuleType] = field(default_factory=dict)
     revision_feedback: str | None = None
+    call_offset: int = 0
 
     def remaining(self):
         remaining = self.config.timeout_seconds - (time.monotonic() - self.started)
@@ -350,7 +356,7 @@ class _Runtime:
     def call(self, *, prompt="", contents=(), images=(), model_name=None,
              generation_configs=None, result_parsing_func=None, revision_source=None, **kwargs):
         self.remaining()
-        if len(self.calls) >= self.config.max_model_calls:
+        if self.call_offset + len(self.calls) >= self.config.max_model_calls:
             raise _Abort("PaperOrchestra model-call budget exhausted")
         if self.observed_tokens >= self.config.max_tokens:
             raise _Abort("PaperOrchestra observed-token budget exhausted")
@@ -406,7 +412,7 @@ class _Runtime:
                                self.remaining(), revision_source)
         if len(request.prompt.encode()) > 4_000_000:
             raise _Abort("PaperOrchestra prompt exceeds the bounded input limit")
-        record = {"index": len(self.calls) + 1, "role": role, "status": "started",
+        record = {"index": self.call_offset + len(self.calls) + 1, "role": role, "status": "started",
                   "model_name": request.model_name, "response_kind": kind,
                   "synthetic": self.transport.synthetic, "prompt": request.prompt,
                   "media": [{"path": str(x.path.relative_to(self.output)),
@@ -445,7 +451,9 @@ class _Runtime:
         except Exception as error:
             record.update(status="failed", error=f"{type(error).__name__}: {error}")
             _write_json(log, record)
-            abort = _OutputAbort if isinstance(error, WriteupFailure) else _Abort
+            from .retry import retryable_writeup_error
+            abort = (_OutputAbort if "raw_response" in record and retryable_writeup_error(error)
+                     else _Abort)
             raise abort("PaperOrchestra model call failed: " + record["error"]) from error
 
     def compile(self, work_dir, output_pdf, tex_name):
@@ -854,8 +862,9 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
         report["status"] = "success"
         report["outputs"] = {p.name: _sha(p.read_bytes()) for p in [final_tex, final_pdf]}
     except (_Abort, Exception) as error:
-        report.update(status="failed", error=f"{type(error).__name__}: {error}")
-        report["generation_failure"] = isinstance(error, (WriteupFailure, _OutputAbort))
+        from .retry import failure_trace, retryable_writeup_error
+        report.update(status="failed", error=f"{type(error).__name__}: {error}", **failure_trace(error))
+        report["generation_failure"] = retryable_writeup_error(error)
         if "revision" in report:
             report["revision"]["status"] = "failed"
         final_tex = final_pdf = None

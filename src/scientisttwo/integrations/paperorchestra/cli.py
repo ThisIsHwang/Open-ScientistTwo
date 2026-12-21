@@ -108,7 +108,7 @@ def run_command(
     max_calls: int = typer.Option(24, min=1, max=100),
     max_tokens: int = typer.Option(200_000, min=1, max=1_000_000),
     timeout_seconds: int = typer.Option(900, min=10, max=3600),
-    reflections: int = typer.Option(1, min=1, max=3),
+    reflections: int = typer.Option(3, min=1, max=3),
 ):
     """Outline, draft, internal review/refinement and compile from frozen evidence.
 

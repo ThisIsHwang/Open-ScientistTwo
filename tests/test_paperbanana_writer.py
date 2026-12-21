@@ -380,7 +380,8 @@ def test_draft_revision_and_resume_preserve_plan_and_seal_rendered_images(writin
         hashes = [digest(raw) for raw in expected.values()]
         assert [f["sha256"] for f in report["plotting"]["figures"]] == hashes
         for role in ["figure_critic", "figure_caption"]:
-            assert [r["media"][0]["sha256"] for r in requests if r["upstream_role"] == role] == hashes
+            got = [r["media"][0]["sha256"] for r in requests if r["upstream_role"] == role]
+            assert sorted(got) == sorted(hashes)
         for request in requests:
             role = request["upstream_role"]
             if role in {"section_writing", "content_refinement"}:
@@ -692,13 +693,14 @@ def test_official_figures_overlap_search_and_replay_once_in_runtime(hybrid, cont
     controller, prepare, order, calls, renders = hybrid
     store = controller.store
     _, initial, inputs = context
-    from threading import Event, get_ident
+    from threading import Barrier, Event, get_ident
 
     # A barrier proves overlap without sleeps or assumptions about thread scheduling.
     from scientisttwo.integrations.paperorchestra import literature
     search_started, plot_started, synthesis_pending = Event(), Event(), Event()
     owner = get_ident()
     original_future = literature.Future
+    siblings = Barrier(2, timeout=10)
 
     class BarrierFuture(original_future):
         def set_result(self, value):
@@ -717,8 +719,14 @@ def test_official_figures_overlap_search_and_replay_once_in_runtime(hybrid, cont
         return original_send(url, **kw)
 
     def invoke(role, request, schema):
-        assert get_ident() == owner
-        if request.get("upstream_role") == "figure_plan":
+        step = request.get("upstream_role")
+        if step in {"outline", "literature_review", "section_writing"}:
+            assert get_ident() == owner
+        if step in {"figure_plan", "figure_style", "figure_critic", "figure_caption",
+                    "diagram_render", "plot_code"}:
+            assert get_ident() != owner
+            siblings.wait()  # Each pair must enter the model before either can return.
+        if step == "figure_plan":
             plot_started.set()
             assert search_started.wait(5)
             assert synthesis_pending.wait(10)
@@ -731,7 +739,10 @@ def test_official_figures_overlap_search_and_replay_once_in_runtime(hybrid, cont
               "diagram_render", "plot_code", "figure_critic", "figure_critic", "figure_caption",
               "figure_caption"]
     assert order[0] == "outline" and "search" in order
-    assert [r for r in order if r not in {"search", "literature_review"}] == prefix
+    observed = [r for r in order if r not in {"search", "literature_review"}]
+    assert observed[:5] == prefix[:5]
+    assert sorted(observed[5:7]) == sorted(prefix[5:7])
+    assert observed[7:] == prefix[7:]
     assert order.count("literature_review") == 1
     assert order.index("literature_review") < order.index("figure_style")
     assert len(renders) == 1
@@ -759,10 +770,16 @@ def test_official_figures_overlap_search_and_replay_once_in_runtime(hybrid, cont
     files = store.json(report["attempt_ref"])["files"]
     # Runtime files have canonical branch order even when a different branch
     # reached the controller first. Check every prompt against the actual call.
-    ordered = [x for x in calls if x["upstream_role"] != "literature_review"]
-    ordered.insert(len(prefix), next(x for x in calls if x["upstream_role"] == "literature_review"))
-    for index, request in enumerate(ordered, 1):
+    remaining = calls.copy()
+    for index in range(1, len(calls) + 1):
+        suffix = "literature" if index == len(prefix) + 1 else f"{index:04d}"
+        request = store.json(store.get("request/draft/upstream/" + suffix))["inputs"]
+        remaining.remove(next(x for x in remaining if x["prompt"] == request["prompt"]
+                              and x["upstream_role"] == request["upstream_role"]
+                              and x["media"] == request["media"]))
         log = store.json(files[f"model_calls/{index:03d}.json"]["ref"])
+        if index <= len(prefix):
+            assert log["role"] == prefix[index - 1]
         assert log["role"] == request["upstream_role"]
         assert log["prompt"] == request["prompt"]
         for media in log["media"]:
@@ -890,7 +907,8 @@ def test_parallel_figures_keep_separate_critic_loops_and_caption_receipts(hybrid
     original = bridge.fixture_model_response
 
     def respond(request):
-        if request["upstream_role"] == "figure_critic" and order.count("figure_critic") == 1:
+        if (request["upstream_role"] == "figure_critic"
+                and request["media"][0]["sha256"] == digest(png(10))):
             return {"output": json.dumps(dict(critic_suggestions="Revise", revised_description="Fix labels"))}
         return original(request)
 

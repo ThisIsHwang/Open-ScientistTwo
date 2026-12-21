@@ -44,7 +44,7 @@ def direct_policy_type(config):
 def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=None,
                           verified_timeouts=None):
     """Validate immutable dispatch triplets under their actual source epoch."""
-    records, identifiers = [], set()
+    records, identifiers, figures = [], set(), set()
     for claim, receipt, response in items:
         request = claim["request"]
         identity = relay.validate_request(request, policy, paper_harness=paper_harness)
@@ -81,6 +81,8 @@ def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=N
         if identifier in identifiers:
             raise IntegrityError("Duplicate inherited/current model dispatch identity")
         identifiers.add(identifier)
+        if verified_timeouts is not None and paper_harness and relay.figure_request(request):
+            figures.add(identifier)
         unknown = (verified_timeouts is not None and identifier in verified_timeouts
                    and receipt.get("usage_status") == "unknown" and receipt.get("observed_tokens") is None)
         known = (receipt.get("usage_status") == "known" and type(receipt.get("observed_tokens")) is int
@@ -101,17 +103,29 @@ def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=N
         records.append((identifier, receipt))
     records.sort(key=lambda row: row[1]["started_at"])
     tokens, missing = 0, []
+    active = {}
     for identifier, receipt in records:
-        if tokens >= policy.token_stop_threshold:
+        # An in-flight figure consumes a call but its tokens are not yet observed.
+        # Reconstruct the precise pending set independently from receipt times.
+        active = {key: prior for key, prior in active.items()
+                  if prior["completed_at"] > receipt["started_at"]}
+        if (receipt.get("concurrent_figures", []) != sorted(active)
+                or active and (identifier not in figures or len(active) >= 5)):
+            raise IntegrityError("Concurrent figure dispatches do not reconcile")
+        observed = tokens - sum(r["observed_tokens"] or 0 for r in active.values())
+        unknown = sorted(set(missing) - active.keys())
+        if observed >= policy.token_stop_threshold:
             raise IntegrityError("A model call started after its source epoch token threshold")
-        if receipt.get("prior_observed_tokens", tokens) != tokens:
+        if receipt.get("prior_observed_tokens", observed) != observed:
             raise IntegrityError("Model dispatch prior usage does not reconcile")
         if verified_timeouts is not None and (
-            receipt["prior_unknown_calls"] != len(missing)
-            or receipt["prior_unknown_sha256"] != digest(canonical(sorted(missing)))
-            or missing and receipt["allow_timeout_retries"] is not True
+            receipt["prior_unknown_calls"] != len(unknown)
+            or receipt["prior_unknown_sha256"] != digest(canonical(unknown))
+            or unknown and receipt["allow_timeout_retries"] is not True
         ):
             raise IntegrityError("Prior unknown timeout usage or approval does not reconcile")
+        if identifier in figures:
+            active[identifier] = receipt
         if receipt["usage_status"] == "unknown":
             missing.append(identifier)
         else:

@@ -57,7 +57,7 @@ def test_bundled_real_agent_code_finishes_with_synthetic_services_only(tmp_path)
     (materials / "references.bib").write_text("@misc{fixture,title={Explicit fixture}}")
     service = runtime.ScriptedTransport(trace())
     result = runtime.run_paperorchestra(None, materials, tmp_path / "output", service,
-        SyntheticPdf(), runtime.RuntimeConfig(allow_synthetic_pdf=True))
+        SyntheticPdf(), runtime.RuntimeConfig(max_reflections=1, allow_synthetic_pdf=True))
     report = json.loads(result.report_path.read_text())
     assert result.status == "success", result.error
     assert report["upstream"]["files"] == runtime.SOURCE_HASHES

@@ -17,6 +17,7 @@ from ...process import run_process
 from ...research import diagram
 from ...research.paper_tools import plot_source
 from ...store import IntegrityError, canonical, digest, file_digest
+from .figure_calls import dispatch_figures
 from .runtime import SOURCE_HASHES, WriteupFailure, _Abort, _OutputAbort, _parse_json, _write_json
 
 
@@ -392,12 +393,7 @@ class Plotting:
                 "source_sha256": _source_hash(materials)}
 
     def _run_figures(self, agent, workers, materials, plans):
-        """Follow PlottingAgent.run's five-worker fan-out with ordered model access.
-
-        Each worker runs the pinned single-figure agent, including its own critic
-        loop and isolated rendering. Serve the next model request of each active
-        figure in plan order so a restart always produces the same billing keys.
-        """
+        """Run five independent figure agents with stable, plan-ordered model keys."""
         stopped = Future()
 
         def process(plan, inbox):
@@ -432,6 +428,7 @@ class Plotting:
                         index, plan = entry
                         inbox = SimpleQueue()
                         active[index] = (pool.submit(process, plan, inbox), inbox)
+                    messages = []
                     for index, (job, inbox) in list(active.items()):
                         message = inbox.get()
                         if message is None:
@@ -441,10 +438,12 @@ class Plotting:
                             del active[index]
                         else:
                             args, kwargs, reply = message
-                            answer = self.call(*args, **kwargs)
-                            if args[0] == "figure_caption":
-                                captions[index] = self.runtime.calls[-1]["index"]
-                            reply.set_result(answer)
+                            messages.append((index, args, kwargs, reply))
+                    answers = dispatch_figures(self, [(args, kwargs) for _, args, kwargs, _ in messages])
+                    for (index, args, _, reply), (answer, slot) in zip(messages, answers, strict=True):
+                        if args[0] == "figure_caption":
+                            captions[index] = slot
+                        reply.set_result(answer)
             finally:
                 stopped.set_result(None)
         return [completed[i] for i in range(len(plans))]

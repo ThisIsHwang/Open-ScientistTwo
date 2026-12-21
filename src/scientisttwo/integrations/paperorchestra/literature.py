@@ -419,19 +419,19 @@ def _parallel_discovery(controller, tasks, cutoff, render, runtime, idea):
             }
             return plan
 
-    def dispatch():
+    def dispatch(*, upcoming=0):
         if job.done():
             job.result()  # propagate an early discovery or synthesis error
         if pending.done() and not response.done():
             request, ledger = pending.result()
             remaining()
-            if len(runtime.calls) + 1 > runtime.config.max_model_calls:
+            if len(runtime.calls) + upcoming + 1 > runtime.config.max_model_calls:
                 raise _Abort("PaperOrchestra model-call budget exhausted")
             channel = ControllerTransport(controller, transport.key, ledger, None)
             channel.parallel_synthesis = True
             response.set_result(channel(request))
         if response.done():
-            if len(runtime.calls) + 1 > runtime.config.max_model_calls:
+            if len(runtime.calls) + upcoming + 1 > runtime.config.max_model_calls:
                 raise _Abort("PaperOrchestra model-call budget exhausted")
             if runtime.observed_tokens + response.result().observed_tokens >= runtime.config.max_tokens:
                 raise _Abort("PaperOrchestra observed-token budget exhausted")
@@ -469,7 +469,8 @@ def prepare_literature(controller, key, best, ledger):
     cfg, store = controller.config, controller.store
     workflow = cfg.workflow
     if not (controller.allow_network_literature and workflow.network_literature):
-        raise ValueError("Hybrid literature requires authorized literature access")
+        from ...research.literature import NetworkDisabledError
+        raise NetworkDisabledError("Hybrid literature requires authorized literature access")
     if (workflow.paperorchestra_max_calls or cfg.max_calls) < 3:
         raise ValueError("Hybrid drafting requires outline, literature and section calls")
     root = Path(workflow.paperorchestra_root)

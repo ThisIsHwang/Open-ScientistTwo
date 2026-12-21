@@ -11,7 +11,7 @@ boundaries, resource limits and failure handling require implementation choices.
 | §3.2 and Table 1 | Reconstruct a subset baseline. Screen ideas there before full evaluation against the published target. Scale the approved subset implementation directly. Engineers can revise hypothesis and code after evaluation. | Up to two rounds of joint hypothesis and code refinement per candidate stage. Relative degradation constraints need an additional measured full reference. The [original grid](benchmark-grid.md) pins inputs, answers, metrics and aggregation. The operator must verify that the source data actually implement the original benchmark. A missing grid blocks live research. |
 | §3.3 | Run the initial batch, then up to four rounds with one unused seed and one evolved idea. Stop at four successes. End an unsuccessful search before drafting. | The evolver sees prior eligible trials and diagnostics. Both seed and evolved ideas start from the reproduced subset implementation. Seed-only novelty scores do not transfer to revised hypotheses. Deduplicate incoming hypotheses using canonical Unicode and whitespace. Count one terminal success per evaluated candidate, including candidates whose engineering revisions converge. The paper does not specify semantic equivalence. |
 | §3.4 | Select among successful full results. Test component removal and allow one refinement. | The planner can vary the number of removals. Six is a suggestion based on Appendix B. Reserve the cost of the actual executable plans after design review. Each removal reuses the verified incumbent measurement. Allow compliant diagnostic results to motivate a repair. Require assessed, unconfounded positive removal evidence to support a contribution. |
-| §3.5 and A.2 | [PaperOrchestra](paperorchestra.md) drafts in ICLR 2025 format. After the outline, the literature and plotting agents feed the section writer in parallel. | Up to three complete write-up attempts for recoverable generation errors, each with up to three internal editing rounds. The outline agent may choose zero or more figures. Later review responses go directly to the enhancer. The initial draft and each rebuttal revision go to ScholarPeer directly. Reference and method checks operate once on the retained manuscript after meta-review, with a bounded Writer correction if needed. GPT image generation and isolated Matplotlib replace provider-specific rendering. Local reference examples and style guides require prepared assets. |
+| §3.5 and A.2 | [PaperOrchestra](paperorchestra.md) drafts in ICLR 2025 format. After the outline, the literature and plotting agents feed the section writer in parallel. | Up to three complete write-up attempts for ordinary writer exceptions, each with up to three internal editing rounds. The outline agent may choose zero or more figures. Later review responses go directly to the enhancer. The initial draft and each rebuttal revision go to ScholarPeer directly. Reference and method checks operate once on the retained manuscript after meta-review, with a bounded Writer correction if needed. GPT image generation and isolated Matplotlib replace provider-specific rendering. Local reference examples and style guides require prepared assets. |
 | §§3.5–3.6 | [ScholarPeer](scholarpeer.md) review, rebuttal, supplemental work, enhancement and meta-review. Stop at score 8. Allow one method refinement. | Table 5 shows round zero and two subsequent feedback cycles. The planner derives the number of supplementary experiments from the review. External manuscript evaluation is separately authorized. |
 | §4.2 and Appendix B | Re-execute reported measurements separately with `live verify-scores` after research. Screen experimental code, use a separate reviewer for retrieved references and inspect implementation alignment in a coding workspace. Preserve controller measurements. | Ten repeated table reads belong to the AutoSOTA comparison. Ordinary runs compute change directly from full measurements versus the published score. A zero denominator yields no percentage. |
 | A.2 | Codex max for every research role. Scope tool access by role and record approved artifacts. | This replaces Gemini and Claude Code. Image receipts identify the Codex image tool. The underlying image model is not attested by the CLI. |
@@ -40,16 +40,17 @@ dispatch thread owns Codex requests, image attachments and the shared budget.
 Up to ten OpenAlex workers pool candidates before sequential Semantic Scholar
 verification. The pinned example passes three search workers to its Google
 agent. This implementation follows [the ten-worker experiment in Appendix C](https://arxiv.org/html/2604.05018v2#A3).
-Up to five figure workers run each figure's own critic loop. Index requests
-obey provider limits. Google-specific SDK retries and the timing
+Up to five figure workers run independent critic loops. Direct local Codex
+executes their pending model calls concurrently, with receipts in plan order.
+Index requests obey provider limits. Google-specific SDK retries and the timing
 of concurrent network calls are provider details.
 
 The [three-attempt limit](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/paper_writer_with_plotting.py#L64-L68)
-includes the first draft. Only confirmed generation errors and TeX compilation
-errors qualify for [a fresh attempt](paperorchestra.md#write-up-attempts).
-The original driver catches all ordinary exceptions. Here, an unknown charge,
-missing evidence, authorization failure or exhausted budget stops the run.
-The controller records failed attempts and preserves completed calls for resume.
+includes the first draft. Ordinary writer exceptions, including confirmed
+TeX compilation failures, qualify for [a fresh attempt](paperorchestra.md#write-up-attempts).
+Interrupts, unknown charges, evidence or integrity failures, missing authorization
+and exhausted budgets stop the run. The controller records failed attempts and
+preserves completed calls for resume.
 Experiments outside the adapter's declared operations are recorded as unsupported.
 
 ## Execution boundaries
