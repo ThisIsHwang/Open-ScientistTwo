@@ -165,7 +165,7 @@ def test_failed_initial_plot_goes_to_critic_and_recovery_is_recorded(stage):
     report, calls = stage([PLOT], ["layout", "style", "bad", fix, "good", APPROVAL, "caption"],
                           render=render)
     assert calls[3].role == "figure_critic" and not calls[3].media
-    assert "The plot failed" in calls[3].prompt
+    assert "[SYSTEM NOTICE] The plot image could not be generated" in calls[3].prompt
     assert "correct labels" in calls[4].prompt
     assert calls[5].media[0].sha256 == digest(png(2))
     assert [r["status"] for r in report["figures"][0]["renders"]] == ["failed", "success"]
@@ -211,7 +211,7 @@ def test_figure_failures_do_not_publish_partial_artifacts(stage, tmp_path, failu
 @pytest.mark.parametrize("plan", [
     None, {}, [dict(PLOT, figure_id="../escape")], [dict(PLOT, figure_id="/etc/example")],
     [PLOT, dict(PLOT, figure_id="RESULTS")], [dict(PLOT, plot_type="custom")],
-    [dict(PLOT, data_source="../experimental_log.md")],
+    [dict(PLOT, data_source="../experimental_log.md")], [dict(DIAGRAM, aspect_ratio="7:1")],
 ])
 def test_bad_or_ambiguous_plans_are_rejected(plan):
     with pytest.raises(ValueError, match="plotting plan|figure plan"):
@@ -289,6 +289,53 @@ def test_reference_pool_retrieval_and_style_are_frozen(stage, tmp_path, plan):
     guide.write_text("changed")
     with pytest.raises(IntegrityError, match="reference pool changed"):
         stage([plan], [], references=root, reference_sha256=frozen)
+
+
+@pytest.mark.parametrize("plan", [PLOT, DIAGRAM], ids=["plot", "diagram"])
+def test_paperbanana_example_fields_order_and_optional_missing_image(stage, tmp_path, plan):
+    kind = plan["plot_type"]
+    root, folder, _ = _pool(tmp_path, kind)
+    pool = [
+        {"id": f"ref_{i}", "content": {"raw": i}, "visual_intent": f"intent_{i}",
+         "caption": "secondary caption", "internal": "private metadata",
+         "path_to_gt_image": "example.png" if i == 0 else "absent.png"}
+        for i in range(201)
+    ]
+    (folder / "ref.json").write_text(json.dumps(pool))
+    selected = json.dumps({f"top10_{kind}s": ["ref_1", "ref_0"]})
+    render = "program" if kind == "plot" else digest(png(3))
+    report, calls = stage([plan], [selected, "layout", "style", render, APPROVAL, "**Caption:** Plain"],
+                          render=lambda *_: png(3), image=lambda _: png(3),
+                          references=root, reference_sha256=plotting.reference_hash(root))
+    retrieval, planner, style, visualizer, critic, caption = calls
+    for request in (retrieval, planner):
+        assert not any(fragment in request.prompt for fragment in
+                       ["example.png", "absent.png", "secondary caption", "private metadata"])
+    assert "Candidate " + kind.capitalize() + " 200:" in retrieval.prompt
+    assert ("ref_200" in retrieval.prompt) is (kind == "plot")
+    assert f"{kind.capitalize()} ID: ref_0" in retrieval.prompt
+    assert planner.prompt.index("intent_1") < planner.prompt.index("intent_0")
+    assert [m.sha256 for m in planner.media] == [digest(png(50))]
+    source = "Plot Raw Data" if kind == "plot" else "Methodology Section"
+    assert source + ': {"raw": 1}' in planner.prompt
+    assert "Detailed Description: layout\nStyle Guidelines: style-sentinel" in style.prompt
+    if kind == "diagram":
+        assert "Aspect ratio 4:3, 1k resolution" in visualizer.prompt
+        assert "do not include figure titles" in planner.prompt
+    else:
+        assert "Only provide the code without any explanations" in visualizer.prompt
+    assert f"Target {kind.capitalize()} for Critique:\nDetailed Description: style" in critic.prompt
+    assert f"Task Type: {kind}" in caption.prompt and "markdown formatting" in caption.prompt
+    assert [m.sha256 for m in caption.media] == [digest(png(3))]
+    assert report["figures"][0]["caption"] == "Plain"
+
+
+def test_duplicate_pool_identifiers_are_ambiguous(stage, tmp_path):
+    root, folder, _ = _pool(tmp_path, "plot")
+    source = folder / "ref.json"
+    source.write_text(json.dumps(json.loads(source.read_text()) * 2))
+    with pytest.raises(IntegrityError, match="Duplicate PaperBanana candidate"):
+        stage([PLOT], [], references=root, reference_sha256=plotting.reference_hash(root))
 
 
 @pytest.mark.parametrize("problem", ["escape", "symlink", "unknown", "duplicate"])
@@ -899,6 +946,25 @@ def test_five_figure_workers_can_render_together_then_accept_more_plans(stage):
     assert len(calls) == 30
     assert [i["sha256"] for i in report["figures"]] == [digest(png(i)) for i in range(6)]
     assert [i["caption"] for i in report["figures"]] == [f"Caption {i}" for i in range(6)]
+
+
+def test_caption_prefix_is_normalized_once_and_replay_keeps_raw_model_output(hybrid, monkeypatch):
+    controller, prepare, order, _, _ = hybrid
+    original = bridge.fixture_model_response
+
+    def respond(request):
+        if request["upstream_role"] == "figure_caption":
+            return {"output": "Caption: Scored results"}
+        return original(request)
+
+    monkeypatch.setattr(bridge, "fixture_model_response", respond)
+    ref = prepare()
+    saved = controller.store.json(controller.store.json(ref)["plotting_ref"])
+    assert [i["caption"] for i in saved["report"]["figures"]] == ["Scored results"] * 2
+    assert [c["raw_response"] for c in saved["calls"]
+            if c["role"] == "figure_caption"] == ["Caption: Scored results"] * 2
+    count = len(order)
+    assert prepare() == ref and len(order) == count
 
 
 def test_parallel_figures_keep_separate_critic_loops_and_caption_receipts(hybrid, monkeypatch):
