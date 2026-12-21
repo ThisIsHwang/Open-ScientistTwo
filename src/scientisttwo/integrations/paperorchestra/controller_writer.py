@@ -584,7 +584,6 @@ class ControllerTransport:
                     raise IntegrityError("The live PaperOrchestra outline must request JSON")
             # The upstream prompt determines outline length, search coverage,
             # figure count and complete TeX. Never rewrite a model's response.
-            copy_source = False
             inventory_proof = {"inventory": inventory, "upstream_role": request.role,
                 "upstream_prompt_sha256": digest(request.prompt.encode()),
                 "controller_instruction_sha256": digest(inputs["instruction"].encode()),
@@ -615,7 +614,7 @@ class ControllerTransport:
             tokens = sum(usage.get(k, 0) for k in ("input_tokens", "output_tokens"))
             if request.role == "content_refinement":
                 self.refined = True
-            return ModelResponse(result.output, tokens, self.controller.config.model, copy_source=copy_source)
+            return ModelResponse(result.output, tokens, self.controller.config.model)
         except BaseException as error:
             self.error = error
             raise
@@ -819,8 +818,7 @@ def verify_writer_tool_routes(store):
                     or sent.get("paper_diagram_generation", False) is not (role == "diagram_render")):
                 raise IntegrityError("PaperOrchestra tool route differs from sealed writer call: " + name)
             if "source_copy" in sent or "source_copy" in record:
-                from .copy_transport import verify
-                verify(sent, record, revision=revision)
+                raise IntegrityError("PaperOrchestra requires the original full writer response")
             if direct and role == "content_refinement":
                 try:
                     # Older sealed attempts have only the delimiter-based preview.

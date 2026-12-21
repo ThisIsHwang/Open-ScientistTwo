@@ -384,7 +384,10 @@ def test_draft_revision_and_resume_preserve_plan_and_seal_rendered_images(writin
             assert sorted(got) == sorted(hashes)
         for request in requests:
             role = request["upstream_role"]
-            if role in {"section_writing", "content_refinement"}:
+            if role == "content_refinement" and not index:
+                assert "Preserve these exact paths." not in request["prompt"]
+                assert INCLUDES in request["prompt"]
+            if role == "section_writing" or (role == "content_refinement" and index):
                 assert "Synthetic caption" in request["prompt"]
                 assert all(name + ".png" in request["prompt"] for name in expected)
             if role == "section_writing":
@@ -691,6 +694,8 @@ def test_official_figures_overlap_search_and_replay_once_in_runtime(hybrid, cont
     from scientisttwo.research.manuscript import build_evidence_ledger
 
     controller, prepare, order, calls, renders = hybrid
+    controller.config.workflow.paperorchestra_reflections = 3
+    controller.config.workflow.paperorchestra_ensemble = 3
     store = controller.store
     _, initial, inputs = context
     from threading import Barrier, Event, get_ident
@@ -756,6 +761,10 @@ def test_official_figures_overlap_search_and_replay_once_in_runtime(hybrid, cont
         controller, "draft", dict(inputs, sources=controller.sources, paperorchestra_literature_ref=ref),
         ledger, pdf_tools=bridge.ContainerPdfTools(IMAGE, executor=FakeContainer()))
     report = store.json(result.evidence_ref)
+    assert report["driver"]["entrypoint"] == "write_single_paper"
+    assert report["driver"]["branches"] == "verified_replay"
+    assert report["driver"]["retry_owner"] == "controller"
+    assert report["template_compatibility"]["added_packages"] == []
     assert order[len(before)] == "section_writing"
     assert order.count("literature_review") == 1
     assert report["literature"]["parallel_synthesis"] == store.json(ref)["synthesis"]
@@ -768,6 +777,12 @@ def test_official_figures_overlap_search_and_replay_once_in_runtime(hybrid, cont
     assert {key: store.read(value) for key, value in result.rendered.figure_refs.items()} == {
         "framework": png(10), "results": png(21)}
     files = store.json(report["attempt_ref"])["files"]
+    for artifact in ("time_breakdown.json", "plotting_results.json", "final_paper.pdf"):
+        assert artifact in files
+    assert files["latex_writeup/template.tex"]["sha256"] == files["literature_agent_output/updated_template.tex"]["sha256"]
+    assert files["latex_writeup/references.bib"]["sha256"] == files["literature_agent_output/references.bib"]["sha256"]
+    assert files["outline.json"]["sha256"] == files["literature_agent_output/outline_v1.json"]["sha256"]
+    assert all("source_copy" not in req for req in calls)
     # Runtime files have canonical branch order even when a different branch
     # reached the controller first. Check every prompt against the actual call.
     remaining = calls.copy()
