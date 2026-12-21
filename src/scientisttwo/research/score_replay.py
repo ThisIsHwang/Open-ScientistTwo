@@ -114,7 +114,7 @@ def reported_observations(store, integrity):
         pending.extend(item.get("input_ids", ()))
     # A documented execution failure is not a score. Never silently remove a
     # successful dependency just because its verification record disappeared.
-    for identifier in targets - integrity["observed"].keys():
+    for identifier in targets - set(integrity["observed"]):
         record = ledger["observations"].get(identifier)
         if not record or record["status"] == "success":
             raise IntegrityError("Missing reported observation " + identifier)
