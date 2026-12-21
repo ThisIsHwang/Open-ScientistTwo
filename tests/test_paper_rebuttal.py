@@ -251,6 +251,76 @@ def test_multifile_scope_is_paper_only_and_never_allowed_for_repeats():
         PaperSupplementaryDesigns(plans=[dict(plan, execution_kind="repeat")])
 
 
+def test_exhausted_controls_do_not_block_independent_tasks(campaign):
+    controller, store, _ = campaign
+    controller.config.agent_output_retries = 1
+    scripted = controller.backend.responder
+    key = "method/0/rebuttal/0"
+    ids = ["paired", "multifile", "repeat", "retained"]
+    attempts = []
+
+    def respond(role, inputs):
+        if role == "rebuttal_coder":
+            name = inputs["supplementary_plan"]["id"]
+            attempts.append(name)
+            if name in ("paired", "multifile"):
+                return dict(
+                    parent_source_ref=inputs["parent"]["parent_source_ref"],
+                    edits=[dict(path=path, before="missing anchor", after="replacement",
+                                reason="Synthetic control")
+                           for path in inputs["change_plan"]["changed_files"]],
+                    description="Invalid edit",
+                )
+        output = scripted(role, inputs)
+        if role == "peer_review" and output["score"] < 8:
+            output.update(questions=[f"Check {name}." for name in ids], concerns=[], weaknesses=[])
+        if role == "rebuttal_planner":
+            template = output["plans"][0]
+            plans = [dict(template, id=name, concern_ids=[item["id"]])
+                     for name, item in zip(ids, inputs["concerns"], strict=True)]
+            plans[1]["change_plan"] = dict(template["change_plan"],
+                                           changed_files=["custom.py", "train.py"])
+            for plan in plans[2:]:
+                plan.update(execution_kind="repeat", change_plan=None)
+            output.update(plans=plans, unaddressed_concerns=[])
+        if role == "rebuttal_coder" and inputs["supplementary_plan"]["id"] == "repeat":
+            output["seeds"] = [999]
+        return output
+
+    controller.backend.responder = respond
+    state = controller.run()
+    assert state["outcome"] == "development_improvement", state
+    assert attempts == ["paired", "paired", "multifile", "multifile", "repeat", "repeat", "retained"]
+    record = store.json(store.get("supplementary/" + key))
+    decisions = record["negotiation"]["decisions"]
+    for i, row in enumerate(decisions[:3]):
+        assert row["status"] == "unfulfilled" and row["required_evaluations"] == 0
+        assert row["plan"]["coding_failure_ref"] == store.get(
+            f"agent-output/{key}/{i}/code/output-correction/1")
+        assert record["coverage"][i]["observation_ids"] == []
+    retained, = record["executions"]
+    assert retained["plan_id"] == "retained" and retained["observation_ids"] == [key + "/matched/2"]
+    assert verify_paper(store, controller.config)[0]["verified_reviews"] == 2
+    # A final rejection alone cannot authorize skipping a task.
+    store.set(f"agent-output/{key}/2/code", store.get(f"agent-output/{key}/0/code"))
+    with pytest.raises(IntegrityError, match="Rebuttal rejection"):
+        verify_paper(store, controller.config)
+
+
+def test_uncommitted_coding_error_still_blocks_the_batch(campaign, monkeypatch):
+    controller, store, _ = campaign
+    implement = controller.implement_change
+
+    def reject(key, role, *args, **kwargs):
+        if role == "rebuttal_coder":
+            raise AgentOutputError("No committed response")
+        return implement(key, role, *args, **kwargs)
+
+    monkeypatch.setattr(controller, "implement_change", reject)
+    assert controller.run()["outcome"] == "invalid_agent_output"
+    assert not store.get("supplementary/method/0/rebuttal/0")
+
+
 @pytest.mark.parametrize("mode", ["success", "coding_failure", "screen_rejection", "protected"])
 def test_independent_reviewer_experiment_has_its_own_checked_measurement(campaign, mode):
     controller, store, roles = campaign

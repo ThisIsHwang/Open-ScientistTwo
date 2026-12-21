@@ -1512,7 +1512,9 @@ class ResearchController(ResearchStages):
                     for o in supplemental if o.status != "success"
                 ] + [
                     {"id": decision["plan"]["id"], "status": "coding_failed",
-                     "reason": "The submitted edit failed the parent patch contract."}
+                     "reason": ("The repeat handoff did not match the parent, command and seeds."
+                                if decision["plan"]["execution_kind"] == "repeat"
+                                else "The submitted edit failed the parent patch contract.")}
                     for decision in self.supplementary_records[rebuttal_key]["negotiation"]["decisions"]
                     if decision["plan"].get("coding_failure_ref")
                 ] + [
