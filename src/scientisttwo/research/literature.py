@@ -345,8 +345,12 @@ class _Requests:
         self.remaining = remaining
         self.discovery: list[dict] = []
 
-    def get(self, url: str, *, admission=None) -> dict:
+    def get(self, url: str, *, admission=None, retry_empty_openalex=False, writer_title=False) -> dict:
         _validate_url(url)
+        if retry_empty_openalex and url.partition("?")[0] != index_transport.OPENALEX:
+            raise ValueError("Candidate retries require an OpenAlex discovery request")
+        if writer_title and url.partition("?")[0] != index_transport.SEMANTIC_SCHOLAR:
+            raise ValueError("Title enrichment requires a Semantic Scholar request")
         if self.config.providers == ["browser"]:
             if not self.discovery or url not in {
                 target for target, _, _ in browser_search.metadata_requests(
@@ -363,11 +367,18 @@ class _Requests:
             "timeout": self.config.request_timeout_seconds,
             "retries": self.config.max_retries,
         }
+        if retry_empty_openalex:
+            inputs["retry_empty_openalex"] = True
+        if writer_title:
+            # The official enrichment step sends a single five-second lookup.
+            inputs.update(timeout=min(5.0, self.config.request_timeout_seconds), retries=0)
         key = "research/literature/request/" + digest(canonical(inputs))
         cached = self.store.cached(key, inputs)
         if cached is not None:
             if cached.get("body_ref"):
                 self.store.read(cached["body_ref"])
+            for ref in cached.get("empty_candidate_pages", []):
+                self.store.read(ref)
             self.receipts.append(cached)
             return cached
         if self.replay_only:
@@ -384,7 +395,7 @@ class _Requests:
             return result
         provider = urlsplit(url).hostname
         result: dict = {"key": key, "url": url}
-        for attempt in range(self.config.max_retries + 1):
+        for attempt in range(inputs["retries"] + 1):
             # Outline workers share admission and provider pacing. External I/O stays outside.
             with admission or nullcontext():
                 used = self.store.get("research/literature/request_count", 0)
@@ -400,7 +411,7 @@ class _Requests:
                 if wait:
                     time.sleep(wait)
                     self.waited += wait
-                if admission is not None and self.remaining:
+                if self.remaining and (admission is not None or retry_empty_openalex or writer_title):
                     self.remaining()
                 # Commit admission before external I/O. An interrupted admission is not retried.
                 started = _now()
@@ -418,7 +429,7 @@ class _Requests:
             try:
                 response = self.transport(
                     url,
-                    timeout=self.config.request_timeout_seconds,
+                    timeout=inputs["timeout"],
                     max_bytes=self.config.max_document_bytes,
                 )
                 if len(response.body) > self.config.max_document_bytes:
@@ -426,6 +437,16 @@ class _Requests:
                 result["http_status"] = response.status
                 if 200 <= response.status < 300:
                     ref = self.store.put(response.body, suffix="bin", kind="literature-response")
+                    if retry_empty_openalex and attempt < inputs["retries"]:
+                        try:
+                            hits = json.loads(response.body)["results"]
+                        except (ValueError, KeyError, TypeError):
+                            hits = None
+                        if not isinstance(hits, list) or not hits:
+                            # Keep unsuccessful discovery pages. The next
+                            # admission uses the same pacing and campaign cap.
+                            result.setdefault("empty_candidate_pages", []).append(ref)
+                            continue
                     result.update(status="retrieved", body_ref=ref, sha256=digest(response.body))
                     break
                 retryable = response.status in {429, 500, 502, 503, 504}
@@ -448,7 +469,7 @@ class _Requests:
                 retryable, delay = True, self.config.retry_backoff_seconds * (2**attempt)
             if url.startswith(vertex.SEARCH) and result["status"] != "rate_limited":
                 break  # Do not redispatch an ambiguous billable search.
-            if not retryable or attempt >= self.config.max_retries:
+            if not retryable or attempt >= inputs["retries"]:
                 break
             if self.waited + delay > self.config.max_wait_seconds:
                 result["retry_status"] = "wait_budget_exhausted"

@@ -4,6 +4,7 @@ from datetime import date, timedelta
 from itertools import zip_longest
 import json
 import re
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 from ..literature import SourceRecord, _normalize_arxiv, _normalize_doi, _passages
@@ -108,8 +109,36 @@ def _record(client, receipt, provider, row, lower, cutoff):
     }
 
 
-def _read(client, provider, url, lower, cutoff, *, writer=False, limit=None):
-    receipt = client.get(url)
+class _Candidate(NamedTuple):
+    title: str
+    year: int | None
+
+
+def _best_title_hit(candidate, rows, cutoff):
+    """Rank the first three dated hits before checking the winner's abstract."""
+    highest, best = 70, None
+    for item in rows[:3]:
+        if not isinstance(item, dict) or not isinstance(item.get("title"), str):
+            continue
+        try:
+            if not _publication(item, None, cutoff):
+                continue
+        except (TypeError, ValueError):
+            continue
+        score = _title_score(candidate, _Candidate(item["title"], item.get("year")))
+        if score > highest:
+            highest, best = score, item
+    return [] if best is None else [best]
+
+
+def _read(client, provider, url, lower, cutoff, *, writer=False, limit=None,
+          candidates=False, title_lookup=None):
+    if candidates:
+        receipt = client.get(url, retry_empty_openalex=True)
+    elif title_lookup:
+        receipt = client.get(url, writer_title=True)
+    else:
+        receipt = client.get(url)
     if receipt["status"] == "unknown_completion":
         raise ValueError("Uncommitted literature request")
     if receipt["status"] != "retrieved":
@@ -122,11 +151,22 @@ def _read(client, provider, url, lower, cutoff, *, writer=False, limit=None):
     except (ValueError, KeyError, TypeError):
         receipt["parse_status"] = "invalid_index_response"
         return []
+    if title_lookup:
+        items = _best_title_hit(title_lookup, items, cutoff)
     rows = []
     for item in items[: limit or client.config.max_results_per_provider]:
         if not isinstance(item, dict):
             continue
         try:
+            if candidates:
+                # A public title and publication year are sufficient to
+                # request enrichment. Only a verified S2 hit can become evidence.
+                title = item.get("title")
+                when = _publication(item, lower, cutoff)
+                if (when and not item.get("is_retracted") and isinstance(title, str)
+                        and normalize(title) and len(title) <= 4000):
+                    rows.append(_Candidate(title.strip(), int(when[0][:4])))
+                continue
             pair = _record(client, receipt, provider, item, lower, cutoff)
         except (ValueError, TypeError, AttributeError):
             continue
@@ -163,13 +203,8 @@ def _title_score(candidate, match):
 _WRITER_FIELDS = "title,authors,venue,externalIds,year,publicationDate,abstract,citationCount,journal"
 
 
-def _writer_results(client, openalex, semantic_scholar, cutoff):
-    """Prefer already verified S2 results, enriching only missing candidates.
-
-    One ranked result page per index. The upstream discovery prompt requests
-    10–15 exploration candidates or one targeted match. No need for one extra
-    HTTP call per S2 hit. All lookups use the same bounded, cached client.
-    """
+def _writer_results(client, openalex, semantic_scholar, cutoff, *, candidate_first=False):
+    """Enrich the candidate list. Preserve the old ordering for frozen v1 bundles."""
     results, seen = [], set()
     target = client.config.max_sources
 
@@ -182,14 +217,17 @@ def _writer_results(client, openalex, semantic_scholar, cutoff):
             seen.update(identities)
             results.append(pair)
 
-    for pair in semantic_scholar:
-        add(pair)
-        if len(results) >= target:
-            return results
-    for candidate, _ in openalex:
-        if len(results) >= min(10, target):
+    if not candidate_first:
+        for pair in semantic_scholar:
+            add(pair)
+            if len(results) >= target:
+                return results
+    for entry in openalex:
+        if len(results) >= (target if candidate_first else min(10, target)):
             break
-        if candidate.id in seen or "title:" + normalize(candidate.title) in seen:
+        candidate = entry if candidate_first else entry[0]
+        if (not candidate_first and candidate.id in seen
+                or "title:" + normalize(candidate.title) in seen):
             continue
         # Query only an already public indexed title. Never send the private
         # outline, research context or unreleased manuscript to an index.
@@ -200,20 +238,32 @@ def _writer_results(client, openalex, semantic_scholar, cutoff):
         )
         if client.remaining:
             client.remaining()
-        matches = _read(client, "semantic_scholar", url, None, cutoff, writer=True, limit=3)
-        if matches:
+        matches = _read(client, "semantic_scholar", url, None, cutoff, writer=True, limit=3,
+                        title_lookup=candidate if candidate_first else None)
+        if matches and candidate_first:
+            add(matches[0])
+        elif matches:
             score, best = max(
                 ((_title_score(candidate, pair[0]), pair) for pair in matches),
                 key=lambda item: item[0],
             )
             if score > 70:
                 add(best)
+    if candidate_first and len(results) < min(10, target) and (target > 1 or not openalex):
+        # A sparse OpenAlex search can leave fewer than the requested
+        # candidates. Supplement it only after every title has been resolved.
+        for pair in semantic_scholar:
+            add(pair)
+            if len(results) >= target:
+                break
     return results
 
 
-def openalex_url(query, cutoff, size, lower=None, page=1):
+def openalex_url(query, cutoff, size, lower=None, page=1, *, candidates=False):
     words = _terms(query)
     filters = ["has_abstract:true", "is_retracted:false", f"to_publication_date:{cutoff}"]
+    if candidates:
+        filters.remove("has_abstract:true")
     if lower:
         filters.append(f"from_publication_date:{lower}")
     # OpenAlex intersects search terms. Preserve the full topical query for S2 ranking.
@@ -227,16 +277,18 @@ def openalex_url(query, cutoff, size, lower=None, page=1):
                 "filter": ",".join(filters),
                 "page": page,
                 "per_page": size,
-                "select": "id,title,doi,authorships,publication_date,publication_year,primary_location,abstract_inverted_index,is_retracted",
+                "select": ("title,publication_date,publication_year,is_retracted" if candidates else
+                           "id,title,doi,authorships,publication_date,publication_year,primary_location,abstract_inverted_index,is_retracted"),
             }
         )
     )
 
 
-def index_results(client, query, cutoff, lower=None, page=1, *, writer=False, review_venues=None):
+def index_results(client, query, cutoff, lower=None, page=1, *, writer=False, review_venues=None,
+                  candidate_first=False):
     words = _terms(query)
     size = client.config.max_results_per_provider
-    oa = openalex_url(query, cutoff, size, lower, page)
+    oa = openalex_url(query, cutoff, size, lower, page, candidates=candidate_first)
     s2 = (
         SEMANTIC_SCHOLAR
         + "?"
@@ -250,10 +302,12 @@ def index_results(client, query, cutoff, lower=None, page=1, *, writer=False, re
             }
         )
     )
-    first = _read(client, "openalex", oa, lower, cutoff)
-    second = _read(client, "semantic_scholar", s2, lower, cutoff, writer=writer)
+    first = _read(client, "openalex", oa, lower, cutoff, candidates=candidate_first)
     if writer:
-        return _writer_results(client, first, second, cutoff)
+        def topical():
+            yield from _read(client, "semantic_scholar", s2, lower, cutoff, writer=True)
+        return _writer_results(client, first, topical(), cutoff, candidate_first=candidate_first)
+    second = _read(client, "semantic_scholar", s2, lower, cutoff)
     # Preserve each ranking without letting duplicates exhaust the source budget.
     results, ids, titles = [], set(), set()
     for group in zip_longest(first, second):
@@ -284,12 +338,13 @@ class IndexedLiteratureProvider:
         cutoff = date.fromisoformat(match[2]) - timedelta(days=1)
         # Keep the discovery operation in the frozen bundle query so an
         # offline audit can replay it without the original writer process.
-        writer = re.fullmatch(r"paperorchestra:(exploration|targeted) (.+)", match[1])
+        writer = re.fullmatch(r"paperorchestra(-v2)?:(exploration|targeted) (.+)", match[1])
         if writer:
-            expected = 1 if writer[1] == "targeted" else 15
+            expected = 1 if writer[2] == "targeted" else 15
             if self.requests.config.max_sources != expected:
                 raise ValueError("PaperOrchestra query differs from its frozen result count")
-            return [s for s, _ in index_results(self.requests, writer[2], cutoff, writer=True)]
+            return [s for s, _ in index_results(self.requests, writer[3], cutoff, writer=True,
+                                                candidate_first=bool(writer[1]))]
         pairs = index_results(self.requests, match[1], cutoff)
         # Seed novelty uses the two configured indexes only. A successful
         # sparse search returns to query generation. ScholarPeer's own
