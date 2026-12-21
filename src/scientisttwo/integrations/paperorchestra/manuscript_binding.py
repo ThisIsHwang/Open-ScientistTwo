@@ -426,6 +426,127 @@ helper does not turn the scripted fixture mapping into live ground truth.
         ]}
 
 
+def verify_runtime_attempt(store, report, *, identity=None):
+    """Check the controller's report against the independently sealed runtime files."""
+    from ...backends import strict_json_loads
+    from .upstream import DRIVER
+
+    def read(name):
+        entry = files[name]
+        data = store.read(entry["ref"])
+        if len(data) != entry["bytes"] or digest(data) != entry["sha256"]:
+            raise IntegrityError("PaperOrchestra sealed file differs from its manifest: " + name)
+        return data
+
+    try:
+        attempt = store.json(report["attempt_ref"])
+        files = attempt["files"]
+        frozen = report["controller_identity"]
+        added = {"attempt_ref", "controller_identity", "controller_pdf_receipts"}
+        original = strict_json_loads(read("runtime-report.json"))
+        if (attempt["schema_version"] != "paperorchestra-controller-attempt-v1"
+                or canonical(original) != canonical({k: v for k, v in report.items() if k not in added})
+                or identity is not None and canonical(frozen) != canonical(identity)
+                or not report["controller_pdf_receipts"]
+                or any(canonical(receipt["request"]["identity"]) != canonical(frozen)
+                       for receipt in report["controller_pdf_receipts"])
+                or original["status"] != "success" or original["error"] is not None
+                or original["completed_calls"] != original["model_calls"]
+                or original["runtime_sha256"] != frozen["runtime_sha256"]
+                or original["upstream"]["revision"] != frozen["upstream_revision"]
+                or original["upstream"]["files"] != frozen["upstream_sources"]
+                or original["config"]["model_name"] != frozen["model"]
+                or original["config"]["max_reflections"] != frozen["max_reflections"]
+                or original["config"]["review_ensemble"] != frozen["review_ensemble"]
+                or original["synthetic_agents"] is not frozen["synthetic_agents"]
+                or original["synthetic_pdf"] is not frozen["synthetic_pdf"]
+                or original["outputs"] != {name: digest(read(name)) for name in
+                                            ("final_paper.tex", "final_paper.pdf")}):
+            raise IntegrityError("PaperOrchestra runtime differs from its sealed attempt")
+        # Epochs predating the direct driver have no such file in the source lock.
+        managed = (DRIVER in frozen["upstream_sources"] and "revision" not in original
+                   and frozen["max_reflections"] == 3 and frozen["plotting"]["mode"] == "paperbanana"
+                   and frozen["literature_mode"] == "hybrid"
+                   and bool(original.get("literature", {}).get("parallel_synthesis")))
+        if (not managed and "driver_plan_ref" in frozen and "initial_manuscript.tex" not in files
+                or managed != ("driver" in original) or managed != ("driver_template/template.tex" in files)
+                or managed != ("time_breakdown.json" in files)):
+            raise IntegrityError("Unexpected or missing PaperOrchestra driver receipt")
+        if managed:
+            plan = store.json(frozen["driver_plan_ref"])
+            plots = store.json(plan["plotting_ref"])
+            if (plan["synthesis"] != original["literature"]["parallel_synthesis"]
+                    or plots["report"] != original["plotting"]):
+                raise IntegrityError("PaperOrchestra driver branch receipts changed")
+            replay = [store.json(plan["outline_call_ref"]), *plots["calls"]]
+            synthesis = store.json(plan["synthesis"]["call_ref"])
+            replay.append(dict(synthesis, index=len(replay) + 1))
+            _verify_driver(original, files, read, replay)
+        return files
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as error:
+        raise IntegrityError("Invalid sealed PaperOrchestra runtime evidence") from error
+
+
+def _verify_driver(report, files, read, replay):
+    """Check the audited function, stage order and original driver's file handoffs."""
+    from ...backends import strict_json_loads
+    from .runtime import SOURCE_HASHES, _parse_latex
+    from .upstream import DRIVER
+
+    expected = {
+        "path": DRIVER, "sha256": SOURCE_HASHES[DRIVER], "entrypoint": "write_single_paper",
+        "branches": "verified_replay", "retry_owner": "controller",
+        "timing_scope": "driver execution including branch replay, excluding prior discovery",
+    }
+    stages = ["official_outline_agent"]
+    if report["plotting"]["figures"]:
+        stages.append("official_plotting_agent")
+    stages.extend(["official_hybrid_literature_agent", "official_section_writing_agent",
+                   "official_content_refinement_agent", "official_formatting_loop"])
+    if (any(report["driver"].get(k) != v for k, v in expected.items())
+            or report["upstream"]["files"][DRIVER] != expected["sha256"]
+            or report["stages"] != stages):
+        raise IntegrityError("PaperOrchestra driver identity or stage order changed")
+    figures = [{"image_path": "figures/" + f["name"], "caption": f["caption"]}
+               for f in report["plotting"]["figures"]]
+    if strict_json_loads(read("plotting_results.json")) != figures:
+        raise IntegrityError("PaperOrchestra driver plotting handoff changed")
+    timing = strict_json_loads(read("time_breakdown.json"))
+    spans = ("OutlineAgent", "Parallel_Lit_and_Plot", "SectionWritingAgent", "ContentRefinementAgent")
+    if (set(timing) != {"Start_Time_Absolute", "Total_Time_Span", *spans}
+            or not all(type(t) in (int, float) and math.isfinite(t) and t >= 0 for t in timing.values())
+            or sum(timing[k] for k in spans) > timing["Total_Time_Span"] + 1e-6):
+        raise IntegrityError("PaperOrchestra driver timing receipt changed")
+    for source, destination in (
+        ("outline_v1.json", "outline.json"), ("updated_template.tex", "latex_writeup/template.tex"),
+        ("references.bib", "latex_writeup/references.bib"),
+    ):
+        if read("literature_agent_output/" + source) != read(destination):
+            raise IntegrityError("PaperOrchestra driver handoff changed: " + destination)
+    if (report["template_compatibility"]["staged_path"] != "driver_template/template.tex"
+            or digest(read("driver_template/template.tex")) != SOURCE_HASHES["templates/iclr2025/template.tex"]
+            or digest(read("latex_writeup/template.tex")) != report["literature"]["template_sha256"]):
+        raise IntegrityError("PaperOrchestra driver template changed")
+    logs = sorted(k for k in files if k.startswith("model_calls/"))
+    count = report["model_calls"]
+    if type(count) is not int or count != len(logs) or count <= len(replay):
+        raise IntegrityError("PaperOrchestra driver model log count changed")
+    roles = []
+    for index in range(1, count + 1):
+        record = strict_json_loads(read(f"model_calls/{index:03d}.json"))
+        roles.append(record["role"])
+        if index <= len(replay) and canonical(record) != canonical(replay[index - 1]):
+            raise IntegrityError("PaperOrchestra driver replay differs from original branch calls")
+        if (record["status"] != "completed" or record["index"] != index
+                or record["role"] == "section_writing" and
+                _parse_latex(record["raw_response"]).encode() != read("latex_writeup/raw_draft_paper.tex")):
+            raise IntegrityError("PaperOrchestra driver draft differs from the section writer")
+    if ([r for r in roles if r in {"outline", "literature_review", "section_writing"}]
+            != ["outline", "literature_review", "section_writing"] or roles[0] != "outline"
+            or roles[len(replay)] != "section_writing"):
+        raise IntegrityError("PaperOrchestra driver call order changed")
+
+
 def _authoritative_receipt(store, report, latex_sha256, pdf_sha256, image_digest):
     selected = report.get("authoritative_compile", {})
     if (report.get("status") != "success" or selected.get("source_tex_sha256") != latex_sha256
@@ -749,6 +870,11 @@ def verify_bound_manifest(store, manifest, *, expected_image_digest=None):
         payload = store.read(member["ref"])
         if digest(payload) != item["sha256"] or len(payload) != item["bytes"]:
             raise IntegrityError("Authoritative PaperOrchestra supporting input changed")
+    # Legacy standalone binding fixtures have only a compilation receipt.
+    identity = receipt["request"].get("identity", {})
+    if ("controller_identity" in report or "attempt_ref" in report or "driver" in report
+            or identity.get("schema_version") == "paperorchestra-controller-writer-v1"):
+        verify_runtime_attempt(store, report, identity=identity)
     return {"authoritative_source_binding": "pass", "authoritative_pdf": "pass",
         **({"binding_normalization": "pass"} if normalization_ref else {}),
         "shared_compilation_accounting": "pass", "rendered_numeric_values": "unverified" if submission else "pass",

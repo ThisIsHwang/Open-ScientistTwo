@@ -753,7 +753,8 @@ def verify_writer_tool_routes(store):
     """Determine paper tool requirements from sealed writer logs, independent of request flags."""
     from ...research.paper_tools import ENHANCERS, _documents
     from .plotting import REVIEWED_FIGURE_ROLES, figure_review_context, verify_revision_plan
-    from .runtime import _parse_refinement
+    from .runtime import _parse_enhancement
+    from .manuscript_binding import verify_runtime_attempt
 
     keys = set()
     failed = "paperorchestra/writeup-failure/"
@@ -824,7 +825,7 @@ def verify_writer_tool_routes(store):
                     # Older sealed attempts have only the delimiter-based preview.
                     expected = parent.decode() if "revision_source" in sent else parent.decode().strip()
                     source = _documents(sent).get("@revision")
-                    staged = json.loads(_parse_refinement(record["raw_response"]))
+                    staged = json.loads(_parse_enhancement(record["raw_response"]))
                 except (ValueError, KeyError, TypeError) as exc:
                     raise IntegrityError("Invalid Draft Enhancer manuscript handoff") from exc
                 if (source != expected or parent.decode() not in record["prompt"]
@@ -849,24 +850,33 @@ def verify_writer_tool_routes(store):
             raise IntegrityError("Missing or duplicate parallel literature response")
         if revision and not enhanced:
             raise IntegrityError("PaperOrchestra revision is missing its Draft Enhancer call")
+        verify_runtime_attempt(store, report)
     return keys
 
 
 def _run_official(controller, key, inputs, ledger, identity, pdf_tools, previous_latex, request, feedback):
+    from .manuscript_binding import verify_runtime_attempt
+
     store, config = controller.store, controller.config
     workflow, image = config.workflow, config.workflow.compiler_image
     root = Path(workflow.paperorchestra_root)
+    base = store.root / "paperorchestra" / digest(key.encode())[:24]
     saved = store.cached("paperorchestra/runtime/" + key, request)
     if saved is not None:
         output = Path(saved["output_directory"])
-        if not output.resolve().is_relative_to((store.root / "paperorchestra").resolve()):
-            raise IntegrityError("Cached writer output path escaped the campaign")
+        suffix = output.name.removeprefix("attempt-")
+        if (output.parent != base or output.resolve() != output or not output.name.startswith("attempt-")
+                or not suffix.isdecimal() or not int(suffix) or suffix != f"{int(suffix):04d}"
+                or store.get(f"paperorchestra-attempt/{key}/{suffix}") != saved["runtime_ref"]):
+            raise IntegrityError("Cached writer output differs from its committed attempt")
         report = store.json(saved["runtime_ref"])
-        attempt = store.json(report["attempt_ref"])
-        for name, member in attempt["files"].items():
+        files = verify_runtime_attempt(store, report, identity=identity)
+        for name, member in files.items():
             if Path(name).is_absolute() or ".." in Path(name).parts:
                 raise IntegrityError("Invalid cached writer artifact path")
             target = output / name
+            if target.resolve() != target:
+                raise IntegrityError("Invalid cached writer artifact path")
             raw = store.read(member["ref"])
             if digest(raw) != member["sha256"] or len(raw) != member["bytes"]:
                 raise IntegrityError("Cached writer output differs from its sealed attempt")
@@ -878,7 +888,6 @@ def _run_official(controller, key, inputs, ledger, identity, pdf_tools, previous
                 target.write_bytes(raw)
         return (output / "final_paper.tex", output / "final_paper.pdf", output,
                 saved["runtime_ref"])
-    base = store.root / "paperorchestra" / digest(key.encode())[:24]
     base.mkdir(parents=True, exist_ok=True)
     materials = base / "materials"
     if not materials.exists():
@@ -960,6 +969,7 @@ def _run_official(controller, key, inputs, ledger, identity, pdf_tools, previous
         if initial_draft and report.get("generation_failure"):
             raise WriteupFailure(str(result.error))
         raise AgentOutputError("PaperOrchestra writing failed: " + str(result.error))
+    verify_runtime_attempt(store, report, identity=identity)
     latex = result.final_tex.read_text()
     if previous_latex is not None and (latex == previous_latex or
             report.get("revision", {}).get("status") != "accepted"):
@@ -1012,6 +1022,22 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
         "reference_sha256": getattr(workflow, "paperorchestra_reference_sha256", None),
         "critic_rounds": 3,
     }
+    if (previous_manuscript is None and identity["max_reflections"] == 3
+            and identity["literature_mode"] == "hybrid" and identity["plotting"]["mode"] == "paperbanana"
+            and getattr(workflow, "paperorchestra_discovery", None) == "outline"
+            and workflow.paper.search_provider == "openalex_s2"):
+        # This route must never silently substitute sequential, fresh calls
+        # for one or both of the already charged parallel branches.
+        ref = inputs.get("paperorchestra_literature_ref")
+        if not ref or ref != store.get("paperorchestra-literature/" + key):
+            raise IntegrityError("Missing PaperOrchestra driver plan")
+        plan = store.json(ref)
+        if (not plan.get("plotting_ref") or not isinstance(plan.get("synthesis"), dict)
+                or not plan["synthesis"].get("call_ref")):
+            raise IntegrityError("Missing PaperOrchestra driver branch receipts")
+        store.read(plan["plotting_ref"])
+        store.read(plan["synthesis"]["call_ref"])
+        identity["driver_plan_ref"] = ref
     identity["evidence_inventory"] = authoritative_evidence_inventory(ledger)
     identity["method_protocol_context_sha256"] = digest(canonical(build_writer_context(store, ledger)))
     identity["writing_scope"] = getattr(workflow, "paperorchestra_writing_scope", "upstream")
