@@ -214,7 +214,7 @@ def test_failed_timeout_harness_cannot_supply_its_own_termination_proof(campaign
     assert len(c.cli.calls) == 1
 
 
-def test_explicit_run_and_resume_cli_opt_in(campaign, monkeypatch):
+def test_direct_run_and_resume_cli_retry_options(campaign, monkeypatch):
     from scientisttwo.cli import app
 
     c = campaign
@@ -224,12 +224,26 @@ def test_explicit_run_and_resume_cli_opt_in(campaign, monkeypatch):
     seen = []
     monkeypatch.setattr(cli, "execute", lambda *args, **kwargs: seen.append(kwargs["allow_timeout_retries"]))
     for args in (["run", str(manifest)], ["resume"]):
-        for options in ([], ["--allow-timeout-retries"]):
+        for options in ([], ["--allow-timeout-retries"], ["--no-allow-timeout-retries"]):
             result = CliRunner().invoke(cli.app, args + [str(c.store.root), "--allow-live", *options])
             assert result.exit_code == 0, result.exception
     result = CliRunner().invoke(app, ["run", str(manifest), "--allow-live", "--allow-timeout-retries"])
     assert result.exit_code == 0, result.exception
-    assert seen == [False, True, False, True, True]
+    assert seen == [None, True, False, None, True, False, True]
+    assert cli._timeout_policy(c.store, c.config, None) is True
+    assert cli._timeout_policy(c.store, c.config, False) is False
+    c.store.set("paper/cli_timeout_recovery", False)
+    assert cli._timeout_policy(c.store, c.config, None) is False
+    assert cli._timeout_policy(c.store, c.config, True) is True
+
+
+def test_cli_default_excludes_suites_and_pilots(campaign):
+    c = campaign
+    c.store.set("suite_owner", "owner")
+    assert cli._timeout_policy(c.store, c.config, None) is False
+    c.store.set("suite_owner", None)
+    c.config.development.adapter = "bundled-pilot"
+    assert cli._timeout_policy(c.store, c.config, None) is False
 
 
 def test_timeout_permission_rejected_outside_local_paper(campaign):

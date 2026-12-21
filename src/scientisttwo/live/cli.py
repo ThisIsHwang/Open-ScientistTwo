@@ -399,9 +399,21 @@ def check_provider(provider):
     return checks
 
 
+def _timeout_policy(store, config, requested):
+    """Use the CLI default only for direct local studies with the retry ledger."""
+    from ..research.codex_retry import enabled
+
+    if requested is not None:
+        return requested
+    if not enabled(store, config):
+        return False
+    # A resume without a flag must respect an explicit opt-out from the run.
+    return store.get("paper/cli_timeout_recovery", True) is True
+
+
 def execute(config, output, allow_live, allow_literature_network=False, *, executable="codex",
             allow_ade_upload=False, allow_stanford_upload=False, stanford_calibration=None,
-            allow_timeout_retries=False):
+            allow_timeout_retries=None):
     if allow_timeout_retries and config.workflow.profile != PAPER_PROFILE:
         raise ValueError("--allow-timeout-retries requires a direct local ScientistTwo paper run")
     if allow_ade_upload or allow_stanford_upload or stanford_calibration:
@@ -446,9 +458,17 @@ def execute(config, output, allow_live, allow_literature_network=False, *, execu
             runner = DevelopmentRunner(store, config, adapter, budget)
             if config.engine_version == "research-v2":
                 from ..research.live_pilot import run_prepared_live
+                retries = _timeout_policy(store, config, allow_timeout_retries)
+                if config.workflow.profile == PAPER_PROFILE:
+                    if allow_timeout_retries is not None:
+                        store.set("paper/cli_timeout_recovery", retries)
+                    if retries:
+                        typer.echo("Local timeout recovery enabled. Up to three shared retries per request. "
+                                   "A cancelled call can incur unknown charges. "
+                                   "Use --no-allow-timeout-retries to disable.", err=True)
                 state = run_prepared_live(store, config, adapter, runner, allow_live=True,
                     executable=executable, allow_network_literature=allow_literature_network,
-                    **({"allow_timeout_retries": True} if allow_timeout_retries else {}))
+                    **({"allow_timeout_retries": True} if retries else {}))
             else:
                 if executable != "codex":
                     raise ValueError("Selecting a Codex executable requires research-v2")
@@ -490,8 +510,8 @@ def execute(config, output, allow_live, allow_literature_network=False, *, execu
 def run(manifest: Path, output: Path, allow_live: bool = False, allow_literature_network: bool = False,
         executable: str = "codex", allow_ade_upload: bool = False,
         allow_stanford_upload: bool = False, stanford_calibration: Path | None = None,
-        allow_timeout_retries: bool = False):
-    """Start with frozen budgets. Timeout retries can incur additional charges of unknown size."""
+        allow_timeout_retries: bool | None = None):
+    """Run with frozen budgets. Local Codex timeout retries default on and can incur unknown charges."""
     execute(LiveSpec.model_validate_json(manifest.read_text()), output, allow_live,
             allow_literature_network, executable=executable, allow_ade_upload=allow_ade_upload,
             allow_timeout_retries=allow_timeout_retries,
@@ -512,8 +532,8 @@ def workspace_freeze(definition: Path, output: Path):
 def resume(output: Path, allow_live: bool = False, allow_literature_network: bool = False,
            executable: str = "codex", allow_ade_upload: bool = False,
            allow_stanford_upload: bool = False, stanford_calibration: Path | None = None,
-           allow_timeout_retries: bool = False):
-    """Resume the original budget. Approve unknown timeout charges again to continue after one."""
+           allow_timeout_retries: bool | None = None):
+    """Resume within the same budget and retry allowance. Local timeout recovery can incur unknown charges."""
     if not allow_live:
         raise ValueError("Resume requires --allow-live; original budget remains in force")
     if not (output / "campaign.sqlite").is_file():
