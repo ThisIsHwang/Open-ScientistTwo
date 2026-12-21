@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from scientisttwo.integrations.paperorchestra.pdf_tools import ContainerPdfTools, PdfToolsError
-from scientisttwo.integrations.paperorchestra.pdf_worker import _unicode_input, run as worker_run
+from scientisttwo.integrations.paperorchestra.pdf_worker import _tex_input, run as worker_run
 from scientisttwo.process import ProcessResult
 
 
@@ -308,11 +308,55 @@ def test_unicode_driver_is_bounded_and_ignores_untrusted_text(tmp_path):
     tex = tmp_path / "main.tex"
     tex.write_text("漢字 and José")
     (tmp_path / "image.png").write_bytes("С".encode())
-    assert _unicode_input(Path("main.tex"), tmp_path, ["main.tex", "image.png"]) == "main.tex"
+    assert _tex_input(Path("main.tex"), tmp_path, ["main.tex", "image.png"]) == "main.tex"
     tex.write_text(" " * 65535 + "Я" * 10000 + r"\unknowncommand{payload}")
-    arg = _unicode_input(Path("main.tex"), tmp_path, ["main.tex"])
+    arg = _tex_input(Path("main.tex"), tmp_path, ["main.tex"])
     assert arg.count(r"\DeclareUnicodeCharacter{042F}") == 1
     assert r"\stCyr\char23\relax" in arg
     assert "payload" not in arg and "unknowncommand" not in arg
+    unsafe = r"x}\input{other.tex"
+    (tmp_path / unsafe).write_bytes(tex.read_bytes())
     with pytest.raises(ValueError, match="Unsafe TeX input filename"):
-        _unicode_input(Path(r"x}\input{other.tex"), tmp_path, ["main.tex"])
+        _tex_input(Path(unsafe), tmp_path, [unsafe])
+    with pytest.raises(ValueError, match="Unregistered TeX input filename"):
+        _tex_input(Path("absent.tex"), tmp_path, ["main.tex"])
+
+
+@pytest.mark.parametrize("rule", [
+    "toprule", "midrule", "bottomrule", "cmidrule", "morecmidrules", "addlinespace", "specialrule",
+])
+def test_table_rules_enable_a_single_package_guard_at_compile_time(tmp_path, rule):
+    source = (r"\documentclass{article} % \usepackage{booktabs}" + "\r\n"
+              r"\begin{document} \% " + "\\" + rule + r"\end{document}").encode()
+    main = tmp_path / "draft.tex"
+    main.write_bytes(source)
+    assert _tex_input(Path(main.name), tmp_path, [main.name]) == (
+        r"\AddToHook{begindocument/before}"
+        r"{\IfPackageLoadedTF{booktabs}{}{\RequirePackage{booktabs}}}"
+        r"\input{draft.tex}"
+    )
+    assert main.read_bytes() == source
+
+
+@pytest.mark.parametrize("source", [
+    r"\usepackage{booktabs}\begin{document}\toprule",
+    r"\RequirePackage[2021/01/01]{array, booktabs, longtable}\begin{document}\midrule",
+    "\\usepackage{\n array, % package list\n booktabs}\n\\begin{document}\\bottomrule",
+    r"\begin{document}\toprules\bottomruleX\cmidrule@internal",
+    r"\begin{document}\\toprule % \midrule",
+    r"\begin{document}\verb|\toprule|\begin{verbatim}\midrule\end{verbatim}",
+    r"\begin{document}\end{document}\midrule",
+])
+def test_explicit_packages_and_inactive_examples_leave_the_driver_unchanged(tmp_path, source):
+    (tmp_path / "main.tex").write_text(source)
+    (tmp_path / "template.tex").write_text(r"\midrule")
+    assert _tex_input(Path("main.tex"), tmp_path, ["main.tex", "template.tex"]) == "main.tex"
+
+
+def test_booktabs_and_unicode_use_the_same_untouched_entrypoint(tmp_path):
+    (tmp_path / "main.tex").write_text(r"\begin{document}\toprule")
+    (tmp_path / "references.bib").write_text("Автор")
+    arg = _tex_input(Path("main.tex"), tmp_path, ["main.tex", "references.bib"])
+    assert arg.count(r"\RequirePackage{booktabs}") == 1
+    assert r"\DeclareUnicodeCharacter{0410}" in arg
+    assert arg.count(r"\input") == 1 and arg.endswith(r"\input{main.tex}")

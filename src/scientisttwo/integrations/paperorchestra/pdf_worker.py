@@ -14,7 +14,7 @@ class CompilationFailure(RuntimeError):
     """The fixed TeX command ran but rejected the generated source."""
 
 
-def _unicode_input(main, work, inputs):
+def _unicode_declarations(work, inputs):
     """Select glyphs in the pinned pdfLaTeX image without rewriting any source."""
     # AMS Washington Cyrillic (wncyr10) uses OT2 slots, not Unicode. Use
     # decimal slots explicitly to avoid font ligatures and transliteration.
@@ -35,17 +35,49 @@ def _unicode_input(main, work, inputs):
             with (work / name).open(encoding="utf-8", errors="replace") as stream:
                 for block in iter(lambda: stream.read(65536), ""):
                     used.update(glyphs.keys() & set(block))
-    if not used:
-        return str(main)
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", str(main)):
-        raise ValueError("Unsafe TeX input filename")
     # PDF ActualText keeps copy/search and pdftotext faithful to the source,
     # including for OT2 glyphs whose internal font names are Latin letters.
     return "".join(
         r"\DeclareUnicodeCharacter{%04X}{\mbox{\pdfliteral direct {/Span << /ActualText <FEFF%04X> >> BDC}"
         r"%s\pdfliteral direct {EMC}}}" % (ord(char), ord(char), glyphs[char])
         for char in sorted(used)
-    ) + r"\input{" + str(main) + "}"
+    )
+
+
+def _booktabs_hook(main):
+    """Check only the entrypoint. Classes may load booktabs indirectly."""
+    # The worker is a single-file mount. Exclude comments, escaped control
+    # symbols and examples here without evaluating any source as Python.
+    rules = re.compile(rb"\\(?:toprule|midrule|bottomrule|cmidrule|specialrule|morecmidrules|addlinespace)"
+                       rb"(?![A-Za-z@])")
+    text = main.read_bytes()
+    if not rules.search(text):
+        return ""
+    active = re.sub(
+        rb"\\\\|\\%|%[^\r\n]*(?:\r\n?|\n)?|\\verb\*?([^A-Za-z\s])[^\r\n]*?\1"
+        rb"|\\begin\{(verbatim\*?|Verbatim|lstlisting|minted)\}.*?\\end\{\2\}"
+        rb"|\\end\{document\}.*", b"", text, flags=re.S)
+    if not rules.search(active):
+        return ""
+    preamble = re.split(rb"\\begin\s*\{\s*document\s*\}", active, maxsplit=1)[0]
+    packages = re.findall(rb"\\(?:usepackage|RequirePackage)\s*(?:\[[^]]*\]\s*)?\{([^}]*)\}", preamble)
+    if any(item.strip() == b"booktabs" for group in packages for item in group.split(b",")):
+        return ""
+    # Use the kernel's actual package state after the preamble. This does
+    # not change the manuscript, template, prompts or project manifest.
+    return (r"\AddToHook{begindocument/before}"
+            r"{\IfPackageLoadedTF{booktabs}{}{\RequirePackage{booktabs}}}")
+
+
+def _tex_input(main, work, inputs):
+    if str(main) not in inputs:
+        raise ValueError("Unregistered TeX input filename")
+    declarations = _unicode_declarations(work, inputs) + _booktabs_hook(work / main)
+    if not declarations:
+        return str(main)
+    if not re.fullmatch(r"[A-Za-z0-9_./-]+", str(main)):
+        raise ValueError("Unsafe TeX input filename")
+    return declarations + r"\input{" + str(main) + "}"
 
 
 def sha(path):
@@ -131,7 +163,7 @@ def run(job, inputs, output, work, execute=subprocess.run):
         if main.is_absolute() or ".." in main.parts or main.suffix != ".tex":
             raise ValueError("Unsafe TeX main source")
         tex_command = ["pdflatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error",
-                       _unicode_input(main, work, job["inputs"])]
+                       _tex_input(main, work, job["inputs"])]
         command(tex_command)
         stem = main.stem
         auxiliary = work / (stem + ".aux")
