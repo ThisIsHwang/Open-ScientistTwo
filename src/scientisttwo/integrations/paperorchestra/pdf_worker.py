@@ -14,6 +14,40 @@ class CompilationFailure(RuntimeError):
     """The fixed TeX command ran but rejected the generated source."""
 
 
+def _unicode_input(main, work, inputs):
+    """Select glyphs in the pinned pdfLaTeX image without rewriting any source."""
+    # AMS Washington Cyrillic (wncyr10) uses OT2 slots, not Unicode. Use
+    # decimal slots explicitly to avoid font ligatures and transliteration.
+    upper = "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯЁЊЉЏІЄЂЋЈ"
+    slots = (65, 66, 86, 71, 68, 69, 17, 90, 73, 18, 75, 76, 77, 78, 79, 80,
+             82, 83, 84, 85, 70, 72, 67, 81, 88, 87, 95, 89, 94, 3, 16, 23,
+             19, 0, 1, 2, 4, 5, 6, 7, 74)
+    glyphs = {"‐": "-", "∤": r"\ensuremath{\not\mid}"}
+    for letter, slot in zip(upper, slots, strict=True):
+        for char, offset in ((letter, 0), (letter.lower(), 32 if slot >= 65 else 8)):
+            glyphs[char] = rf"\font\stCyr=wncyr10 at 1em\relax\stCyr\char{slot + offset}\relax"
+
+    # Only fixed definitions can enter the command. Do not copy metadata or
+    # arbitrary input bytes into TeX code. Other characters keep native behavior.
+    used = set()
+    for name in inputs:
+        if Path(name).suffix.lower() in {".tex", ".bib"}:
+            with (work / name).open(encoding="utf-8", errors="replace") as stream:
+                for block in iter(lambda: stream.read(65536), ""):
+                    used.update(glyphs.keys() & set(block))
+    if not used:
+        return str(main)
+    if not re.fullmatch(r"[A-Za-z0-9_./-]+", str(main)):
+        raise ValueError("Unsafe TeX input filename")
+    # PDF ActualText keeps copy/search and pdftotext faithful to the source,
+    # including for OT2 glyphs whose internal font names are Latin letters.
+    return "".join(
+        r"\DeclareUnicodeCharacter{%04X}{\mbox{\pdfliteral direct {/Span << /ActualText <FEFF%04X> >> BDC}"
+        r"%s\pdfliteral direct {EMC}}}" % (ord(char), ord(char), glyphs[char])
+        for char in sorted(used)
+    ) + r"\input{" + str(main) + "}"
+
+
 def sha(path):
     result = hashlib.sha256()
     with path.open("rb") as stream:
@@ -96,7 +130,8 @@ def run(job, inputs, output, work, execute=subprocess.run):
         main = Path(job["tex_name"])
         if main.is_absolute() or ".." in main.parts or main.suffix != ".tex":
             raise ValueError("Unsafe TeX main source")
-        tex_command = ["pdflatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", str(main)]
+        tex_command = ["pdflatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error",
+                       _unicode_input(main, work, job["inputs"])]
         command(tex_command)
         stem = main.stem
         auxiliary = work / (stem + ".aux")
