@@ -118,6 +118,23 @@ class ReviewerExperiment(MultiFileSupplementaryPlan):
     coding_failure_ref: str | None = None
 
 
+class RejectedControl(SupplementaryPlan):
+    """Controller-only record for an exhausted repeat or paired-control handoff."""
+
+    coding_failure_ref: str = Field(min_length=1)
+
+
+class RejectedMultiFileControl(MultiFileSupplementaryPlan):
+    coding_failure_ref: str = Field(min_length=1)
+
+
+# Keep failure receipts out of the planner contract and existing successful records.
+CompiledPlan = (
+    SupplementaryPlan | MultiFileSupplementaryPlan | ReviewerExperiment
+    | RejectedControl | RejectedMultiFileControl
+)
+
+
 class ConcernDisposition(Record):
     concern_ids: list[ConcernIdentifier] = Field(min_length=1, max_length=MAX_DISPOSITION_IDS)
     reason: Nonempty
@@ -145,12 +162,12 @@ class SupplementaryPlans(Record):
 
 class PaperSupplementaryPlans(SupplementaryPlans):
     # Preserve the entire paper planner response when compiling executable tasks.
-    plans: list[SupplementaryPlan | MultiFileSupplementaryPlan | ReviewerExperiment]
+    plans: list[CompiledPlan]
     unaddressed_concerns: list[ConcernDisposition]
 
 
 class SupplementaryDecision(Record):
-    plan: SupplementaryPlan | MultiFileSupplementaryPlan | ReviewerExperiment
+    plan: CompiledPlan
     status: Literal["accepted", "unfulfilled"]
     reasons: list[str]
     accepted_seeds: list[int]
@@ -359,11 +376,11 @@ def negotiate(
             )
         if plan.execution_kind == "repeat" and plan.changed_file is not None:
             reasons.append("An unchanged repeat cannot declare a changed file")
+        if getattr(plan, "coding_failure_ref", None):
+            reasons.append("The rebuttal coder exhausted its corrections without a valid implementation")
         if isinstance(plan, ReviewerExperiment):
             if not isinstance(request, PaperSupplementaryPlans):
                 reasons.append("Independent reviewer experiments require the paper profile")
-            if plan.coding_failure_ref:
-                reasons.append("The rebuttal coder exhausted its corrections without a valid implementation")
         elif isinstance(plan, MultiFileSupplementaryPlan):
             if not isinstance(request, PaperSupplementaryPlans):
                 reasons.append("Multi-file paired controls require the paper profile")

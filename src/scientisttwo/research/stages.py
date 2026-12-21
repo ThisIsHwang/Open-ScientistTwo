@@ -17,7 +17,7 @@ from .literature import (LiteratureConfig, NoveltyAssessment, SeedNoveltyAssessm
                          retrieve_literature, validate_novelty)
 from .diagnostic_stages import DiagnosticStages
 from .paper import EvidenceUnavailable, PaperStages, ablation_reference, published_comparison
-from .scholarpeer.workflow import CALLS, run_review
+from .scholarpeer.workflow import CALLS, rebuttal_rejection, run_review
 from .scholarpeer.search import ScholarSearch
 
 
@@ -783,11 +783,17 @@ class ResearchStages(PaperStages, DiagnosticStages):
         initial, decision = checked(designs)
         plans = []
         for index, (design, resolved) in enumerate(zip(designs.plans, decision.decisions, strict=True)):
+            plan = initial.plans[index]
+            kind = design.execution_kind
+            if resolved.status != "accepted" or (kind == "repeat" and not self.paper_mode):
+                plans.append(plan)
+                continue
+            code_key = f"{key}/{index}/code"
+            self.admit_block(code_key, model_calls=1,
+                             experiments=2 if kind == "paired_control" else 1, closing=True)
             candidate = original
-            if resolved.status == "accepted" and design.execution_kind == "reviewer_experiment":
-                code_key = f"{key}/{index}/code"
-                self.admit_block(code_key, model_calls=1, experiments=1, closing=True)
-                try:
+            try:
+                if kind == "reviewer_experiment":
                     candidate = self.implement_change(
                         code_key, "rebuttal_coder", recorded_hypothesis(best["idea"]),
                         best, design.change_plan, supplementary_plan=design.model_dump(),
@@ -798,39 +804,33 @@ class ResearchStages(PaperStages, DiagnosticStages):
                             "definitions. The controller runs this variant alone on the approved seeds. "
                             "Return the implementation only, never measurements.",
                     )
-                except AgentOutputError:
-                    # Only an exhausted, committed patch rejection is a coding
-                    # failure. Transport, evidence and budget errors must stop.
-                    limit = self.config.agent_output_retries
-                    last = f"{code_key}/output-correction/{limit}" if limit else code_key
-                    failure = self.store.get("agent-output/" + last)
-                    if not failure or self.store.json(failure)["status"] != "rejected":
-                        raise
-                    plans.append(initial.plans[index].model_copy(update={"coding_failure_ref": failure}))
-                    continue
-            elif resolved.status == "accepted" and design.execution_kind == "paired_control":
-                self.admit_block(f"{key}/{index}/code", model_calls=1, experiments=2, closing=True)
-                candidate = self.implement_change(f"{key}/{index}/code", "rebuttal_coder",
-                    recorded_hypothesis(best["idea"]), best, design.change_plan,
-                    supplementary_plan=design.model_dump())
-            elif self.paper_mode and resolved.status == "accepted" and design.execution_kind == "repeat":
-                # Repeat tasks still require a coding handoff. No edits are authorized.
-                code_key = f"{key}/{index}/code"
-                self.admit_block(code_key, model_calls=1, experiments=1, closing=True)
+                elif kind == "paired_control":
+                    candidate = self.implement_change(code_key, "rebuttal_coder",
+                        recorded_hypothesis(best["idea"]), best, design.change_plan,
+                        supplementary_plan=design.model_dump())
+                else:
+                    # Repeat tasks still require a coding handoff. No edits are authorized.
+                    def check_repeat(handoff, seeds=resolved.accepted_seeds):
+                        if not handoff.matches(parent, seeds):
+                            raise AgentOutputError("Rebuttal repeat must reuse the exact parent, command and seeds")
 
-                def check_repeat(handoff, seeds=resolved.accepted_seeds):
-                    if not handoff.matches(parent, seeds):
-                        raise AgentOutputError("Rebuttal repeat must reuse the exact parent, command and seeds")
-
-                self.ask(code_key, "rebuttal_coder", {
-                    "instruction": "Inspect the selected source for the approved repetition. "
-                                   "Return ReuseSnapshot with the exact parent_source_ref, command and "
-                                   "accepted seeds. Describe how to reproduce the requested measurements "
-                                   "under the supplied contract. No edits are authorized.",
-                    "parent": parent, "accepted_seeds": resolved.accepted_seeds,
-                    "supplementary_plan": design.model_dump(), "contract": self.adapter.context(),
-                }, RepeatHandoff, validator=check_repeat)
-            plans.append(initial.plans[index].model_copy(update={"candidate": candidate}))
+                    self.ask(code_key, "rebuttal_coder", {
+                        "instruction": "Inspect the selected source for the approved repetition. "
+                                       "Return ReuseSnapshot with the exact parent_source_ref, command and "
+                                       "accepted seeds. Describe how to reproduce the requested measurements "
+                                       "under the supplied contract. No edits are authorized.",
+                        "parent": parent, "accepted_seeds": resolved.accepted_seeds,
+                        "supplementary_plan": design.model_dump(), "contract": self.adapter.context(),
+                    }, RepeatHandoff, validator=check_repeat)
+            except AgentOutputError:
+                if not self.paper_mode or self.config.workflow.version != 2:
+                    raise
+                failure = rebuttal_rejection(self.store, code_key, self.config.agent_output_retries)
+                if not failure:
+                    raise
+                plans.append({**plan.model_dump(), "coding_failure_ref": failure})
+                continue
+            plans.append(plan.model_copy(update={"candidate": candidate}))
         output = plans_type(plans=plans, unaddressed_concerns=designs.unaddressed_concerns)
         self.store.set("research-supplementary-plan/" + key, self.store.put_json(output, "compiled-supplementary-plan"))
         return output

@@ -599,7 +599,39 @@ def run_review(
     }
 
 
-def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal, workflow, history):
+def rebuttal_rejection(store, code_key, corrections):
+    """Only a full chain of completed, rejected coder outputs may skip a task."""
+    from ..audit import _agent
+
+    if store.get("accepted-agent-output/" + code_key):
+        return None
+    original = None
+    for index in range(corrections + 1):
+        key = code_key + (f"/output-correction/{index}" if index else "")
+        ref = store.get("agent-output/" + key)
+        if not ref:
+            return None
+        proof = store.json(ref)
+        request, _ = _agent(store, key)
+        response = store.db.execute(
+            "SELECT output_ref FROM calls WHERE key=?", ("live-agent/" + key,)
+        ).fetchone()
+        inputs = dict(request["inputs"])
+        inputs.pop("output_correction", None)
+        if not index:
+            original = inputs
+        if (proof["status"] != "rejected" or proof["invocation_key"] != code_key
+                or proof["response_key"] != key or proof["correction"] != index
+                or proof["maximum_corrections"] != corrections
+                or proof["request_ref"] != store.get("request/" + key)
+                or proof["response_ref"] != response[0]
+                or request["role"] != "rebuttal_coder" or inputs != original):
+            raise IntegrityError("Rebuttal rejection differs from its completed coder request")
+    return ref
+
+
+def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal, workflow, history,
+                           corrections):
     """Bind each decision to the original report and the manuscript actually reviewed."""
     from ..audit import _agent, _observation
     from ..contracts import (PaperSupplementaryBatch, PaperSupplementaryDesigns, RepeatHandoff,
@@ -715,8 +747,9 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
         ) or paths != (design.change_plan.changed_files if design.change_plan else []):
             raise IntegrityError("Supplementary execution differs from the planner request")
         independent = plan.execution_kind == "reviewer_experiment"
+        failure = getattr(plan, "coding_failure_ref", None)
         code_key = f"{key}/{i}/code"
-        if independent and (decision.status == "accepted" or plan.coding_failure_ref):
+        if (independent and decision.status == "accepted") or failure:
             source = store.json(incumbent["result"]["source_tree_ref"])
             code, _ = _agent(store, code_key)
             sent = code["inputs"]
@@ -725,27 +758,20 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
             if (
                 code["role"] != "rebuttal_coder"
                 or sent["supplementary_plan"] != design.model_dump()
-                or sent["reviewer_requests"] != [c.model_dump() for c in concerns if c.id in plan.concern_ids]
-                or sent["accepted_seeds"] != seeds
-                or sent["change_plan"] != design.change_plan.model_dump()
+                or (independent and sent["reviewer_requests"] != [
+                    c.model_dump() for c in concerns if c.id in plan.concern_ids
+                ])
+                or (plan.execution_kind != "paired_control" and sent["accepted_seeds"] != seeds)
+                or (design.change_plan and sent["change_plan"] != design.change_plan.model_dump())
                 or sent["parent"]["trial_id"] != incumbent["id"]
                 or source["bundle_ref"] != parent["bundle_ref"]
                 or source["command"] != parent["command"]
             ):
-                raise IntegrityError("Independent experiment differs from the approved reviewer task")
-            if plan.coding_failure_ref:
-                failed = store.json(plan.coding_failure_ref)
-                count = failed["maximum_corrections"]
-                last = code_key + (f"/output-correction/{count}" if count else "")
-                rejected_call, _ = _agent(store, last)
-                if (failed["status"] != "rejected" or failed["invocation_key"] != code_key
-                        or failed["response_key"] != last or failed["correction"] != count
-                        or store.get("agent-output/" + last) != plan.coding_failure_ref
-                        or failed["request_ref"] != store.get("request/" + last)
-                        or rejected_call["inputs"]["supplementary_plan"] != design.model_dump()
-                        or store.get("accepted-agent-output/" + code_key)
-                        or plan.candidate.model_dump() != incumbent["candidate"]):
-                    raise IntegrityError("Rebuttal coding failure lacks a committed rejected edit")
+                raise IntegrityError("Rebuttal coder differs from the approved reviewer task")
+            if failure and (schema is not ReviewerTasks
+                            or rebuttal_rejection(store, code_key, corrections) != failure
+                            or plan.candidate.model_dump() != incumbent["candidate"]):
+                raise IntegrityError("Rebuttal coding failure lacks a committed rejection")
         if decision.status != "accepted":
             continue
         matched = f"{key}/{i}/experiment" if independent else f"{key}/matched/{plan.seed_count}"
@@ -1036,6 +1062,7 @@ def verify_reviews(store, config):
             bundle,
             rebuttal=review.score < 8 and round_id < config.review_rounds,
             workflow=config.workflow,
+            corrections=config.agent_output_retries,
             history=histories.setdefault(method, []) if cumulative else None,
         )
         previous[method, round_id] = review.score
