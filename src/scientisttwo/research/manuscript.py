@@ -866,15 +866,30 @@ def _bib_key(identifier):
     return "source" + digest(identifier.encode())[:20]
 
 
+def _bib_author(name):
+    """Keep one provider entry intact without guessing additional authors."""
+    # BibTeX understands Last, First and Last, Jr, First. More separators,
+    # empty components and a standalone "and" make a name ambiguous. Group
+    # only that entry, adding structural braces after escaping its contents.
+    parts = name.split(",")
+    escaped = tex(name)
+    if (len(parts) > 3 or any(not part.strip() for part in parts)
+            or re.search(r"(?i)(?:^|\s)and(?:\s|$)", name)):
+        return "{" + escaped + "}"
+    return escaped
+
+
 def _bibliography(sources, identifiers):
     lines = []
     for identifier in sorted(identifiers):
         source = sources[identifier]
-        fields = {"title": source["title"], "author": " and ".join(source.get("authors", [])),
+        authors = " and ".join(_bib_author(name) for name in source.get("authors", []) if name.strip())
+        fields = {"title": source["title"], "author": authors,
                   "year": source.get("year"), "doi": source.get("doi"), "url": source.get("url"),
                   "note": "Source ID: " + identifier + "; content: " + source.get("content_status", "unverified")}
         lines += ["@misc{" + _bib_key(identifier) + ",", *[
-            "  " + name + " = {" + tex(value) + "}," for name, value in fields.items()
+            "  " + name + " = {" + (value if name == "author" else tex(value)) + "},"
+            for name, value in fields.items()
             if value not in (None, "")
         ], "}", ""]
     return "\n".join(lines)

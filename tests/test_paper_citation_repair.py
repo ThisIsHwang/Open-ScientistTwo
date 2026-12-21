@@ -139,3 +139,40 @@ def test_unknown_reference_reaches_scholarpeer_and_must_be_fixed_before_release(
             verify_paper(store, controller.config)
     finally:
         store.close()
+
+
+@pytest.mark.parametrize(("name", "serialized"), [
+    ("Ada Example", "Ada Example"),
+    ("Example, Ada", "Example, Ada"),
+    ("de Example, Jr., Ada", "de Example, Jr., Ada"),
+    ("A One,B Two ,C Three,D Four", "{A One,B Two ,C Three,D Four}"),
+    ("Example, ,Ada", "{Example, ,Ada}"),
+    ("Example,", "{Example,}"),
+    ("Research and Development", "{Research and Development}"),
+    ("Data AND Systems", "{Data AND Systems}"),
+    ("Anderson, Anne", "Anderson, Anne"),
+    ("A & B, C, D, E_1", r"{A \& B, C, D, E\_1}"),
+])
+def test_bibtex_ambiguous_authors_are_literal_only_in_the_export(name, serialized):
+    authors = ["First Author", name, "Last Author"]
+    source = {"id": "item", "title": "A & B", "authors": authors.copy(), "year": 2025}
+    sources = {"item": source}
+    key = _bib_key("item")
+    bib = _bibliography(sources, sources)
+    assert bib.splitlines()[:4] == [
+        "@misc{" + key + ",",
+        r"  title = {A \& B},",
+        "  author = {First Author and " + serialized + " and Last Author},",
+        "  year = {2025},",
+    ]
+    packet = reference_packet(r"\cite{" + key + "}", bib, sources)
+    assert packet["cited_keys"] == [key]
+    assert packet["retrieved_records"][key]["authors"] == authors
+    assert source["authors"] == authors
+
+
+def test_empty_names_do_not_create_spurious_bibtex_separators():
+    source = {"title": "Anonymous", "authors": ["", "  "]}
+    assert "author =" not in _bibliography({"x": source}, ["x"])
+    source["authors"].append("A. Name")
+    assert "  author = {A. Name}," in _bibliography({"x": source}, ["x"])
