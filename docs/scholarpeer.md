@@ -53,7 +53,11 @@ indexes return current abstracts, which may have changed since publication.
 ScholarPeer tries up to three pages of the two indexes before requesting
 arXiv and Crossref for a shortfall. For optional lookups the target is two
 papers. The search log records the services used and eligible source IDs.
-An incomplete search limits novelty claims.
+An incomplete search limits novelty claims. G.7 requests two to three
+related papers. When the retrieval service supplies exactly one verified
+candidate, the reviewer can cite it alone if relevant. The review records
+the shortfall even when the candidate is unrelated. Seed novelty screening still needs two
+distinct papers.
 
 Following [ScholarPeer §3.1 and G.7](https://arxiv.org/abs/2601.22638v2),
 the initial survey, three expansions and claim-specific novelty searches

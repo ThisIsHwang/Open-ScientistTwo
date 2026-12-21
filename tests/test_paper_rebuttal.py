@@ -502,6 +502,7 @@ def test_unresolved_final_alignment_retains_review_but_cannot_certify_result(cam
 def test_rebuttal_repeat_rejects_a_changed_command(campaign):
     controller, store, roles = campaign
     scripted = controller.backend.responder
+    failures = []
 
     def respond(role, inputs):
         output = scripted(role, inputs)
@@ -509,10 +510,28 @@ def test_rebuttal_repeat_rejects_a_changed_command(campaign):
             output["plans"][0].update(execution_kind="repeat", change_plan=None)
         if role == "rebuttal_coder":
             output["command"] = ["python", "other.py"]
+        if role == "paperorchestra_model" and inputs.get("paper_draft_enhancement"):
+            marker = "--- FROZEN SCIENTISTTWO MANUSCRIPT REVISION REQUEST ---\n"
+            payload, _ = json.JSONDecoder().raw_decode(inputs["prompt"].split(marker, 1)[1])
+            failures.extend(payload["manuscript_revision"]["feedback"]["supplementary_failures"])
         return output
 
     controller.backend.responder = respond
     state = controller.run()
-    assert state["outcome"] == "invalid_agent_output"
-    assert roles.count("rebuttal_coder") and roles.count("peer_review") == 1
-    assert not store.get("supplementary/method/0/rebuttal/0")
+    # A changed command cannot execute, even when the only task is rejected.
+    # Preserve its failure for the enhancer and the next review.
+    key = "method/0/rebuttal/0"
+    assert state["outcome"] == "development_improvement", state
+    assert roles.count("rebuttal_coder") == controller.config.agent_output_retries + 1
+    assert roles.count("peer_review") == 2
+    record = store.json(store.get("supplementary/" + key))
+    decision, = record["negotiation"]["decisions"]
+    assert decision["status"] == "unfulfilled" and decision["required_evaluations"] == 0
+    assert decision["plan"]["coding_failure_ref"]
+    failure, = failures
+    assert failure["id"] == decision["plan"]["id"] and failure["status"] == "coding_failed"
+    assert "command" in failure["reason"]
+    assert not record["executions"] and not any(c["observation_ids"] for c in record["coverage"])
+    assert not any(row["kind"] == "experiment" and key in row["key"]
+                   for row in controller.budget.summary())
+    assert verify_paper(store, controller.config)[0]["verified_reviews"] == 2
