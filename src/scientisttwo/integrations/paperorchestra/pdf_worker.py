@@ -1,6 +1,7 @@
 """Trusted fixed PDF worker. Invoked only inside the pinned offline container."""
 
 import hashlib
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -35,7 +36,7 @@ def _unicode_declarations(work, inputs):
             with (work / name).open(encoding="utf-8", errors="replace") as stream:
                 for block in iter(lambda: stream.read(65536), ""):
                     used.update(glyphs.keys() & set(block))
-    # PDF ActualText keeps copy/search and pdftotext faithful to the source,
+    # PDF ActualText keeps copy/search and text extraction faithful to the source,
     # including for OT2 glyphs whose internal font names are Latin letters.
     return "".join(
         r"\DeclareUnicodeCharacter{%04X}{\mbox{\pdfliteral direct {/Span << /ActualText <FEFF%04X> >> BDC}"
@@ -86,6 +87,70 @@ def sha(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             result.update(chunk)
     return result.hexdigest()
+
+
+# This single-file worker runs inside a digest-pinned image. Never import
+# document readers in the controller or switch extractors for an old image.
+PDF_PACKAGES = {"PyMuPDF": "1.27.2", "pypdf": "6.21.4", "numpy": "2.2.6",
+                "opencv-python-headless": "4.12.0.88"}
+
+
+def _pdf_modules():
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    try:
+        if any(importlib.metadata.version(k) != v for k, v in PDF_PACKAGES.items()):
+            raise ImportError("incompatible PDF package versions")
+        import cv2
+        import numpy as np
+        import pymupdf
+        from pypdf import PdfReader
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("Incompatible PDF image. Rebuild docker/paperorchestra/Dockerfile "
+                           "with the pinned PyMuPDF, pypdf, NumPy and OpenCV wheels.") from exc
+    cv2.setNumThreads(1)
+    return pymupdf, PdfReader, np, cv2
+
+
+def _extract_text(path, pymupdf, reader):
+    """PaperOrchestra 4e3c0c0 load_paper defaults, including its size gate."""
+    try:
+        with pymupdf.open(path) as document:
+            text = "".join(page.get_text() for page in document)
+        if len(text) >= 100:
+            return text, "pymupdf"
+    except Exception:
+        # Upstream retries with pypdf for both extraction errors and short text.
+        pass
+    text = "".join(page.extract_text() for page in reader(path).pages)
+    if len(text) < 100:
+        raise ValueError("Text too short")
+    return text, "pypdf"
+
+
+def _render_grids(path, output, limit, pymupdf, np, cv2):
+    """Match pdf_to_grid_images at scale 2, retaining at most four pages."""
+    with pymupdf.open(path) as document:
+        pages = len(document)
+        if not 0 < pages <= limit:
+            raise ValueError("PDF page count exceeds the rendering limit")
+        matrix = pymupdf.Matrix(2.0, 2.0)
+        for start in range(0, pages, 4):
+            images = []
+            for index in range(start, min(start + 4, pages)):
+                page = document[index]
+                bounds = (page.rect * matrix).irect
+                if not 0 < bounds.width * bounds.height <= 8_000_000:
+                    raise ValueError("PDF page exceeds the isolated raster budget")
+                pix = page.get_pixmap(matrix=matrix)
+                images.append(np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n))
+            while len(images) < 4:
+                images.append(np.full_like(images[0], 255))
+            grid = np.vstack((np.hstack(images[:2]), np.hstack(images[2:])))
+            target = output / f"grid_{start // 4 + 1}.png"
+            if not cv2.imwrite(str(target), cv2.cvtColor(grid, cv2.COLOR_RGB2BGR)):
+                raise RuntimeError("Failed to write PDF grid")
+            del grid
+        return pages
 
 
 def bibliography_evidence(auxiliary, work, inputs):
@@ -175,15 +240,16 @@ def run(job, inputs, output, work, execute=subprocess.run):
         if pdf.is_symlink() or not pdf.is_file() or pdf.stat().st_size > job["max_output_bytes"]:
             raise ValueError("Compiler did not produce a bounded regular PDF")
         shutil.copyfile(pdf, output / "paper.pdf")
-    elif operation == "text":
-        command(["pdftotext", "-enc", "UTF-8", "/input/paper.pdf", "/output/paper.txt"])
     else:
-        info = command(["pdfinfo", "/input/paper.pdf"]).stdout.decode("utf-8", errors="strict")
-        match = re.search(r"^Pages:\s+(\d+)\s*$", info, re.MULTILINE)
-        if not match or not 0 < int(match[1]) <= job["max_pages"]:
-            raise ValueError("PDF page count exceeds the rendering limit")
-        command(["pdftoppm", "-png", "-r", "96", "-scale-to", "1600",
-                 "/input/paper.pdf", "/output/page"])
+        pymupdf, reader, np, cv2 = _pdf_modules()
+        path = work / "paper.pdf"
+        if operation == "text":
+            text, engine = _extract_text(path, pymupdf, reader)
+            (output / "paper.txt").write_bytes(text.encode("utf-8"))
+            details = {"extractor": engine, "characters": len(text)}
+        else:
+            pages = _render_grids(path, output, job["max_pages"], pymupdf, np, cv2)
+            details = {"pages": pages, "scale": 2.0, "grid": [2, 2]}
     artifacts = {}
     for path in sorted(output.iterdir()):
         if path.is_symlink() or not path.is_file():
@@ -195,6 +261,8 @@ def run(job, inputs, output, work, execute=subprocess.run):
               "outputs": artifacts, "seconds": time.monotonic() - started}
     if operation == "compile":
         report["bibliography"] = bibliography_evidence(auxiliary, work, job["inputs"])
+    else:
+        report["pdf_reader"] = {"packages": PDF_PACKAGES, **details}
     (output / "result.json").write_text(json.dumps(report, sort_keys=True))
     return report
 

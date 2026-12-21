@@ -1,14 +1,23 @@
 """Synthetic transport tests for isolated PDF execution, without a TeX host fallback."""
 
 import hashlib
+import importlib.metadata
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from scientisttwo.integrations.paperorchestra.pdf_tools import ContainerPdfTools, PdfToolsError
-from scientisttwo.integrations.paperorchestra.pdf_worker import _tex_input, run as worker_run
+from scientisttwo.integrations.paperorchestra.pdf_worker import (
+    PDF_PACKAGES,
+    _extract_text,
+    _pdf_modules,
+    _render_grids,
+    _tex_input,
+    run as worker_run,
+)
 from scientisttwo.process import ProcessResult
 
 
@@ -52,15 +61,26 @@ class FakeContainer:
         job = json.loads((mounts["/control"] / "job.json").read_text())
         output = mounts["/output"]
         payloads = {"compile": {"paper.pdf": b"%PDF-synthetic"},
-                    "text": {"paper.txt": b"Real PDF tools are container-only.\n"},
-                    "render": {"page-01.png": b"\x89PNG\r\n\x1a\nsynthetic1",
-                               "page-02.png": b"\x89PNG\r\n\x1a\nsynthetic2"}}[job["operation"]]
+                    "text": {"paper.txt": b"Real PDF tools are container-only.\n" * 4},
+                    "render": {"grid_1.png": b"\x89PNG\r\n\x1a\nsynthetic1",
+                               "grid_2.png": b"\x89PNG\r\n\x1a\nsynthetic2"}}[job["operation"]]
+        if self.mode == "wrong-grid":
+            payloads["grid_3.png"] = payloads.pop("grid_2.png")
         if self.mode == "bad-pdf":
             payloads = {"paper.pdf": b"This is not a PDF"}
         for name, payload in payloads.items():
             (output / name).write_bytes(payload)
         report = {"status": "success", "operation": job["operation"],
                   "outputs": {name: metadata(value) for name, value in payloads.items()}}
+        if job["operation"] == "render":
+            report["pdf_reader"] = dict(packages=PDF_PACKAGES, pages=5, grid=[2, 2], scale=2.0)
+        if job["operation"] == "text":
+            report["pdf_reader"] = dict(packages=PDF_PACKAGES, extractor="pymupdf",
+                                        characters=len(payloads["paper.txt"]))
+        if self.mode == "old-image":
+            report.pop("pdf_reader")
+        if self.mode == "bad-length":
+            report["pdf_reader"]["characters"] += 1
         if self.mode == "tampered":
             (output / next(iter(payloads))).write_bytes(b"tampered")
         if self.mode == "symlink":
@@ -89,7 +109,7 @@ def test_compile_text_and_render_have_pinned_isolation_and_receipts(tmp_path):
     assert pdf.read_bytes() == b"%PDF-synthetic"
     assert adapter.text(pdf).startswith("Real PDF tools")
     rendered = adapter.render(pdf, root / "rendered")
-    assert [path.name for path in rendered] == ["page-01.png", "page-02.png"]
+    assert [path.name for path in rendered] == ["grid_1.png", "grid_2.png"]
     assert adapter.synthetic is False and adapter.isolation == "container"
     assert len(adapter.receipts) == 3
     digest = implementation_identity()["integrations/paperorchestra/pdf_worker.py"]
@@ -360,3 +380,86 @@ def test_booktabs_and_unicode_use_the_same_untouched_entrypoint(tmp_path):
     assert arg.count(r"\RequirePackage{booktabs}") == 1
     assert r"\DeclareUnicodeCharacter{0410}" in arg
     assert arg.count(r"\input") == 1 and arg.endswith(r"\input{main.tex}")
+
+
+@pytest.mark.parametrize("mode", ["old-image", "wrong-grid"])
+def test_render_requires_the_pinned_grid_contract(tmp_path, mode):
+    pdf = tmp_path / "in.pdf"
+    pdf.write_bytes(b"%PDF-synthetic")
+    adapter = ContainerPdfTools(IMAGE, executor=FakeContainer(mode))
+    with pytest.raises(PdfToolsError, match="reader receipt|invalid grid"):
+        adapter.render(pdf, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_reader_requires_pinned_wheels_and_the_declared_character_count(tmp_path, monkeypatch):
+    pdf = tmp_path / "in.pdf"
+    pdf.write_bytes(b"%PDF-synthetic")
+    with pytest.raises(PdfToolsError, match="text extraction receipt"):
+        ContainerPdfTools(IMAGE, executor=FakeContainer("bad-length")).text(pdf)
+    monkeypatch.setattr(importlib.metadata, "version", lambda _: "0.0")
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "1")
+    with pytest.raises(RuntimeError, match="Rebuild docker/paperorchestra"):
+        _pdf_modules()
+
+
+def test_pdf_packages_are_hash_pinned_for_both_linux_builds():
+    recipe = (Path(__file__).parents[1] / "docker/paperorchestra/Dockerfile").read_text()
+    for name, version in PDF_PACKAGES.items():
+        line, = [line for line in recipe.splitlines() if f"'{name}=={version} " in line]
+        assert line.count("--hash=sha256:") == (1 if name == "pypdf" else 2)
+    assert "--require-hashes" in recipe and "--only-binary=:all:" in recipe
+
+
+@pytest.mark.parametrize("length,raises", [(100, False), (99, False), (100, True)])
+def test_load_paper_matches_upstream_fallback_and_page_concatenation(length, raises):
+    def primary(_):
+        if raises:
+            raise ValueError("cannot open")
+        return nullcontext([SimpleNamespace(get_text=lambda: "Α" * (length - 1)),
+                            SimpleNamespace(get_text=lambda: "B")])
+
+    def fallback(_):
+        assert raises or length < 100
+        return SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda: "C" * 99),
+                                      SimpleNamespace(extract_text=lambda: "D")])
+
+    expected = ("C" * 99 + "D", "pypdf") if raises or length < 100 else ("Α" * 99 + "B", "pymupdf")
+    assert _extract_text(None, SimpleNamespace(open=primary), fallback) == expected
+
+
+def test_load_paper_rejects_two_short_extractions():
+    page = SimpleNamespace(get_text=lambda: "x", extract_text=lambda: "y")
+    with pytest.raises(ValueError, match="Text too short"):
+        _extract_text(None, SimpleNamespace(open=lambda _: nullcontext([page])),
+                      lambda _: SimpleNamespace(pages=[page]))
+
+
+def test_pdf_grid_layout_and_blank_padding_are_upstream_compatible(tmp_path):
+    import numpy as np
+
+    class Page:
+        def __init__(self, index):
+            self.index, self.rect = index, self
+
+        def __mul__(self, matrix):
+            assert matrix == (2.0, 2.0)
+            return SimpleNamespace(irect=SimpleNamespace(width=1, height=1))
+
+        def get_pixmap(self, *, matrix):
+            assert matrix == (2.0, 2.0)
+            return SimpleNamespace(samples=bytes((self.index, 0, 100)), h=1, w=1, n=3)
+
+    saved = {}
+    document = [Page(i) for i in range(1, 6)]
+    module = SimpleNamespace(open=lambda _: nullcontext(document), Matrix=lambda x, y: (x, y))
+    cv2 = SimpleNamespace(COLOR_RGB2BGR=1, cvtColor=lambda image, mode: image[:, :, ::-1],
+                          imwrite=lambda path, image: saved.update({Path(path).name: image}) is None)
+    with pytest.raises(ValueError, match="page count"):
+        _render_grids(None, tmp_path, 4, module, np, cv2)
+    assert saved == {}
+    assert _render_grids(None, tmp_path, 5, module, np, cv2) == 5
+    assert list(saved) == ["grid_1.png", "grid_2.png"]
+    assert saved["grid_1.png"].tolist() == [[[100, 0, 1], [100, 0, 2]], [[100, 0, 3], [100, 0, 4]]]
+    white = [255, 255, 255]
+    assert saved["grid_2.png"].tolist() == [[[100, 0, 5], white], [white, white]]
