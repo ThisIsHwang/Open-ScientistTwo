@@ -19,15 +19,16 @@ import time
 from types import ModuleType, SimpleNamespace
 from typing import Protocol
 
-from ...research.paper_tools import extract_latex
 
 
-UPSTREAM_REVISION = "ca1b3fa01c2970fc7cda32d16245db38d57b3f56"
+UPSTREAM_REVISION = "4e3c0c0a9a8407653d751ca9f44e77dd7498e01b"
 UPSTREAM_URL = "https://github.com/google-research/paper-orchestra"
 # Complete executed upstream module closure and copied template closure. A new
 # revision requires a deliberate review and change to this lock.
 SOURCE_HASHES = {
-    "utils/paper_banana_utils.py": "b89caca598c5710b04819a5c86ffc158cec8ec31acf8a153cbdd87df3b4f0c58",
+    "utils/gemini_utils.py": "6728c338d7a480740f72ad69ef9b65194b8814569402a4b557f28292ef0321be",
+    "methods/paper_writer_with_plotting.py": "f2bf293617ec1f6f2b8a60e1d40f109f61f902d7d61226e123da10105d01f1f6",
+    "utils/paper_banana_utils.py": "6a36acc78ac85b10db318c6fccd77a81870d18ba8aa8357841257ebd0478e3cf",
     "methods/agents/plotting_agent.py": "5119de3077212f227aafde0659a87e582decfa950c0cf8e62da0238f87d310b0",
     "LICENSE": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
     "utils/prompt_utils.py": "72b19f8adda3b870bc797c30e1260331ce5e429c346e39b05a0ad932b858df9e",
@@ -36,7 +37,7 @@ SOURCE_HASHES = {
     "methods/agents/literature_review_agent.py": "b0eac8f21c6a3a93af07e32aa36eedff4e9ad31a228ea8fc2fd23884cc232128",
     "methods/agents/outline_agent.py": "bc1724362938e5ed2ff96f509c0d0a6169c55461b0ab860bb9cd52a4a0d7e169",
     "methods/agents/section_writing_agent.py": "747e150ee450a7ad6a9d50b6f4a31e20e643609d619e1183de7d28e83a6f015e",
-    "methods/prompts/content_refinement_agent.py": "539c0584d8e85505a17495f9a646c1551201e5a1c95264464516b1fcc5ff6a59",
+    "methods/prompts/content_refinement_agent.py": "a1a47043aa02f7c9a47723dea76a1fd131f5ac921cfcb01bc00a92fbb4ca3158",
     "methods/prompts/literature_review_agent.py": "f77594cbf49bc2115acb8cf6b3ff53c3c143e01043a12a34d34ac7861eeda8c4",
     "methods/prompts/outline_agent.py": "fb9d318dc432208cff41ee1fc340b920ca392e9db4da5dbc1d78a7493ebb2c5b",
     "methods/prompts/section_writing_agent.py": "e222611a6f57708fe8a1b8fbee73ddcc5318eac774cd46f03478118345d3a383",
@@ -52,12 +53,7 @@ SOURCE_HASHES = {
 
 
 def compatible_template(source: bytes):
-    """Add the package required by the pinned section prompt to a staged copy.
-
-    Return bytes and provenance; never write the upstream checkout. Comments are
-    masked only while locating active preamble commands, preserving every source
-    byte except the single package insertion. Reapplying is a no-op.
-    """
+    """Verify a complete template while preserving the exact upstream bytes."""
     text = source.decode("utf-8")
     active = re.sub(r"(?<!\\)%[^\r\n]*", lambda match: " " * len(match.group()), text)
     starts = list(re.finditer(r"\\begin\s*\{\s*document\s*\}", active))
@@ -68,13 +64,11 @@ def compatible_template(source: bytes):
     existing = sum(package.strip() == "booktabs" for group in packages for package in group.split(","))
     if existing > 1:
         raise ValueError("Compatibility template already declares booktabs more than once")
-    addition = "\\usepackage{booktabs}" + ("\r\n" if "\r\n" in text else "\n")
-    staged = (text[:starts[0].start()] + addition + text[starts[0].start():]).encode() if not existing else source
+    staged = source
     proof = {"schema_version": "paperorchestra-template-compatibility-v1",
              "source_sha256": _sha(source), "staged_sha256": _sha(staged),
-             "added_packages": ["booktabs"] if not existing else [],
-             "change": "single_booktabs_package_insertion" if not existing else "already_compatible",
-             "reason": "Pinned section prompt requires booktabs table rules while preserving the supplied preamble",
+             "added_packages": [], "change": "none",
+             "reason": "The isolated compiler handles missing table commands without editing writer input",
              "section_prompt_sha256": SOURCE_HASHES["methods/prompts/section_writing_agent.py"],
              "upstream_checkout_modified": False}
     return staged, proof
@@ -284,25 +278,29 @@ def _snapshot_materials(source: Path, target: Path) -> dict[str, str]:
 
 
 def _parse_json(text: str):
-    match = re.search(r"```json\s*(.*?)```", text, re.DOTALL)
-    value = json.loads(match[1] if match else text,
-                       parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+    from .upstream import response_parsers
+    value = response_parsers().parse_gemini_json_results(text)
     if not isinstance(value, (dict, list)):
         raise ValueError("Expected a JSON object or array")
+    json.dumps(value, allow_nan=False)
     return value
 
 
 def _parse_latex(text: str):
-    result = extract_latex(text)
+    from .upstream import response_parsers
+    result = response_parsers().parse_gemini_latex_results(text)
     if not result or r"\begin{document}" not in result or r"\end{document}" not in result:
         raise ValueError("Expected a complete LaTeX document")
     return result
 
 
 def _parse_refinement(text: str):
-    if "```json" not in text or "```latex" not in text:
+    from .upstream import response_parsers
+    result = response_parsers().parse_gemini_json_latex_response(text)
+    value = json.loads(result)
+    if value["json"] is None or not value["latex"]:
         raise ValueError("Content refinement requires JSON worklog and LaTeX blocks")
-    return json.dumps({"json": _parse_json(text), "latex": _parse_latex(text)}, allow_nan=False)
+    return result
 
 
 @dataclass
@@ -400,7 +398,7 @@ class _Runtime:
                 "revision: do not invent experiments, change the method, or alter recorded results. "
                 "Explicitly identify requests that the evidence cannot support in the worklog."
             )
-        if role in {"content_refinement", "format_revision", "section_writing"}:
+        if self.revision_feedback and role in {"content_refinement", "format_revision", "section_writing"}:
             figures = self.output / "latex_writeup" / "figures" / "info.json"
             if figures.exists() and (items := json.loads(figures.read_text())):
                 texts.append("Include each figure using \\includegraphics{figures/filename.png}. "
@@ -510,8 +508,8 @@ class _Runtime:
     def load(self, name):
         if name in self.modules:
             return self.modules[name]
-        if name == "utils.paper_banana_utils":
-            raise _Abort("Only the isolated plotting adapter can provide PaperBanana services")
+        if name in {"utils.paper_banana_utils", "utils.gemini_utils", "methods.paper_writer_with_plotting"}:
+            raise _Abort("Only reviewed upstream definitions can be loaded from this module")
         relative = name.replace(".", "/") + ".py"
         if relative not in SOURCE_HASHES:
             raise _Abort("Unreviewed upstream import: " + name)
@@ -706,7 +704,7 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
                               "Model calls use an explicit bounded transport instead of upstream SDKs.",
                               "PDF compilation, extraction and rendering use an isolated adapter.",
                               "This runtime records one attempt. The paper controller owns whole-draft retries.",
-                              "Strict JSON/LaTeX parsing rejects malformed responses without hidden retries.",
+                              "Pinned response parsers run without importing model clients. Controller checks validate their outputs.",
                               f"Content reflections={config.max_reflections}; review ensemble={config.review_ensemble}."],
               "stages": [], "error": None}
     if initial_bytes is not None:
@@ -738,7 +736,10 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
             if manifest["upstream_revision"] != UPSTREAM_REVISION:
                 raise _Abort("Evidence bundle targets a different PaperOrchestra revision")
             report["verified_evidence_manifest_sha256"] = expected_manifest_sha256
-        writeup = output / "latex_writeup"
+        managed = (initial_bytes is None and literature_plan is not None
+                   and literature_plan.get("plotting_ref") and literature_plan.get("synthesis")
+                   and plotting is not None and config.max_reflections == 3)
+        writeup = output / ("driver_template" if managed else "latex_writeup")
         writeup.mkdir()
         notices = output / "upstream-notices"
         notices.mkdir()
@@ -758,71 +759,76 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
         _write_json(output / "template-compatibility.json", template_proof)
         report["template_compatibility"] = template_proof
         report["adaptations"].append(
-            "The staged template includes one booktabs package declaration to satisfy the pinned section prompt; upstream template bytes remain unchanged.")
-        shutil.copyfile(materials / "references.bib", writeup / "references.bib")
-        shutil.copytree(materials / "figures", writeup / "figures")
+            "The upstream template is unchanged. The container supplies booktabs only if needed.")
         runtime.setup_modules()
-        outline = output / "outline.json"
-        if initial_bytes is None:
-            write_outline(runtime, materials, writeup, outline,
-                          cutoff=literature_plan["cutoff"] if literature_plan else None)
-            report["stages"].append("official_outline_agent")
-        direct_revision = initial_bytes is not None and submission_enhancer is not None
-        if plotting is not None and not direct_revision:
-            report["plotting"] = plotting(runtime, materials, writeup, outline)
-            if report["plotting"]["figures"]:
-                report["stages"].append("official_plotting_agent")
-        literature = output / "literature_agent_output"
-        literature.mkdir()
-        if literature_plan is not None:
-            from .literature import write_literature
-            runtime.phase = "literature_review"
-            report["literature"] = write_literature(
-                runtime, materials, writeup, outline, literature, literature_plan)
-            report["stages"].append("official_hybrid_literature_agent")
+        if managed:
+            from .upstream import write_paper
+            candidate = write_paper(runtime, writeup, literature_plan, plotting, report)
+            refinement = output / "content_refinement_workdir"
         else:
-            for name in ["citation_map.json", "references.bib"]:
-                shutil.copyfile(materials / name, literature / name)
+            shutil.copyfile(materials / "references.bib", writeup / "references.bib")
+            shutil.copytree(materials / "figures", writeup / "figures")
+            outline = output / "outline.json"
             if initial_bytes is None:
-                shutil.copyfile(outline, literature / "outline_v1.json")
-            shutil.copyfile(writeup / "template.tex", literature / "updated_template.tex")
-            report["stages"].append("adapted_frozen_literature")
-        raw_tex = writeup / "raw_draft_paper.tex"
-        if initial_bytes is None:
-            runtime.phase = "section_writing"
-            runtime.load("methods.agents.section_writing_agent").SectionWritingAgent(
-                outline_path=str(outline), template_path=str(writeup / "template.tex"),
-                idea_path=str(materials / "idea_sparse.md"),
-                experimental_log_path=str(materials / "experimental_log.md"),
-                citation_map_path=str(literature / "citation_map.json"),
-                figures_info_path=str(writeup / "figures" / "info.json"),
-                guidelines_path=str(writeup / "guidelines.md"), model_name=config.model_name,
-            ).run(output_path=str(raw_tex))
-            report["stages"].append("official_section_writing_agent")
-        else:
-            raw_tex.write_bytes(initial_bytes)
-            report["stages"].append("authoritative_parent_manuscript")
-        if not raw_tex.is_file():
-            raise _OutputAbort("Official section writer did not produce a draft")
-        refinement = output / "content_refinement_workdir"
-        shutil.copytree(writeup, refinement)
-        runtime.phase = "content_refinement"
-        if direct_revision:
-            revised = submission_enhancer(runtime, materials, writeup, raw_tex, plotting)
-            report["stages"].append("scientisttwo_draft_enhancer")
-            if plotting is not None:
-                report["plotting"] = plotting.revise(runtime, materials, refinement, revised)
+                write_outline(runtime, materials, writeup, outline,
+                              cutoff=literature_plan["cutoff"] if literature_plan else None)
+                report["stages"].append("official_outline_agent")
+            direct_revision = initial_bytes is not None and submission_enhancer is not None
+            if plotting is not None and not direct_revision:
+                report["plotting"] = plotting(runtime, materials, writeup, outline)
                 if report["plotting"]["figures"]:
                     report["stages"].append("official_plotting_agent")
-            candidate = _compile_submission(runtime, refinement, revised)
-        else:
-            candidate = runtime.load("methods.agents.content_refinement_agent").ContentRefinementAgent(
-                experimental_log_path=str(materials / "experimental_log.md"),
-                citation_map_path=str(literature / "citation_map.json"),
-                guidelines_path=str(writeup / "guidelines.md"), model_name=config.model_name,
-                max_reflections=config.max_reflections, work_dir=str(refinement),
-            ).run(texfile_path=str(raw_tex))
-            report["stages"].extend(["official_content_refinement_agent", "official_formatting_loop"])
+            literature = output / "literature_agent_output"
+            literature.mkdir()
+            if literature_plan is not None:
+                from .literature import write_literature
+                runtime.phase = "literature_review"
+                report["literature"] = write_literature(
+                    runtime, materials, writeup, outline, literature, literature_plan)
+                report["stages"].append("official_hybrid_literature_agent")
+            else:
+                for name in ["citation_map.json", "references.bib"]:
+                    shutil.copyfile(materials / name, literature / name)
+                if initial_bytes is None:
+                    shutil.copyfile(outline, literature / "outline_v1.json")
+                shutil.copyfile(writeup / "template.tex", literature / "updated_template.tex")
+                report["stages"].append("adapted_frozen_literature")
+            raw_tex = writeup / "raw_draft_paper.tex"
+            if initial_bytes is None:
+                runtime.phase = "section_writing"
+                runtime.load("methods.agents.section_writing_agent").SectionWritingAgent(
+                    outline_path=str(outline), template_path=str(writeup / "template.tex"),
+                    idea_path=str(materials / "idea_sparse.md"),
+                    experimental_log_path=str(materials / "experimental_log.md"),
+                    citation_map_path=str(literature / "citation_map.json"),
+                    figures_info_path=str(writeup / "figures" / "info.json"),
+                    guidelines_path=str(writeup / "guidelines.md"), model_name=config.model_name,
+                ).run(output_path=str(raw_tex))
+                report["stages"].append("official_section_writing_agent")
+            else:
+                raw_tex.write_bytes(initial_bytes)
+                report["stages"].append("authoritative_parent_manuscript")
+            if not raw_tex.is_file():
+                raise _OutputAbort("Official section writer did not produce a draft")
+            refinement = output / "content_refinement_workdir"
+            shutil.copytree(writeup, refinement)
+            runtime.phase = "content_refinement"
+            if direct_revision:
+                revised = submission_enhancer(runtime, materials, writeup, raw_tex, plotting)
+                report["stages"].append("scientisttwo_draft_enhancer")
+                if plotting is not None:
+                    report["plotting"] = plotting.revise(runtime, materials, refinement, revised)
+                    if report["plotting"]["figures"]:
+                        report["stages"].append("official_plotting_agent")
+                candidate = _compile_submission(runtime, refinement, revised)
+            else:
+                candidate = runtime.load("methods.agents.content_refinement_agent").ContentRefinementAgent(
+                    experimental_log_path=str(materials / "experimental_log.md"),
+                    citation_map_path=str(literature / "citation_map.json"),
+                    guidelines_path=str(writeup / "guidelines.md"), model_name=config.model_name,
+                    max_reflections=config.max_reflections, work_dir=str(refinement),
+                ).run(texfile_path=str(raw_tex))
+                report["stages"].extend(["official_content_refinement_agent", "official_formatting_loop"])
         candidate = runtime.owned_path(candidate)
         if not candidate.is_file() or candidate.read_bytes()[:5] != b"%PDF-":
             raise _Abort("Official content refinement did not produce its final PDF")
@@ -832,7 +838,8 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
                 raise _Abort("Frozen PaperOrchestra inputs changed during writing")
         final_tex, final_pdf = output / "final_paper.tex", output / "final_paper.pdf"
         shutil.copyfile(refinement / "final_refined_paper.tex", final_tex)
-        shutil.copyfile(candidate, final_pdf)
+        if candidate != final_pdf:
+            shutil.copyfile(candidate, final_pdf)
         if plotting is not None:
             from .plotting import verify_figures
             verify_figures(report["plotting"], final_tex.read_text(), refinement)

@@ -33,7 +33,7 @@ research quality or establish equivalence to the authors' private runtime.
 
 ## Operational differences
 
-The [upstream driver](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/paper_writer_with_plotting.py#L114-L158)
+The [upstream driver](https://github.com/google-research/paper-orchestra/blob/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b/methods/paper_writer_with_plotting.py#L114-L158)
 starts the literature and plotting agents together. The default controller
 does the same, including the Introduction and Related Work synthesis. A single
 dispatch thread owns Codex requests, image attachments and the shared budget.
@@ -45,7 +45,7 @@ executes their pending model calls concurrently, with receipts in plan order.
 Index requests obey provider limits. Google-specific SDK retries and the timing
 of concurrent network calls are provider details.
 
-The [three-attempt limit](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/paper_writer_with_plotting.py#L64-L68)
+The [three-attempt limit](https://github.com/google-research/paper-orchestra/blob/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b/methods/paper_writer_with_plotting.py#L64-L68)
 includes the first draft. Ordinary writer exceptions, including confirmed
 TeX compilation failures, qualify for [a fresh attempt](paperorchestra.md#write-up-attempts).
 Interrupts, unknown charges, evidence or integrity failures, missing authorization
@@ -71,8 +71,8 @@ unreplicated.
 
 ## Pinned upstream dependencies
 
-- [PaperOrchestra](https://github.com/google-research/paper-orchestra/tree/ca1b3fa01c2970fc7cda32d16245db38d57b3f56),
-  revision `ca1b3fa01c2970fc7cda32d16245db38d57b3f56`: 21 hash-locked upstream
+- [PaperOrchestra](https://github.com/google-research/paper-orchestra/tree/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b),
+  revision `4e3c0c0a9a8407653d751ca9f44e77dd7498e01b`: 23 hash-locked upstream
   files include the literature agent and its prompt. Initial ScientistTwo drafts
   use the controller's configured search provider and citation keys. Offline
   exports keep their existing library. The adapter supplies model and PDF services.

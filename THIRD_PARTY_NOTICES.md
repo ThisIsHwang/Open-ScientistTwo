@@ -8,7 +8,7 @@ Original copyright and attribution headers are retained.
 
 `src/scientisttwo/research/templates/iclr2025/` contains unmodified template assets
 copied from [PaperOrchestra](https://github.com/google-research/paper-orchestra)
-at revision `ca1b3fa01c2970fc7cda32d16245db38d57b3f56`. The adjacent
+at revision `4e3c0c0a9a8407653d751ca9f44e77dd7498e01b`. The adjacent
 `PROVENANCE.json` records the original file hashes.
 
 - `iclr2025_conference.sty` retains its ICLR/NIPS adaptation credit, including

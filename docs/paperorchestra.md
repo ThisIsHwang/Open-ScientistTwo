@@ -7,10 +7,10 @@ configures this writer and requires a PDF compiler image. See
 
 ## Source and adaptation
 
-The bundle uses [Google Research's public PaperOrchestra implementation](https://github.com/google-research/paper-orchestra/tree/ca1b3fa01c2970fc7cda32d16245db38d57b3f56)
-at revision `ca1b3fa01c2970fc7cda32d16245db38d57b3f56`. The
+The bundle uses [Google Research's public PaperOrchestra implementation](https://github.com/google-research/paper-orchestra/tree/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b)
+at revision `4e3c0c0a9a8407653d751ca9f44e77dd7498e01b`. The
 [source manifest](../src/scientisttwo/_vendor/paperorchestra/PROVENANCE.json)
-lists 21 files, including the agents, internal reviewer, prompts, plotting
+lists 23 files, including the agents, internal reviewer, prompts, plotting
 helpers, template and license. The runtime verifies file hashes before use.
 The Python distribution includes these files. See the
 [third-party notices](../THIRD_PARTY_NOTICES.md) for license and template terms.
@@ -52,7 +52,7 @@ that rejects ambiguous manuscripts.
    publishes the combined plan only after both branches succeed. Interactive
    providers retain a sequential handoff.
 2. `HybridLiteratureAgent` extracts exploratory queries and targeted citation
-   hints. The [upstream search agent](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/agents/literature_review_agent.py#L426-L460)
+   hints. The [upstream search agent](https://github.com/google-research/paper-orchestra/blob/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b/methods/agents/literature_review_agent.py#L426-L460)
    requests 10–15 papers per exploratory query and one per specific hint. The
    outline targets 10–20 sources for the Introduction and 30–50 for Related
    Work. These are discovery goals. A registry with no verified scholarly
@@ -64,7 +64,7 @@ that rejects ambiguous manuscripts.
    phase completes, Semantic Scholar queries run in outline order at most
    once per second across endpoints. The writer prefers verified Semantic Scholar hits. When the list falls short,
    it looks up OpenAlex titles on Semantic Scholar and ranks the first three
-   matches using the [upstream year bonus and threshold](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/utils/scholar_utils.py#L61-L97).
+   matches using the [upstream year bonus and threshold](https://github.com/google-research/paper-orchestra/blob/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b/utils/scholar_utils.py#L61-L97).
    A new entry needs a Semantic Scholar match, a DOI or arXiv ID, a date within
    the cutoff and a verified abstract. The controller deduplicates publication
    identifiers and normalized titles, then freezes the registry. The writer's
@@ -105,7 +105,7 @@ through the coding workspace keep their full staged artifact.
 
 ## Write-up attempts
 
-The [PaperOrchestra driver](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/paper_writer_with_plotting.py#L257-L265)
+The [PaperOrchestra driver](https://github.com/google-research/paper-orchestra/blob/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b/methods/paper_writer_with_plotting.py#L257-L265)
 permits three attempts in total. Ordinary writer exceptions restart the initial
 draft at the outline. These include malformed generations, errors processing
 completed responses and confirmed TeX compilation failures. Each new attempt
@@ -121,13 +121,13 @@ manuscript correction uses the direct enhancer path below.
 A live outline supplies a `plotting_plan` array. The outline agent decides
 which figures support the paper and may return an empty array. A revision may
 introduce the first figure or remove the last one. The pinned
-[plotting agent](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/agents/plotting_agent.py)
+[plotting agent](https://github.com/google-research/paper-orchestra/blob/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b/methods/agents/plotting_agent.py)
 uses the PaperBanana prompts for planning, styling, rendering, critique and
 captioning. The integration implements the service calls and allows up to
 three figure critique rounds. Each figure has a stable ID and a declared
 source in the research idea, experimental log or both.
 
-As in [the upstream plotting driver](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/agents/plotting_agent.py#L225-L240),
+As in [the upstream plotting driver](https://github.com/google-research/paper-orchestra/blob/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b/methods/agents/plotting_agent.py#L225-L240),
 up to five figure workers process plans concurrently. Each runs the pinned
 single-figure routine and has its own critique history. For direct local Codex,
 the controller assigns log slots in plan order, dispatches up to five pending

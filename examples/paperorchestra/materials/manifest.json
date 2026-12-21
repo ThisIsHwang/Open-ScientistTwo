@@ -59,6 +59,6 @@
     "synthetic_research_agents": true
   },
   "schema_version": "paperorchestra-evidence-bundle-v1",
-  "upstream_revision": "ca1b3fa01c2970fc7cda32d16245db38d57b3f56",
+  "upstream_revision": "4e3c0c0a9a8407653d751ca9f44e77dd7498e01b",
   "verification_scope": "Committed artifact identity and recorded values; metric recomputation and prose entailment are separate."
 }

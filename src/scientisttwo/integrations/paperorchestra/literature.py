@@ -641,7 +641,7 @@ def merge_sections(template, written, keys):
     return result, sorted(cite)
 
 
-def write_literature(runtime, materials, writeup, outline_path, output, plan):
+def write_literature(runtime, materials, writeup, outline_path, output, plan, *, publish=True):
     """Run HybridLiteratureAgent and pass its amended outline and TeX to the section writer."""
     outline = json.loads(outline_path.read_bytes())
     if digest(canonical(outline)) != plan["outline_sha256"]:
@@ -680,10 +680,13 @@ def write_literature(runtime, materials, writeup, outline_path, output, plan):
     template = writeup / "template.tex"
     updated = output / "updated_template.tex"
     keys = {v["citation_key"] for v in records}
-    merged, cited = merge_sections(template.read_text(), updated.read_text(), keys)
-    updated.write_text(merged)
-    template.write_text(merged)
-    outline_path.write_bytes((output / "outline_v1.json").read_bytes())
+    written = updated.read_text()
+    # Validate the required sections against the registry. The driver passes
+    # the upstream writer's complete template to SectionWritingAgent verbatim.
+    _, cited = merge_sections(template.read_text(), written, keys)
+    if publish:
+        template.write_bytes(updated.read_bytes())
+        outline_path.write_bytes((output / "outline_v1.json").read_bytes())
     summary = {
         "provider": plan["provider"],
         "cutoff": plan["cutoff"],
@@ -699,7 +702,7 @@ def write_literature(runtime, materials, writeup, outline_path, output, plan):
             "meets_prompt_minimum": len(cited) >= plan["prompt_minimum_citations"],
             "meets_paper_90_percent": 10 * len(cited) >= 9 * len(keys),
         } if outline_policy else {}),
-        "template_sha256": digest(merged.encode()),
+        "template_sha256": digest(updated.read_bytes()),
     }
     if proof := plan.get("synthesis"):
         if digest(canonical(summary)) != proof["summary_sha256"]:

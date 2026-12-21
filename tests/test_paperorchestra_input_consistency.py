@@ -19,17 +19,14 @@ upstream = runtime_tests.upstream
 materials = runtime_tests.materials
 
 
-def test_compatibility_template_changes_only_one_package_insertion(upstream):
+def test_pinned_template_has_no_preprocessing(upstream):
     path = upstream / "templates/iclr2025/template.tex"
     source = path.read_bytes()
     staged, proof = compatible_template(source)
-    addition = b"\\usepackage{booktabs}\n"
-    assert source.count(addition) == 0 and staged.count(addition) == 1
-    assert staged.replace(addition, b"", 1) == source
-    assert staged.index(addition) < staged.index(b"\\begin{document}")
+    assert staged == source
     assert proof["source_sha256"] == digest(source) == SOURCE_HASHES["templates/iclr2025/template.tex"]
     assert proof["staged_sha256"] == digest(staged)
-    assert proof["added_packages"] == ["booktabs"] and proof["upstream_checkout_modified"] is False
+    assert proof["added_packages"] == [] and proof["upstream_checkout_modified"] is False
     repeated, again = compatible_template(staged)
     assert repeated == staged and again["added_packages"] == []
     assert path.read_bytes() == source
@@ -40,16 +37,13 @@ def test_compatibility_template_changes_only_one_package_insertion(upstream):
 def test_existing_active_booktabs_declaration_is_preserved(declaration):
     source = ("\\documentclass{article}\n" + declaration + "\n\\begin{document}\nBody\n\\end{document}\n").encode()
     staged, proof = compatible_template(source)
-    assert staged == source and proof["change"] == "already_compatible"
+    assert staged == source and proof["change"] == "none"
 
 
 def test_commented_package_and_document_marker_are_not_active_declarations():
     source = b"% \\usepackage{booktabs}\r\n% \\begin{document}\r\n\\documentclass{article}\r\n\\begin{document}\r\nBody\\end{document}\r\n"
     staged, proof = compatible_template(source)
-    assert proof["added_packages"] == ["booktabs"]
-    assert staged.replace(b"\\usepackage{booktabs}\r\n", b"", 1) != source  # First occurrence is a comment.
-    active_addition = b"\\documentclass{article}\r\n\\usepackage{booktabs}\r\n\\begin{document}"
-    assert active_addition in staged
+    assert proof["added_packages"] == [] and source == staged
     assert compatible_template(staged)[0] == staged
 
 
@@ -65,9 +59,9 @@ def test_both_upstream_writers_receive_the_same_compatible_template(upstream, ma
     result, transport, report = runtime_tests.run(upstream, materials, tmp_path)
     assert result.status == "success", result.error
     assert [item.role for item in transport.requests[:2]] == ["outline", "section_writing"]
-    assert all(r"\usepackage{booktabs}" in item.prompt for item in transport.requests[:2])
+    assert all(r"\usepackage{booktabs}" not in item.prompt for item in transport.requests[:2])
     staged = (tmp_path / "attempt/latex_writeup/template.tex").read_bytes()
-    assert staged.count(b"\\usepackage{booktabs}") == 1
+    assert staged == (upstream / "templates/iclr2025/template.tex").read_bytes()
     assert (tmp_path / "attempt/literature_agent_output/updated_template.tex").read_bytes() == staged
     proof = json.loads((tmp_path / "attempt/template-compatibility.json").read_text())
     assert proof == report["template_compatibility"] and proof["staged_sha256"] == digest(staged)

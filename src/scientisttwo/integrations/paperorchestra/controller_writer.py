@@ -79,41 +79,6 @@ def bounded_response_instruction(policy):
     )
 
 
-# Soft targets for the initial live outline only. The domain schema, upstream
-# task, evidence and downstream full-manuscript requirements are unchanged.
-_OUTLINE_GUIDANCE = (
-    "Outline length target. Aim for 5,000 to 7,500 Unicode characters in the decoded output "
-    "string including any required fences. This is a planning target. Completeness, accurate "
-    "evidence and valid JSON take priority. Put one compact JSON object in output, retaining "
-    "the requested json fence. Use short phrases, no preface, commentary or draft prose. "
-    "Keep exactly plotting_plan, intro_related_work_plan and section_plan, with all nested "
-    "fields and types in the supplied outline specification. Reference the frozen log and idea "
-    "by precise identifiers in bullets. Preserve all required numbers, IDs, units and caveats "
-    "exactly. Avoid copying logs, repeated tables, code, protocol dumps or the example. "
-    "Plan only essential figures, typically one or two if justified. Keep each unique figure_id "
-    "short and letter-led, with title, plot_type, data_source, objective and allowed aspect_ratio. "
-    "Name the chart type for plots. Include no speculative data. "
-    "Keep macro and technical searches distinct. Prefer three focused public search_directions "
-    "within the required 3-5, and two substantive clusters within 2-4, each with its mission, "
-    "hypothesis, concise limitation_search_queries and bridge. Use short plain public terms "
-    "and respect the supplied cutoff. Retain the 10-20 and 30-50 literature goals. "
-    "Use template headings, short content_bullets and exhaustive, nonduplicated canonical "
-    "citation_hints inside the appropriate subsections for every external dependency, including "
-    "baselines, datasets, metrics, methods, models, optimizers and frameworks. Use the supplied "
-    "fallback form when uncertain. Leave verified key assignment and the citation quota to "
-    "literature synthesis. Plan grounded math, comparisons, ablations, limitations and replication. "
-    "Distinguish published targets, reproduced subsets and full results. Avoid orphan numbering. "
-    "Cover Abstract, Methodology, Experiments, Conclusion and applicable Appendix material. "
-    "Plan a concise main text within 10 pages. Aim for at most 16 rendered pages including "
-    "references and appendices for the local image reviewer. Preserve required citations."
-)
-
-_OUTLINE_REMINDER = (
-    "Complete the compact outline in one response. Aim for 5,000 to 7,500 decoded "
-    "characters. Shorten repeated prose first. Close every JSON delimiter and fence."
-)
-
-
 def authoritative_evidence_inventory(ledger):
     """Count supplied typed records, never infer measurements from an outline."""
     scope = "Counts of supplied ledger entries, not experiment runs, datasets, statistical replications or proposed outline items"
@@ -617,14 +582,9 @@ class ControllerTransport:
                     and getattr(self.controller, "paper_mode", False)):
                 if request.response_kind != "json":
                     raise IntegrityError("The live PaperOrchestra outline must request JSON")
-                inputs["response_instruction"] = (
-                    _OUTLINE_GUIDANCE + " " + inputs["response_instruction"] + " " + _OUTLINE_REMINDER
-                )
+            # The upstream prompt determines outline length, search coverage,
+            # figure count and complete TeX. Never rewrite a model's response.
             copy_source = False
-            if (not self.synthetic and getattr(self.controller, "paper_mode", False)
-                    and self.previous_latex is None):
-                from .copy_transport import offer
-                copy_source = offer(inputs)
             inventory_proof = {"inventory": inventory, "upstream_role": request.role,
                 "upstream_prompt_sha256": digest(request.prompt.encode()),
                 "controller_instruction_sha256": digest(inputs["instruction"].encode()),

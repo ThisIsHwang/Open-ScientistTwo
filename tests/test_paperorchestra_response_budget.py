@@ -91,16 +91,14 @@ def test_compact_outline_changes_only_live_paper_response_guidance(context, pape
     assert inputs["evidence_inventory"] == bridge.authoritative_evidence_inventory(ledger)
     if role == "outline":
         assert inputs["instruction"] == bridge.EVIDENCE_AUTHORITY_INSTRUCTION + " " + PROMPTS[stored["role"]]
-    # Freeze the exact decoded strings used by the controlled live comparison,
-    # including the spaces surrounding the original response instruction.
+    # Retain the original task. No local length target, figure count or topic bias.
     response = inputs["response_instruction"]
+    assert "5,000 to 7,500" not in response and "typically one or two" not in response
+    assert digest(response.encode()) == "801f598d096d1165b8d9a85f541ac45cb30137fd92c3ed9ce3c5575b05a21945"
     if paper and not synthetic and role == "outline":
-        assert digest(response.encode()) == "a4564127c42f367eae43fc57299ad12d64a57eda5ac4fd90ed559b77612445c6"
-        assert "5,000 to 7,500" in response
         assert inputs["paper_contract"]["attribution"] == {"candidate_id": "C"}
         assert transport(context)(original).raw_text == output and len(calls) == 1
-    else:
-        assert digest(response.encode()) == "801f598d096d1165b8d9a85f541ac45cb30137fd92c3ed9ce3c5575b05a21945"
+
 
 
 def test_live_paper_outline_requires_json_before_dispatch(context):
