@@ -1566,6 +1566,7 @@ class ResearchController(ResearchStages):
         return state
 
     def run(self):
+        self.interruption_code = None
         existing_spec = self.store.get("live_spec_ref")
         if existing_spec and canonical(self.store.json(existing_spec)) != canonical(self.config):
             raise IntegrityError("Frozen campaign schema differs; resume with its original pinned implementation, never rewrite its manifest")
@@ -2008,6 +2009,9 @@ class ResearchController(ResearchStages):
         except LiveBudgetExhausted as error:
             return self.finish("budget_exhausted", str(error))
         except (BackendError, AmbiguousCall, ValueError, OSError, PrerequisiteError) as error:
+            if self.paper_attempts and isinstance(error, OSError):
+                from .controller_resume import interruption_code
+                self.interruption_code = interruption_code(error)
             return self.finish("blocked", str(error), status="blocked")
         except KeyboardInterrupt:
             self.finish(
