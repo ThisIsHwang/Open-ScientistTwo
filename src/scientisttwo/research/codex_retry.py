@@ -52,6 +52,27 @@ def _transport_stderr(stderr):
     return re.sub(r"\b(?:response|output)-schema\.json\b", "", text, flags=re.I)
 
 
+def _unambiguous_metadata(event, item):
+    """Check control fields before redaction. The model's own text is never an error signal."""
+    kind = event["type"]
+    if kind == "thread.started":
+        return not (event.keys() - {"type", "thread_id"}) and (
+            "thread_id" not in event or isinstance(event["thread_id"], str)
+            and re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", event["thread_id"], re.I))
+    if kind == "turn.started":
+        return event.keys() == {"type"}
+    if kind == "turn.completed":
+        usage = event.get("usage")
+        return (event.keys() == {"type", "usage"} and isinstance(usage, dict)
+                and all(name.endswith("_tokens") and type(n) is int and n >= 0 for name, n in usage.items()))
+    if kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
+        return (event.keys() == {"type", "item"} and not (item.keys() - {"type", "id", "text", "phase", "status"})
+                and item.get("phase") in (None, "final_answer", "commentary")
+                and item.get("status", "completed") == "completed"
+                and ("id" not in item or isinstance(item["id"], str) and re.fullmatch(r"[A-Za-z0-9_-]+", item["id"])))
+    return True  # Other item types must still pass the harness and receipt checks.
+
+
 def transient_event(raw, diagnostic, *, tools, output, directory, schema, execution=False,
                     delivered=None, response_only=False):
     """Classify before redaction. Return a marker or a fixed, non-sensitive stop reason."""
@@ -62,11 +83,18 @@ def transient_event(raw, diagnostic, *, tools, output, directory, schema, execut
     clean = []
     simple = response_only and not tools and not execution and not diagnostic["event_error_codes"]
     notices, null_item, incidental = True, False, False
-    errors, agent = 0, None
+    errors, agent, ended = 0, None, False
+    errors_inside_turn = True
     for line in jsonl_lines(raw.stdout):
         event = strict_json_loads(line)
         kind, item = event["type"], event.get("item", {})
+        if ended or not _unambiguous_metadata(event, item):
+            return None, "unsafe_event_stream"
+        ended = kind == "turn.completed"
         if kind == "error":
+            if "message" in event and not isinstance(event["message"], str):
+                return None, "unsafe_event_stream"
+            errors_inside_turn &= len(clean) == 2
             errors += 1
             if "item" in event:
                 if item is not None:
@@ -83,8 +111,6 @@ def transient_event(raw, diagnostic, *, tools, output, directory, schema, execut
             if not simple or not _NOTICE.fullmatch(message):
                 notices = False
             continue
-        if kind in {"thread.started", "turn.started", "turn.completed"} and item:
-            return None, "unsafe_event_stream"
         if isinstance(item, dict):
             if item.get("type") == "error" and _DENIED.search(str(event)):
                 return None, "error_event_denial"
@@ -112,7 +138,7 @@ def transient_event(raw, diagnostic, *, tools, output, directory, schema, execut
         return None, "unsafe_event_stream"
     if narrow:
         events = [strict_json_loads(line) for line in jsonl_lines(safe)]
-        if ([item["type"] for item in events] !=
+        if (not errors_inside_turn or [item["type"] for item in events] !=
                 ["thread.started", "turn.started", "item.completed", "turn.completed"]
                 or events[2]["item"]["type"] != "agent_message"):
             return None, "unverified_response_turn"

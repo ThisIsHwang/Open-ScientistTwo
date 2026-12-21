@@ -588,3 +588,45 @@ def test_unknown_completed_message_cannot_bypass_tool_or_diagram_receipts(campai
     with pytest.raises(BackendError, match="unverified_response_turn"):
         campaign.run(role=role, inputs=inputs)
     assert len(campaign.cli.calls) == 1
+
+
+@pytest.mark.parametrize("bad", [
+    "after_completion", "after_message", "before_turn", "refusal", "nested_denial", "start",
+    "extra_item", "legacy_list", "network_null", "usage_metadata",
+])
+def test_redaction_cannot_hide_ambiguous_completed_events(campaign, bad):
+    c = campaign
+    response_turn(c, "", error=dict(ERROR))
+    events = c.cli.events
+    if bad in ("after_completion", "after_message", "before_turn"):
+        event = events.pop(2)
+        events.insert({"after_completion": 4, "after_message": 3, "before_turn": 1}[bad], event)
+    elif bad == "refusal":
+        events[3]["item"]["refusal"] = "access denied"
+    elif bad == "nested_denial":
+        events[4] = {**COMPLETED, "error": {"message": "access denied"}}
+    elif bad == "start":
+        events[1]["error"] = "blocked"
+    elif bad == "extra_item":
+        events[3]["status"] = "failed"
+    elif bad == "legacy_list":
+        c.cli.events = [{"type": "error", "message": ["transient"]}, COMPLETED]
+    elif bad == "network_null":
+        c.cli.events = [{"type": "error", "code": "connection_error", "message": None}, COMPLETED]
+    elif bad == "usage_metadata":
+        events[4] = {**COMPLETED, "usage": {**COMPLETED["usage"], "diagnostic": "refused"}}
+    with pytest.raises(BackendError, match="unsafe_event_stream|unverified_response_turn"):
+        c.run()
+    row, = c.budget.summary()
+    assert len(c.cli.calls) == 1 and row["tokens"] == 12
+    assert not c.store.json(row["result_ref"])["retryable"]
+
+
+def test_realistic_metadata_does_not_confuse_research_text_with_a_denial(campaign):
+    c = campaign
+    response_turn(c, "", error=dict(ERROR), answer={"answer": "Research on refusal and access denied messages"})
+    c.cli.events[0]["thread_id"] = "00000000-0000-0000-0000-000000000001"
+    c.cli.events[3]["item"].update(id="item_0", phase="final_answer")
+    c.cli.events[4] = {**COMPLETED, "usage": {**COMPLETED["usage"], "cached_input_tokens": 2}}
+    assert c.run().answer == "paid-once" and len(c.cli.calls) == 2
+    live_pilot.paper_dispatches(c.store, c.config, completed=True)
