@@ -44,6 +44,15 @@ def response_parsers():
     }, re=re, json=json, Dict=Dict, Any=Any)
 
 
+class _Receipt(Future):
+    """Replay is synchronous. Waiting on the owner's own thread would deadlock."""
+
+    def result(self, timeout=None):
+        if not self.done():
+            raise IntegrityError("Both writing branches must be submitted before replay")
+        return super().result(timeout=timeout)
+
+
 class _ReceiptReplay:
     """The two agents already ran concurrently during literature preparation.
 
@@ -66,7 +75,7 @@ class _ReceiptReplay:
     def submit(self, job):
         if job.__name__ not in {"run_plotting_agent", "run_literature_agent"} or job.__name__ in self.jobs:
             raise IntegrityError("Unexpected PaperOrchestra branch")
-        result = Future()
+        result = _Receipt()
         self.jobs[job.__name__] = (job, result)
         if len(self.jobs) == 2:
             for name in ("run_plotting_agent", "run_literature_agent"):

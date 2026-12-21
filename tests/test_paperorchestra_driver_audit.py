@@ -193,3 +193,53 @@ def test_driver_rejects_rehashed_replay_logs_and_impossible_timing(draft):
         reseal(draft, report, path, canonical(data))
         with pytest.raises(IntegrityError, match="driver (replay|timing)"):
             verify_runtime_attempt(draft.store, report)
+
+
+def test_receipt_replay_never_waits_for_its_own_thread():
+    from scientisttwo.integrations.paperorchestra.upstream import _ReceiptReplay
+
+    def run_literature_agent():
+        return "literature"
+
+    def run_plotting_agent():
+        return "plotting"
+
+    with _ReceiptReplay(2) as executor:
+        literature = executor.submit(run_literature_agent)
+        with pytest.raises(IntegrityError, match="Both writing branches"):
+            literature.result(timeout=0.01)
+        plots = executor.submit(run_plotting_agent)
+        assert (literature.result(), plots.result()) == ("literature", "plotting")
+        with pytest.raises(IntegrityError, match="Unexpected"):
+            executor.submit(run_plotting_agent)
+
+
+def test_official_driver_forwards_failure_once_to_the_durable_attempt_loop(tmp_path):
+    from scientisttwo.integrations.paperorchestra.runtime import bundled_upstream_root
+    from scientisttwo.integrations.paperorchestra.upstream import write_paper
+
+    calls = []
+
+    class Outline:
+        def __init__(self, **options):
+            pass
+
+        def run(self, **inputs):
+            calls.append(inputs)
+            raise ValueError("outline failure")
+
+    runtime = SimpleNamespace(
+        root=bundled_upstream_root(), output=tmp_path, config=SimpleNamespace(model_name="local"),
+        load=lambda module: SimpleNamespace(
+            OutlineAgent=Outline, SectionWritingAgent=object, ContentRefinementAgent=object,
+        ),
+    )
+    materials = tmp_path / "raw_materials"
+    materials.mkdir()
+    for name in ["experimental_log.md", "idea_sparse.md"]:
+        (materials / name).write_text("evidence")
+    report = {"stages": []}
+    with pytest.raises(ValueError, match="outline failure"):
+        write_paper(runtime, runtime.root / "templates/iclr2025", {"cutoff": "2026-01-01"}, None, report)
+    assert len(calls) == 1
+    assert report["driver"]["retry_owner"] == "controller"

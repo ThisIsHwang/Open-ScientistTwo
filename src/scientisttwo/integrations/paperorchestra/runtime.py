@@ -304,6 +304,7 @@ def _parse_refinement(text: str):
 
 def _parse_enhancement(text: str) -> str:
     """Bind the ScientistTwo revision to exactly what the isolated editor previewed."""
+    from ...backends import strict_json_loads
     from ...research.paper_tools import extract_latex
 
     source = extract_latex(text)
@@ -312,10 +313,9 @@ def _parse_enhancement(text: str) -> str:
     )
     if not blocks or text.count("```") != 4:
         raise ValueError("Expected one fenced JSON worklog and one fenced LaTeX manuscript")
-    worklog = json.loads(blocks[1])
+    worklog = strict_json_loads(blocks[1])
     if not isinstance(worklog, (dict, list)):
         raise ValueError("Expected a JSON object or array for the enhancement worklog")
-    json.dumps(worklog, allow_nan=False)
     begin, end = source.find(r"\begin{document}"), source.find(r"\end{document}")
     if begin < 0 or end <= begin:
         raise ValueError("Expected a complete LaTeX document")

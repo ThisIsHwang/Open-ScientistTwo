@@ -471,7 +471,7 @@ def test_paper_alignment_shares_only_declared_public_helper_code(tmp_path, monke
         store.close()
 
 
-@pytest.mark.parametrize("log", ["{", "null", "42", '{"value": NaN}', '{}\n```\n```json\n{}'])
+@pytest.mark.parametrize("log", ["{", "null", "42", '{"key":1,"key":2}', '{"value": NaN}', '{}\n```\n```json\n{}'])
 def test_enhancer_does_not_accept_malformed_or_ambiguous_worklogs(log):
     from scientisttwo.integrations.paperorchestra.runtime import _parse_enhancement
 
