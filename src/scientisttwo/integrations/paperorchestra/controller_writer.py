@@ -579,6 +579,11 @@ class ControllerTransport:
                 inputs["response_instruction"] = (
                     _OUTLINE_GUIDANCE + " " + inputs["response_instruction"] + " " + _OUTLINE_REMINDER
                 )
+            copy_source = False
+            if (not self.synthetic and getattr(self.controller, "paper_mode", False)
+                    and self.previous_latex is None):
+                from .copy_transport import offer
+                copy_source = offer(inputs)
             inventory_proof = {"inventory": inventory, "upstream_role": request.role,
                 "upstream_prompt_sha256": digest(request.prompt.encode()),
                 "controller_instruction_sha256": digest(inputs["instruction"].encode()),
@@ -609,7 +614,7 @@ class ControllerTransport:
             tokens = sum(usage.get(k, 0) for k in ("input_tokens", "output_tokens"))
             if request.role == "content_refinement":
                 self.refined = True
-            return ModelResponse(result.output, tokens, self.controller.config.model)
+            return ModelResponse(result.output, tokens, self.controller.config.model, copy_source=copy_source)
         except BaseException as error:
             self.error = error
             raise
@@ -810,6 +815,9 @@ def verify_writer_tool_routes(store):
                     or sent.get("paper_draft_enhancement", False) is not enhance
                     or sent.get("paper_diagram_generation", False) is not (role == "diagram_render")):
                 raise IntegrityError("PaperOrchestra tool route differs from sealed writer call: " + name)
+            if "source_copy" in sent or "source_copy" in record:
+                from .copy_transport import verify
+                verify(sent, record, revision=revision)
             if direct and role == "content_refinement":
                 try:
                     # Older sealed attempts have only the delimiter-based preview.

@@ -146,6 +146,7 @@ class ModelResponse:
     raw_text: str
     observed_tokens: int = 0
     model_name: str = "scripted"
+    copy_source: bool = False
 
 
 class ModelTransport(Protocol):
@@ -436,14 +437,18 @@ class _Runtime:
             if self.observed_tokens > self.config.max_tokens:
                 raise _Abort("PaperOrchestra observed-token threshold crossed; no further calls allowed")
             try:
-                parsed = parser(response.raw_text)
+                upstream_text = response.raw_text
+                if response.copy_source:
+                    from .copy_transport import decode
+                    upstream_text, record["source_copy"] = decode(role, request.prompt, response.raw_text)
+                parsed = parser(upstream_text)
                 if parsed is None:
                     raise ValueError("Upstream model output did not parse")
             except (ValueError, TypeError, KeyError, AttributeError) as error:
                 raise WriteupFailure(str(error)) from error
             record["status"] = "completed"
             _write_json(log, record)
-            return {"raw_response": response.raw_text, "parsed_response": parsed}
+            return {"raw_response": upstream_text, "parsed_response": parsed}
         except _Abort as error:
             record.update(status="stopped", error=str(error))
             _write_json(log, record)

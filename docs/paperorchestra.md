@@ -91,6 +91,18 @@ The live operations log records dispatch order. The runtime transcript presents
 the branches in a fixed order for replay. The `parallel_synthesis` field binds
 the literature call, evidence and section summary to that transcript.
 
+## Long responses
+
+The outline instruction gives a soft length target and retains the full
+planning schema. A live initial draft can copy unchanged sections from the
+exact TeX supplied in that call. The model may emit a short digest reference
+on a line of its own for each unchanged section. New or edited sections still
+require complete text. The transport reconstructs the document before either
+the TeX parser or the formatting agent consumes it. The model receipt keeps
+the original answer and the runtime records digests of the source sections
+and both versions of the response. Audits recompute the expansion. Revisions
+through the coding workspace keep their full staged artifact.
+
 ## Write-up attempts
 
 The [PaperOrchestra driver](https://github.com/google-research/paper-orchestra/blob/ca1b3fa01c2970fc7cda32d16245db38d57b3f56/methods/paper_writer_with_plotting.py#L257-L265)
