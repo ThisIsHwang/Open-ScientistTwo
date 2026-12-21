@@ -792,6 +792,17 @@ def _verify_full_set_change(store, config, key, incumbent, feedback):
     request, payload = _agent(store, comparison_key)
     inputs = request["inputs"]
     verdict = ResultComparison.model_validate(payload)
+    measured = store.json(store.get("paper/baseline"))["reproduced"].get("full")
+    reference = compare_observations(config, result, _observation(store, measured["id"])) if measured else None
+    gain = compare_observations(config, result, _observation(store, incumbent))
+    frozen = published_comparison(
+        config, result, reference, synthetic=store.get("live_backend", {}).get("synthetic") is True
+    )
+    improved = gain["valid"] and frozen["improved"] and gain.get("delta", 0) > 0
+    if config.workflow.version == 2:
+        expected = {**gain, "baseline_guardrails": frozen, "improved": improved}
+        require(canonical(inputs.get("comparison")) == canonical(expected),
+                "full-set comparison differs from measured results: " + key)
     promote = verdict.decision == "Good" and inputs["comparison"]["improved"]
     require(
         request["role"] == "result_comparison" and request["schema"] == ResultComparison.model_json_schema()
@@ -803,16 +814,7 @@ def _verify_full_set_change(store, config, key, incumbent, feedback):
         and trial["decision"]["decision"] == ("Good" if promote else "Bad"),
         "full-set result comparison changed: " + key,
     )
-    if promote:
-        measured = store.json(store.get("paper/baseline"))["reproduced"].get("full")
-        reference = compare_observations(config, result, _observation(store, measured["id"])) if measured else None
-        gain = compare_observations(config, result, _observation(store, incumbent))
-        require(
-            gain["valid"] and gain["delta"] > 0 and published_comparison(
-                config, result, reference, synthetic=store.get("live_backend", {}).get("synthetic") is True
-            )["improved"],
-            "full-set promotion without strict improvement: " + key,
-        )
+    require(not promote or improved, "full-set promotion without strict improvement: " + key)
     return key if promote else incumbent
 
 
@@ -949,6 +951,34 @@ def _verify_ablation_reference(store, config, stage, incumbent):
     return controls, diagnostics
 
 
+def _verify_removal_losses(store, config, incumbent, controls, diagnostics, inputs):
+    """Recover each signed difference from the selected run and the executed removal."""
+    from .audit import _observation
+
+    spec = config.development
+    reference = observation_metrics(spec, _observation(store, incumbent))
+    expected = {}
+    for row in controls:
+        key = row["id"]
+        if row["status"] != "success" or key in diagnostics:
+            continue
+        removed = observation_metrics(spec, _observation(store, key))
+        differences = {}
+        for name, rule in metric_specs(spec).items():
+            delta = reference[name] - removed[name]
+            require(math.isfinite(delta), "non-finite ablation difference")
+            differences[name] = -delta if rule.direction == "minimize" else delta
+        expected[key] = {
+            "design": store.json(store.get("ablation-design/" + key.removesuffix("/control"))),
+            "removal_loss": differences[spec.metric],
+            "removal_loss_by_metric": differences,
+        }
+    eligible = {k: v for k, v in expected.items() if v["removal_loss"] > 0}
+    require(canonical(inputs.get("measured_controls")) == canonical(expected)
+            and canonical(inputs.get("eligible_controls")) == canonical(eligible),
+            "ablation critique differs from measured removal losses")
+
+
 def _verify_full_set_refinements(store, config, outcome):
     """Replay only the changes authorized by the recorded ablation and meta decisions."""
     from .audit import _agent
@@ -963,7 +993,7 @@ def _verify_full_set_refinements(store, config, outcome):
         prefix = f"method/{method}"
         for cycle in range(config.ablation_refinements + 1):
             stage = f"{prefix}/ablation/{cycle}"
-            diagnostics = {}
+            controls, diagnostics = [], {}
             if reuse:
                 controls, diagnostics = _verify_ablation_reference(store, config, stage, incumbent)
             ref = store.get("paper/attribution/" + stage)
@@ -985,19 +1015,14 @@ def _verify_full_set_refinements(store, config, outcome):
             if config.workflow.version == 2:
                 inputs = request["inputs"]
                 if protocol.get("control_review") == "ablation_critic":
-                    require(
-                        inputs["measured_controls"].keys() == {
-                            c["id"] for c in controls if c["status"] == "success" and c["id"] not in diagnostics
-                        }
-                        and inputs["eligible_controls"] == {
-                            k: v for k, v in inputs["measured_controls"].items() if v["removal_loss"] > 0
-                        },
-                        "critic did not receive all compliant measurements",
-                    )
+                    require(reuse and canonical(inputs["candidate"]) == canonical(
+                        store.cached("live-trial/" + incumbent, {"key": incumbent})
+                    ), "ablation critique used a different incumbent trial")
+                    _verify_removal_losses(store, config, incumbent, controls, diagnostics, inputs)
                 require(
                     inputs.get("diagnostic_controls", {}) == record.get("diagnostic_controls", {}) == diagnostics
-                    and inputs["measured_controls"] == record["measured_controls"]
-                    and inputs["eligible_controls"] == record["eligible_controls"]
+                    and canonical(inputs["measured_controls"]) == canonical(record["measured_controls"])
+                    and canonical(inputs["eligible_controls"]) == canonical(record["eligible_controls"])
                     and not diagnostics.keys() & (inputs["measured_controls"].keys()
                                                   | inputs["eligible_controls"].keys())
                     and set(critique["supporting_control_ids"]) <= inputs["eligible_controls"].keys(),

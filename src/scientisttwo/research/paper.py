@@ -484,6 +484,8 @@ class PaperStages:
                     * (1 if metric.direction == "maximize" else -1)
                     for name, metric in metric_specs(spec).items()
                 }
+                if not all(math.isfinite(loss) for loss in losses.values()):
+                    raise EvidenceUnavailable("Non-finite ablation difference for " + control.id)
                 measured[control.id] = {
                     "design": design,
                     "removal_loss": losses[spec.metric],

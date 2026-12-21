@@ -616,6 +616,14 @@ def test_substantive_revision_repeats_ablation_and_review(tmp_path, rejection):
         assert roles.count("full_set_engineer") == 1
         assert roles.count("result_comparison") == (0 if rejection == "rules" else 1)
         assert "refine" not in roles and not store.get("request/meta/0/implement")
+        if rejection == "guardrails":
+            # The injected failure above disagrees with the raw measurements.
+            # The controller keeps the incumbent and replay must detect the drift.
+            assert store.get("paper/result")["best"]["id"] != "meta/0"
+            assert roles.count("ablation_planner") == roles.count("paper_meta") == 1
+            with pytest.raises(IntegrityError, match="comparison differs from measured results"):
+                verify_paper(store, c.config)
+            return
         report = verify_paper(store, c.config)[0]
         assert report["full_set_refinements"] == 1
         if rejection:

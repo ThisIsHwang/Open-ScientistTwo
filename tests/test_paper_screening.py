@@ -355,3 +355,37 @@ def test_ablation_execution_failure_is_incomplete_evidence(paper, monkeypatch):
     assert state["status"] == "blocked" and state["outcome"] == "paper_evidence_incomplete"
     assert "paper_attribution" not in roles and "paperorchestra_model" not in roles
     assert verify_paper(store, controller.config) == []
+
+
+def test_matching_critic_and_record_cannot_forge_ablation_losses(paper, monkeypatch):
+    from copy import deepcopy
+
+    from scientisttwo.research import audit, paper_audit
+
+    controller, store, _ = paper
+    state = controller.run()
+    assert state["outcome"] == "development_improvement"
+    key = "method/0/ablation/0"
+    record_key = "paper/attribution/" + key
+    request, verdict = audit._agent(store, key + "/critique")
+    read_agent = audit._agent
+    monkeypatch.setattr(audit, "_agent", lambda s, k: (forged, verdict) if k == key + "/critique"
+                        else read_agent(s, k))
+    original = store.get(record_key)
+    for field in ("removal_loss", "removal_loss_by_metric", "design", "candidate"):
+        forged, record = deepcopy(request), store.json(original)
+        if field == "candidate":
+            forged["inputs"]["candidate"]["result"]["phase"] = "subset"
+        else:
+            for target in (forged["inputs"], record):
+                for group in ("measured_controls", "eligible_controls"):
+                    entry, = target[group].values()
+                    if field == "design":
+                        entry[field]["source_changes"] = []
+                    elif field == "removal_loss":
+                        entry[field] += 0.5
+                    else:
+                        entry[field]["mse"] += 0.5
+        store.set(record_key, store.put_json(record))
+        with pytest.raises(IntegrityError, match="ablation critique"):
+            paper_audit._verify_full_set_refinements(store, controller.config, state["outcome"])
