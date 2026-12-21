@@ -43,10 +43,12 @@ def test_peer_collisions_keep_distinct_rebuttal_provenance(tmp_path, monkeypatch
         result = controller.run()
         assert result["outcome"] == "development_improvement", result
         assert controller.config.workflow.paperorchestra_max_calls is None
-        assert controller.writing_calls() == 4  # outline, literature, sections and binding
+        assert controller.writing_calls() == 3  # outline, literature, sections
         assert controller.closing_calls() == controller.writing_calls() + 23
         assert {"writing_critic", "scientific_review", "meta"}.isdisjoint(roles)
-        assert roles.count("paperorchestra_bindings") == 3
+        assert "paperorchestra_bindings" not in roles
+        assert roles.count("paper_references") == roles.count("paper_alignment") == 1
+        assert roles.index("paper_meta") < roles.index("paper_references")
         assert roles.count("paper_meta") == 1
         assert not store.get("writing-review-for/" + store.get("research_manuscript"))
         assert len(original) == 3 and len(plans) == 2

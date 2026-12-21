@@ -413,11 +413,11 @@ def test_live_dispatch_reviews_the_frozen_submission_once(tmp_path, monkeypatch)
     from scientisttwo.live import cli, reporting
     from scientisttwo.research import live_pilot
     from scientisttwo.research.stanford import jobs
-    from test_native_live_execution import paper_config
+    from test_benchmark_grid import grid_config
 
     output = tmp_path / "study"
     calls, reports = [], []
-    config = paper_config(tmp_path)
+    config = grid_config(tmp_path)
     with closing(Store(output)) as store:
         campaign(store)
     model_calls = []

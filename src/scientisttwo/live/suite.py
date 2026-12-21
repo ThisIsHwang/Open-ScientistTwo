@@ -220,6 +220,10 @@ def validate_output(config, output):
                 source = Path(value).resolve()
                 if output.is_relative_to(source) or source.is_relative_to(output):
                     raise ValueError("Suite output must not overlap any benchmark input")
+        if grid := assignment.campaign.development.benchmark_grid:
+            source = (native.public_dir.parent / grid.directory).resolve()
+            if output.is_relative_to(source) or source.is_relative_to(output):
+                raise ValueError("Suite output must not overlap the original benchmark grid")
         child = output / "campaigns" / assignment.id
         if child.is_symlink() or (output / "campaigns").is_symlink():
             raise ValueError("Suite campaign outputs cannot be symlinks")
@@ -234,8 +238,12 @@ def check_assignment(config):
     from .workspace import validate_baseline_contract, live_readiness
 
     try:
-        checks = preflight(config.native)
+        from .benchmark_grid import grid_preflight
+        checks = grid_preflight(config) if config.workflow.paper else preflight(config.native)
     except (ValueError, OSError, IntegrityError) as error:
+        if config.workflow.paper:
+            from .benchmark_grid import grid_failure
+            return grid_failure(config, error)
         return {"ready": False, "errors": [str(error)]}
     checks["implementation_matches"] = config.implementation == implementation_identity()
     try:
@@ -254,7 +262,11 @@ def check_assignment(config):
     native = config.native
     prefix = [native.runtime] + (["--context", native.context] if native.context else [])
     images = {}
-    wanted_images = {native.image, native.grader_image}
+    wanted_images = {native.image}
+    if not config.workflow.paper and native.grader_image:
+        wanted_images.add(native.grader_image)
+    if config.workflow.paperorchestra_plot_image:
+        wanted_images.add(config.workflow.paperorchestra_plot_image)
     if config.workflow.compiler_image:
         wanted_images.add(config.workflow.compiler_image)
     for name in wanted_images:
@@ -286,6 +298,14 @@ def check_assignment(config):
         checks["stanford"] = review_readiness()
         checks["search_provider"] = config.workflow.paper.search_provider
         checks.update(search_readiness(checks["search_provider"]))
+        from .benchmark_grid import require_paper_grid
+        try:
+            require_paper_grid(config)
+            checks["benchmark_grid_verified"] = True
+        except (ValueError, OSError) as exc:
+            checks["benchmark_grid_verified"] = False
+            checks["ready"] = False
+            checks.setdefault("errors", []).append(str(exc))
         checks["ready"] &= checks.get("google_search_configured", True)
         checks["ready"] &= checks.get("openalex_s2_configured", True)
     checks["writer_ready"] = True

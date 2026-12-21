@@ -9,7 +9,7 @@ import typer
 from ..backends import CodexBackend
 from ..research.live_pilot_cli import app as pilot_app
 from ..process import run_process
-from ..store import Store, canonical
+from ..store import IntegrityError, Store, canonical
 from .adapters import implementation_identity, load_development
 from .controller import LiveController
 from .models import DevelopmentSpec, LiveSpec
@@ -218,7 +218,10 @@ def _freeze(
     else:
         dev = (DevelopmentSpec.model_validate_json(development.read_text()) if development
                else default_development(native))
-    if problem and "epsilon" not in dev.model_fields_set:
+    if topic and dev.benchmark_grid:
+        from .benchmark_grid import benchmark_grid_sha256
+        problem = problem.model_copy(update={"benchmark_grid_sha256": benchmark_grid_sha256(dev)})
+    if problem and not dev.benchmark_grid and "epsilon" not in dev.model_fields_set:
         dev.epsilon = 0
     config = LiveSpec(
         native=native,
@@ -264,11 +267,15 @@ def _freeze(
     if config.workflow.writer_backend == "paperorchestra":
         from ..integrations.paperorchestra.runtime import verify_upstream
         verify_upstream(Path(config.workflow.paperorchestra_root))
-    checks = preflight(native)
+    from .benchmark_grid import grid_preflight
+    checks = grid_preflight(config) if problem else preflight(native)
     if not checks["ready"]:
         raise ValueError(
             "Prepare native inputs before creating live manifest: " + "; ".join(checks["errors"])
         )
+    if problem and (config.development.benchmark_grid or problem.benchmark_grid_sha256):
+        from .benchmark_grid import require_paper_grid
+        require_paper_grid(config)
     adapter = load_development(native, config.development)
     validate_baseline_contract(adapter)
     if problem and "reconstruct_from_sources" not in adapter.context().get(
@@ -280,7 +287,9 @@ def _freeze(
     emit(
         {
             "manifest": str(output.resolve()),
-            **({"workflow": "ScientistTwo"} if problem else {"mode": mode}),
+            **({"workflow": "ScientistTwo",
+                "benchmark_grid": "verified" if dev.benchmark_grid else "missing: required before any live run"}
+               if problem else {"mode": mode}),
             **({"h100_topic": h100_topic, "resources": native.resources.model_dump(),
                 "live_limits": limits} if topic else {}),
             "live_model_calls": 0,
@@ -293,7 +302,20 @@ def _freeze(
 def check(manifest: Path):
     """Check inputs, adapter, local images and CLI authentication without model calls."""
     config = LiveSpec.model_validate_json(manifest.read_text())
-    checks = preflight(config.native)
+    from .benchmark_grid import grid_preflight
+    if config.workflow.paper:
+        from .benchmark_grid import require_paper_grid
+        try:
+            checks = grid_preflight(config)
+            if not config.development.benchmark_grid:
+                require_paper_grid(config)
+        except (ValueError, OSError, IntegrityError) as error:
+            from .benchmark_grid import grid_failure
+            emit(grid_failure(config, error))
+            raise typer.Exit(2) from error
+        checks["benchmark_grid_verified"] = True
+    else:
+        checks = preflight(config.native)
     checks["implementation_matches"] = config.implementation == implementation_identity()
     adapter = load_development(config.native, config.development)
     validate_baseline_contract(adapter)
@@ -310,7 +332,9 @@ def check(manifest: Path):
         ["--context", config.native.context] if config.native.context else []
     )
     images = {}
-    wanted_images = {config.native.image, config.native.grader_image}
+    wanted_images = {config.native.image}
+    if not config.workflow.paper and config.native.grader_image:
+        wanted_images.add(config.native.grader_image)
     if config.workflow.compiler_image:
         wanted_images.add(config.workflow.compiler_image)
     if config.workflow.paperorchestra_plot_image:
@@ -395,6 +419,8 @@ def execute(config, output, allow_live, allow_literature_network=False, *, execu
         # The checkpoint JSON orders nested settings by key. Use that same
         # order on the first run so str(adapter.context()) replays exactly.
         config = LiveSpec.model_validate_json(canonical(config))
+        from .benchmark_grid import require_paper_grid
+        require_paper_grid(config)
     output = output.resolve()
     for path in (
         config.native.repository,
@@ -402,6 +428,8 @@ def execute(config, output, allow_live, allow_literature_network=False, *, execu
         config.native.private_dir,
         config.native.candidate_dir,
         getattr(config.native, "evaluator_dir", None),
+        (config.native.public_dir.parent / config.development.benchmark_grid.directory
+         if config.development.benchmark_grid else None),
     ):
         if path and (output.is_relative_to(path) or path.is_relative_to(output)):
             raise ValueError("Live output must not overlap benchmark inputs")
@@ -410,6 +438,8 @@ def execute(config, output, allow_live, allow_literature_network=False, *, execu
     with locked(output):
         store = Store(output)
         try:
+            if store.get("suite_owner"):
+                raise ValueError("Resume a suite assignment through its owning suite and shared budget")
             adapter = load_development(config.native, config.development)
             live_readiness(adapter, require=True)
             budget = Budget(store, config)
@@ -470,7 +500,7 @@ def run(manifest: Path, output: Path, allow_live: bool = False, allow_literature
 
 @app.command("workspace-freeze")
 def workspace_freeze(definition: Path, output: Path):
-    """Freeze a portable local task's code, data and protected final evaluator; no execution."""
+    """Record the task code, public data and any supplied native evaluator without execution."""
     spec = freeze_workspace(json.loads(definition.read_text()))
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x") as stream:
@@ -527,3 +557,20 @@ def audit(output: Path, reexecute_evaluators: bool = False):
     emit(result)
     if result["status"] != "pass":
         raise typer.Exit(2)
+
+
+@app.command("verify-scores")
+def verify_scores(output: Path):
+    """Re-execute reported measurements in isolation after research. Uses experiment slots only."""
+    from ..cli import locked
+    from ..research.posthoc import run_posthoc
+
+    output = output.resolve(strict=True)
+    if not (output / "campaign.sqlite").is_file():
+        raise typer.BadParameter("Expected an existing campaign directory")
+    with locked(output):
+        store = Store(output)
+        try:
+            emit(run_posthoc(store))
+        finally:
+            store.close()

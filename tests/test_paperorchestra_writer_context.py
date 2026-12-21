@@ -247,3 +247,15 @@ def test_dataset_noise_is_declared_metadata_not_an_outcome(pilot):
     bindings.claims[0].claim.kind = "measured"
     with pytest.raises(ValueError, match="empirical result"):
         bind_paperorchestra_manuscript(bindings, latex, ledger, synthetic_agents=True)
+
+
+def test_outline_preserves_protocol_and_judgment_without_repeating_source_trees():
+    protocol = {"protocols": {"best": {"seeds": [1, 2]}}, "task": {"benchmark_grid": {}}}
+    inputs, judgment = bridge.outline_inputs(
+        dict(protocol, execution_and_source={"sources": ["raw code"]}),
+        {"candidate_id": "best", "judgment": {"decision": "Good"},
+         "eligible_controls": [{"source": "raw code"}]},
+    )
+    assert inputs == protocol
+    assert judgment == {"candidate_id": "best", "judgment": {"decision": "Good"},
+                        "eligible_controls_count": 1}

@@ -61,7 +61,7 @@ def test_alignment_rejects_substitution_before_approval(tmp_path, field):
 
 
 @pytest.mark.parametrize("score", [7.999, 8.0])
-def test_reviewed_submission_survives_interruption_and_grading(tmp_path, score):
+def test_reviewed_submission_survives_interruption_and_post_meta_checks(tmp_path, score):
     controller, store, roles = make(tmp_path, rebuttal=True)
     respond, ask = controller.backend.responder, controller.ask
 
@@ -88,16 +88,56 @@ def test_reviewed_submission_survives_interruption_and_grading(tmp_path, score):
             budget=controller.budget, allow_network_literature=True, literature_transport=transport,
         )
         assert controller.run()["outcome"] == "development_improvement"
-        assert roles[calls:] == ["paper_meta"]
+        assert roles[calls:] == ["paper_meta", "paper_references", "paper_alignment"]
+        assert roles.count("paper_references") == roles.count("paper_alignment") == 1
+        assert "paperorchestra_bindings" not in roles
         assert roles.count("rebuttal_planner") == int(score < 8)
         assert "evidence" not in store.json(store.get("request/method/0/meta"))["inputs"]
         summary = json.loads((store.root / "summary.json").read_bytes())
         bundle = store.json(ref)
         assert summary["research_manuscript"] == {"bundle_ref": ref, **bundle}
-        assert summary["final"] == store.get("live_final")
+        assert not summary.get("final") and not store.get("live_final")
         assert f"[PDF]({bundle['pdf_ref']})" in (store.root / "report.md").read_text()
         assert ref == store.get("research_final_bundle") == store.get("research_manuscript_bundle")
         assert verify_paper(store, controller.config)[0]["pdf_sha256"] == Path(bundle["pdf_ref"]).stem
         store.set("research_final_bundle", store.put_json({"superseded": ref}))
-        with pytest.raises(IntegrityError, match="reported submission differs"):
+        with pytest.raises(IntegrityError, match="reported submission differs|both manuscript versions"):
             verify_paper(store, controller.config)
+
+
+def test_peer_receives_original_unindexed_prose_and_no_early_integrity_verdict(tmp_path):
+    from scientisttwo.integrations.paperorchestra.manuscript_binding import verify_bound_manifest
+    from scientisttwo.research.audit import _manuscripts
+
+    controller, store, roles = make(tmp_path)
+    respond = controller.backend.responder
+    phrase = "Illustration only. A constant of 0.314159 is not an experimental result."
+
+    def inspect(role, inputs):
+        if role in ("peer_review", "paper_meta"):
+            assert not store.get("paper/current_integrity")
+            assert "paper_alignment" not in roles and "paper_references" not in roles
+            assert phrase in json.dumps(inputs)
+        answer = respond(role, inputs)
+        if (role == "paperorchestra_model"
+                and inputs["upstream_role"] in ("section_writing", "content_refinement")):
+            answer["output"] = answer["output"].replace(
+                r"\end{document}", phrase + "\n" + r"\end{document}")
+        return answer
+
+    controller.backend.responder = inspect
+    with closing(store):
+        assert controller.run()["outcome"] == "development_improvement"
+        assert "paperorchestra_bindings" not in roles
+        bundle = store.json(store.get("research_final_bundle"))
+        manifest = store.json(bundle["manifest_ref"])
+        assert "bindings_ref" not in manifest["writer"]
+        assert "claims" not in store.json(bundle["manuscript_ref"])
+        assert verify_bound_manifest(store, manifest)["rendered_numeric_values"] == "unverified"
+        assert _manuscripts(store, None, controller.config)[0]["claim_checks"]["structured_claims"] == "unverified"
+        for alias in ("latex_ref", "pdf_ref", "bibliography_ref", "ledger_ref"):
+            with pytest.raises(IntegrityError, match="sealed files"):
+                controller.authoritative_writer_context({**bundle, alias: bundle["markdown_ref"]})
+        manifest["writer"]["bindings_ref"] = store.put_json({"claims": []})
+        with pytest.raises(IntegrityError, match="Unexpected binding"):
+            verify_bound_manifest(store, manifest)

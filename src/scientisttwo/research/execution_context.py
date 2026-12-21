@@ -231,7 +231,14 @@ def build_execution_context(store, observations):
             if index < len(refs):
                 receipt = store.json(refs[index])
                 execution["receipt_ref"] = refs[index]
-                if receipt.get("job_ref") and receipt.get("stage"):
+                if receipt.get("kind") == "benchmark_grid":
+                    from ..live.grid_execution import grid_receipts
+                    from ..live.models import Observation
+                    launches = grid_receipts(store, Observation.model_validate(observation), index, seed)
+                    execution.update(status="recorded", cell_launches=len(launches),
+                                     process_seconds=receipt["seconds"], returncode=receipt["returncode"],
+                                     timed_out=receipt["timed_out"])
+                elif receipt.get("job_ref") and receipt.get("stage"):
                     job = store.json(receipt["job_ref"])
                     expected = "dev-" + digest((observation["id"] + str(seed)).encode())[:24]
                     if job.get("seed") != seed or receipt["stage"] != expected:

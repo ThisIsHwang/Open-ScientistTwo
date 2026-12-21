@@ -423,16 +423,25 @@ def test_scientisttwo_end_to_end(tmp_path):
         assert roles.count("paper_tables") == 0 and roles.count("rebuttal_planner") == 1
         assert roles.count("paper_meta") == 1 and "meta" not in roles
         assert store.get("paper/table_summary") is None
+        assert not store.get("live_frozen") and not store.get("live_final")
+        assert not store.get("paper/score_replay") and "paperorchestra_bindings" not in roles
+        assert roles.index("paper_meta") < roles.index("paper_references") < roles.index("paper_alignment")
+        assert not store.db.execute("select 1 from live_operations where key like 'final/%'").fetchone()
+        assert verify_paper(store, c.config)[0]["posthoc_score_verification"] == "not_run"
+        from scientisttwo.research.posthoc import verify_scores
+        calls = list(roles)
+        verify_scores(c)
+        assert roles == calls
         replay = store.json(store.get("paper/score_replay"))
         assert replay["integrity_ref"] == store.get("paper/current_integrity")
-        assert store.get("live_frozen")["best"]["id"] in replay["checks"]
+        assert store.get("paper/result")["best"]["id"] in replay["checks"]
         assert len(replay["checks"]) == store.db.execute(
             "SELECT count(*) FROM live_operations WHERE key LIKE 'experiment/paper-recheck/%'"
         ).fetchone()[0]
         proof = store.json(store.get("paper/current_integrity"))
         assert len(proof["observed"]) >= 5
         assert proof["citations"]["cited_count"] == 1 and proof["alignment"]["supported"]
-        assert store.get("live_final") and not store.verify()
+        assert not store.get("live_final") and not store.verify()
         assert verify_paper(store, c.config)[0]["gain_percent"] == 93.75
         from scientisttwo.research.audit import _literature, _ReplayStore, _selection
 
@@ -574,14 +583,14 @@ def test_substantive_revision_repeats_ablation_and_review(tmp_path, rejection):
         report = verify_paper(store, c.config)[0]
         assert report["full_set_refinements"] == 1
         if rejection:
-            assert store.get("live_frozen")["best"]["id"] != "meta/0"
+            assert store.get("paper/result")["best"]["id"] != "meta/0"
             assert roles.count("ablation_planner") == (2 if rejection == "attribution" else 1)
             assert roles.count("peer_summary") == 1
             assert report["gain_percent"] == 93.75
             return
         assert roles.count("paper_meta") == roles.count("ablation_planner") == 2
         assert roles.count("peer_summary") == 2
-        assert store.get("live_frozen")["best"]["id"] == "meta/0"
+        assert store.get("paper/result")["best"]["id"] == "meta/0"
         assert report["gain_percent"] == 98.4375
     finally:
         store.close()

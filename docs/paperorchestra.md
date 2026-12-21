@@ -22,9 +22,9 @@ adds `booktabs` when necessary to support the table commands requested by the
 pinned section prompt. `template-compatibility.json` records the source and
 staged digests. The upstream template stays unchanged.
 
-The controller counts four known steps before starting a new draft (outline,
-literature synthesis, section writing and evidence binding). Revisions begin
-from the existing draft and count enhancement and binding. Figure generation,
+The controller counts three known steps before starting a new draft (outline,
+literature synthesis and section writing). Revisions start from the previous
+manuscript and count the enhancement turn. Figure generation,
 internal reviews and edits consume the shared budget as requested. This
 preflight estimate cannot guarantee completion. For example, the nine-figure
 test uses 68 writer calls. Archived workflows with a fixed allowance retain it.
@@ -143,8 +143,8 @@ more revisions. Missing outputs block the manuscript handoff.
 The final TeX must include the generated figures, and each PNG must match its
 recorded digest. The runtime checks that an actual compilation produced the
 final PDF from the authoritative TeX. `final_paper.tex` and `final_paper.pdf`
-are preserved with their runtime report. Evidence binding connects the submitted
-manuscript to measured observations and coverage of reviewer concerns.
+are preserved with their runtime report. The controller records the exact
+submission and its measured inputs without asking another model to index prose.
 
 A rebuttal or integrity correction starts from the previous TeX. It skips
 initial outline generation, discovery and section writing. The Draft Enhancer
@@ -152,11 +152,11 @@ returns revised TeX and can update the plotting plan in the same tool session,
 including adding, replacing or removing figures. Omitting the plan preserves the
 prior one. The figure agents receive the feedback and revised source. The
 compiler binds the revised manuscript and its new images to the resulting PDF. The
-submission then goes through citation and code verification and back to
-ScholarPeer. The initial internal ensemble and score gate apply only to a
+rebuttal revision returns directly to ScholarPeer. The retained submission
+undergoes citation and method checks after meta-review. A final Writer correction
+preserves the original reviewed PDF and has its own verification record. The initial internal ensemble and score gate apply only to a
 fresh draft. A strictly improved replacement method starts a fresh
-manuscript after its new ablation study. Protected grading results enter only
-after the controller freezes the method.
+manuscript after its new ablation study.
 
 ## Prepare the PDF container
 

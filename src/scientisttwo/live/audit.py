@@ -115,6 +115,13 @@ def audit_live(output, *, reexecute_evaluators=False):
         if errors:
             return {"status": "fail", "errors": errors, "live_model_calls": 0}
         config = LiveSpec.model_validate(store.json(store.get("live_spec_ref")))
+        grid = config.development.benchmark_grid
+        if grid or store.get("live_backend", {}).get("synthetic") is not True:
+            from .benchmark_grid import grid_preflight, require_paper_grid
+            if grid and config.workflow.paper:
+                grid_preflight(config)
+            else:
+                require_paper_grid(config)
         if config.implementation != implementation_identity():
             raise ValueError("Evaluator implementation differs from frozen campaign")
         adapter = load_development(config.native, config.development)
@@ -162,6 +169,8 @@ def audit_live(output, *, reexecute_evaluators=False):
             observations[result.id] = result
             if result.status != "success":
                 continue
+            if grid and (result.timing_refs or not result.protocol_ref or not result.bundle_refs):
+                raise ValueError("Missing grid execution and prediction evidence")
             if result.timing_refs:
                 from .paired_evaluation import audit_paired_observation
 
@@ -212,6 +221,9 @@ def audit_live(output, *, reexecute_evaluators=False):
                     or len(protocol["seeds"]) != len(result.values)
                 ):
                     raise ValueError("Observation protocol differs from declared evaluation")
+                if grid:
+                    from .grid_execution import audit_grid_protocol
+                    audit_grid_protocol(config, adapter, prepared, protocol, result)
             recomputed = []
             contracts = artifact_contracts(adapter, prepared)
             names = [s.path for s in contracts]
@@ -238,7 +250,7 @@ def audit_live(output, *, reexecute_evaluators=False):
                         )
                     )
                     if (manifest.specs != contracts or bundle != expected
-                            or (not result.evaluation_refs and bundle[first] != ref)):
+                            or (not grid and not result.evaluation_refs and bundle[first] != ref)):
                         raise ValueError(
                             "Prediction artifacts differ from declared output contract"
                         )
@@ -325,10 +337,14 @@ def audit_live(output, *, reexecute_evaluators=False):
                                 target = Path(temp) / name
                                 target.parent.mkdir(parents=True, exist_ok=True)
                                 target.write_bytes(store.read(output_ref))
-                        actual = normalize_scores(
-                            config.development,
-                            adapter.score(result.phase, prepared, Path(temp), receipt["seconds"]),
-                        )
+                        if grid:
+                            from .grid_execution import audit_grid_seed
+                            actual = audit_grid_seed(store, adapter, prepared, protocol, result, index, Path(temp))
+                        else:
+                            actual = normalize_scores(
+                                config.development,
+                                adapter.score(result.phase, prepared, Path(temp), receipt["seconds"]),
+                            )
                     verification["host_metric_recomputations"].append(
                         _metric_proof(
                             store,
@@ -362,6 +378,10 @@ def audit_live(output, *, reexecute_evaluators=False):
         # Final evidence is audited in its own namespace. It is deliberately not
         # added to observations, which is the sole source of development draft claims.
         final_rows = list(store.db.execute("SELECT * FROM calls WHERE key LIKE 'final-paired/%'"))
+        if grid and config.workflow.paper and (
+                final_rows or store.get("prepared/final") or store.get("live_final")
+                or any((output / "final").glob("*/campaign.sqlite"))):
+            raise ValueError("Unexpected protected grading evidence in the original grid workflow")
         if final_rows or store.get("prepared/final"):
             if not store.get("live_frozen"):
                 raise ValueError("Protected final evidence exists without a frozen research method")

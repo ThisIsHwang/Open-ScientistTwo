@@ -8,7 +8,6 @@ from urllib.parse import urlencode
 
 from ..literature import SourceRecord, _normalize_arxiv, _normalize_doi, _passages
 from ..index_transport import OPENALEX, SEMANTIC_SCHOLAR
-from .public import public_results
 from .search import _review_source, _terms, normalize
 
 
@@ -292,10 +291,7 @@ class IndexedLiteratureProvider:
                 raise ValueError("PaperOrchestra query differs from its frozen result count")
             return [s for s, _ in index_results(self.requests, writer[2], cutoff, writer=True)]
         pairs = index_results(self.requests, match[1], cutoff)
-        target = min(self.requests.config.max_sources, self.requests.config.minimum_references)
-        if len(pairs) < target:
-            seen = {normalize(s.title) for s, _ in pairs}
-            for source, entry in public_results(self.requests, match[1], cutoff):
-                if normalize(source.title) not in seen:
-                    pairs.append((source, entry))
+        # Seed novelty uses the two configured indexes only. A successful
+        # sparse search returns to query generation. ScholarPeer's own
+        # review search follows its independent retrieval protocol.
         return [source for source, _ in pairs]

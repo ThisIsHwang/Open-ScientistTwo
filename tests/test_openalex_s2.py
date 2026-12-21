@@ -280,8 +280,27 @@ def test_indexed_defaults_and_offline_preflight_require_both_keys(tmp_path, monk
         if ready:
             monkeypatch.setenv("SEMANTIC_SCHOLAR_API_KEY", "test-only")
         result = runner.invoke(app, ["check", str(output)])
-        assert result.exit_code == (0 if ready else 2), (result.output, result.exception)
+        # Credentials cannot make a development-only manifest comparable.
+        assert result.exit_code == 2, (result.output, result.exception)
         for checks in (json.loads(result.output), suite.check_assignment(config)):
-            assert checks["ready"] is checks["openalex_s2_configured"] is ready
+            assert not checks["ready"] and not checks["benchmark_grid_verified"]
+            assert checks["openalex_s2_configured"] is ready
             assert "test-only" not in json.dumps(checks)
     assert output.read_bytes() == saved
+
+
+def test_seed_novelty_does_not_substitute_other_indexes(store):
+    seen = []
+
+    def send(url, **kwargs):
+        seen.append(urlsplit(url).hostname)
+        if url.startswith(transport.OPENALEX):
+            return response(results=[OA])
+        assert url.startswith(transport.SEMANTIC_SCHOLAR)
+        return response(data=[])
+
+    config = lit.LiteratureConfig(providers=["openalex_s2"], max_requests=600)
+    result = lit.retrieve_literature(store, config, "model routing before:2025-06-04", [],
+                                     allow_network=True, transport=send)
+    assert [s["provider"] for s in result["sources"]] == ["openalex"]
+    assert set(seen) == {"api.openalex.org", "api.semanticscholar.org"}

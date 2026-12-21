@@ -1,7 +1,9 @@
-"""Score verification executes only after a submission is frozen, never per draft."""
+"""Score reproduction follows the completed method and runs separately."""
 
 import pytest
 
+from scientisttwo.research.paper import EvidenceUnavailable
+from scientisttwo.research.posthoc import verify_scores
 from scientisttwo.research.paper_audit import verify_paper
 from scientisttwo.research.score_replay import reported_observations
 from scientisttwo.store import IntegrityError
@@ -25,7 +27,7 @@ def test_final_score_replay_follows_meta_covers_reported_dependencies_and_resume
 
     def observe(key, candidate, phase, **kwargs):
         if key.startswith("paper-recheck/"):
-            assert roles[-1] == "paper_meta" and store.get("live_frozen")
+            assert roles[-1] == "paper_alignment" and store.get("paper/result")
             assert phase != "final" and not store.get("live_final")
             replays.append(key)
         return execute(key, candidate, phase, **kwargs)
@@ -33,6 +35,13 @@ def test_final_score_replay_follows_meta_covers_reported_dependencies_and_resume
     monkeypatch.setattr(controller.runner, "execute", observe)
     state = controller.run()
     assert state["outcome"] == "development_improvement", state
+    assert not replays and not store.get("live_frozen") and not store.get("live_final")
+    assert verify_paper(store, controller.config)[0]["posthoc_score_verification"] == "not_run"
+    store.set("paper/posthoc-status", "pass")
+    with pytest.raises(IntegrityError, match="Missing post-hoc"):
+        verify_paper(store, controller.config)
+    store.set("paper/posthoc-status", "not_run")
+    verify_scores(controller)
     proof = store.json(store.get("paper/current_integrity"))
     ref = store.get("paper/score_replay")
     receipt = store.json(ref)
@@ -42,6 +51,13 @@ def test_final_score_replay_follows_meta_covers_reported_dependencies_and_resume
     assert len(checks) == len(set(replays)) == len(replays)
     assert verify_paper(store, controller.config)[0]["verified_score_replays"] == len(checks)
     assert controller.run() == state
+    store.set("paper/posthoc-complete", None)
+    with pytest.raises(IntegrityError, match="Missing post-hoc"):
+        verify_paper(store, controller.config)
+    store.set("paper/posthoc-status", "running")
+    assert verify_paper(store, controller.config)[0]["posthoc_score_verification"] == "running"
+    verify_scores(controller)
+    assert store.get("paper/posthoc-complete") == ref
     assert len(replays) == len(checks)
 
     # A detached claim list cannot suppress measurements in the reviewed source.
@@ -78,33 +94,24 @@ def test_score_drift_prevents_verified_publication_even_if_aggregate_is_unchange
 
     monkeypatch.setattr(controller.runner, "execute", drift)
     state = controller.run()
-    assert state["status"] == "blocked" and state["outcome"] == "paper_evidence_incomplete", state
-    assert "Score re-execution failed" in state["reason"]
-    assert store.get("live_frozen") and not store.get("live_final")
+    assert state["status"] == "complete"
+    with pytest.raises(EvidenceUnavailable, match="Score re-execution failed"):
+        verify_scores(controller)
+    assert store.get("paper/result") and not store.get("live_final")
+    assert store.get("live_state") == state
+    assert store.get("paper/posthoc-status") == "failed"
     assert not store.get("paper/score_replay")
 
-def test_numeric_prose_without_tables_or_figures_is_replayed(study):
-    controller, store, _ = study
-    respond = controller.backend.responder
 
-    def prose(role, inputs):
-        value = respond(role, inputs)
-        if role == "paperorchestra_bindings":
-            value.update(table_ids=[], figure_ids=[])
-        return value
-
-    controller.backend.responder = prose
+def test_score_audit_covers_supplied_results_without_an_indexer_role(study):
+    controller, store, roles = study
     assert controller.run()["outcome"] == "development_improvement"
-    bundle = store.json(store.get("research_manuscript_bundle"))
-    ledger = store.json(bundle["ledger_ref"])
-    writer = store.json(bundle["manifest_ref"])["writer"]
-    bindings = store.json(writer["bindings_ref"])
-    measured = {ledger["entries"][span["evidence_id"]]["observation_id"]
-                for span in bindings["numeric_values"]
-                if ledger["entries"][span["evidence_id"]]["kind"] == "measured"}
+    assert "paperorchestra_bindings" not in roles
+    proof = store.json(store.get("paper/current_integrity"))
+    measured = set(proof["evidence_ids"]) & set(proof["observed"])
+    verify_scores(controller)
     receipt = store.json(store.get("paper/score_replay"))
-    assert "baseline/subset" in measured and len(measured) >= 5
-    assert measured <= receipt["checks"].keys()
+    assert "baseline/subset" in receipt["checks"] and measured <= receipt["checks"].keys()
     verify_paper(store, controller.config)
     receipt["checks"].pop("baseline/subset")
     store.set("paper/score_replay", store.put_json(receipt))

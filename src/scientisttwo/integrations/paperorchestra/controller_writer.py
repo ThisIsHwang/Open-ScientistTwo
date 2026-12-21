@@ -23,7 +23,10 @@ from ...backends import CodexBackend
 from ...live.output_contracts import AgentOutputError
 from ...live.runtime import AmbiguousCall
 from ...models import Record
-from ...research.manuscript import PUBLISHED_TARGET, ManuscriptRecord, RenderedManuscript, _bib_key
+from ...research.manuscript import (
+    PUBLISHED_TARGET, SUBMISSION_FORMAT, ManuscriptRecord, PaperSubmission, RenderedManuscript,
+    _bib_key, after_meta_integrity, read_manuscript,
+)
 from ...store import IntegrityError, canonical, digest, file_digest
 from .citations import BIBLIOGRAPHY_PROTOCOL, citation_keys, compiled_bibliography
 from .evidence import export_evidence_bundle, published_comparison_instruction, verify_evidence_bundle
@@ -109,7 +112,7 @@ EVIDENCE_AUTHORITY_INSTRUCTION = (
 
 @dataclass(frozen=True)
 class ControllerWriterResult:
-    manuscript: ManuscriptRecord
+    manuscript: ManuscriptRecord | PaperSubmission
     rendered: RenderedManuscript
     evidence_ref: str
 
@@ -335,6 +338,20 @@ def _image_attachments(backend, images):
         backend.executor = original
 
 
+def outline_inputs(context, attribution):
+    """Pass the original writer prompt and measurements without duplicating source trees."""
+    protocol = {key: context[key] for key in (
+        "schema_version", "status", "includes_final", "task", "partition_counts", "protocols",
+    ) if key in context}
+    summary = {key: attribution[key] for key in (
+        "candidate_id", "judgment", "critic_key",
+    ) if key in attribution}
+    for key in ("measured_controls", "eligible_controls", "diagnostic_controls"):
+        if key in attribution:
+            summary[key + "_count"] = len(attribution[key])
+    return protocol, summary
+
+
 class ControllerTransport:
     name = "controller-accounted-paperorchestra"
 
@@ -434,6 +451,10 @@ class ControllerTransport:
                     "attribution": store.json(store.get("paper/current_attribution")),
                     "format": "ICLR 2025",
                 }
+                if request.role == "outline":
+                    contract = inputs["paper_contract"]
+                    inputs["method_protocol_context"], contract["attribution"] = outline_inputs(
+                        self.writer_context, contract["attribution"])
                 target = self.ledger["entries"].get(PUBLISHED_TARGET)
                 if target:
                     inputs["paper_contract"]["comparison"] = {
@@ -488,8 +509,9 @@ class ControllerTransport:
                 inputs.update(writing_scope=self.writing_scope,
                     instruction=self.scope_instruction + " " + inputs["instruction"],
                     response_instruction=self.scope_instruction + " " + inputs["response_instruction"])
-            context_proof = {"context_ref": store.put_json(self.writer_context, "paperorchestra-method-protocol-context"),
-                "context_sha256": digest(canonical(self.writer_context)), "writing_scope": self.writing_scope,
+            sent_context = inputs["method_protocol_context"]
+            context_proof = {"context_ref": store.put_json(sent_context, "paperorchestra-method-protocol-context"),
+                "context_sha256": digest(canonical(sent_context)), "writing_scope": self.writing_scope,
                 "scope_instruction_sha256": digest((self.scope_instruction or "").encode()),
                 "upstream_prompt_sha256": digest(request.prompt.encode()), "includes_final": False}
             context_key = "paperorchestra-writer-context/" + key
@@ -893,7 +915,7 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
     """Execute the official writer and return its evidence-bound controller view."""
     from .manuscript_binding import (
         PaperOrchestraBindings, bind_controller_manuscript, render_bound_manuscript,
-        verify_bound_manifest, binding_prompt_context,
+        verify_writer_bundle, binding_prompt_context, submission_metadata,
     )
     store, config = controller.store, controller.config
     workflow = config.workflow
@@ -922,6 +944,9 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
                 "max_model_calls": workflow.paperorchestra_max_calls or config.max_calls}
     if getattr(controller, "paper_mode", False) and not controller.backend.synthetic:
         identity["bibliography_protocol"] = BIBLIOGRAPHY_PROTOCOL
+    submission = getattr(controller, "paper_mode", False) and after_meta_integrity(store)
+    if submission:
+        identity["submission_format"] = SUBMISSION_FORMAT
     identity["literature_mode"] = getattr(workflow, "paperorchestra_literature", "frozen")
     identity["plotting"] = {
         "mode": getattr(workflow, "paperorchestra_plotting", "supplied"),
@@ -942,6 +967,9 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
         if not previous_bundle:
             raise IntegrityError("PaperOrchestra revision requires its exact previous authoritative source")
         previous_rendered = RenderedManuscript.model_validate(store.json(previous_bundle))
+        if previous_rendered.manuscript_ref != previous_ref:
+            raise IntegrityError("Writer revision was given a different prior submission")
+        verify_writer_bundle(store, previous_rendered, expected_image_digest=image)
         previous_latex = store.read(previous_rendered.latex_ref).decode()
     request = {"identity": identity, "inputs": inputs, "ledger": ledger,
                "previous_manuscript_ref": previous_ref,
@@ -956,10 +984,11 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
                 store.read(ref)
         for member in store.json(rendered.manifest_ref)["files"].values():
             store.read(member["ref"])
-        verify_bound_manifest(store, store.json(rendered.manifest_ref), expected_image_digest=image)
-        store.read(cached["evidence_ref"])
-        return ControllerWriterResult(ManuscriptRecord.model_validate(cached["manuscript"]),
-                                      rendered, cached["evidence_ref"])
+        manifest = verify_writer_bundle(store, rendered, expected_image_digest=image)
+        if (store.json(rendered.manuscript_ref) != cached["manuscript"]
+                or manifest["writer"]["runtime_ref"] != cached["evidence_ref"]):
+            raise IntegrityError("Cached writer identity differs from sealed submission")
+        return ControllerWriterResult(read_manuscript(cached["manuscript"]), rendered, cached["evidence_ref"])
     # Freeze before any external work. Different source or configuration cannot
     # adopt a partly completed pipeline merely because its stage key matches.
     store.cache("paperorchestra/admission/" + key, request, {"identity": identity})
@@ -969,7 +998,7 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
     unbound = None
     compiled_keys, issues = compiled_bibliography(store.json(runtime_ref), ledger, allow_repair=True)
     unknown = _unknown_keys(latex, ledger, compiled_keys)
-    if getattr(controller, "paper_mode", False) and (unknown or issues):
+    if not submission and getattr(controller, "paper_mode", False) and (unknown or issues):
         # An unknown key cannot pass the strict binder. Review the sealed source
         # first and give the enhancer one grounded edit, never a guessed key.
         correction = key + "/citation-correction"
@@ -990,34 +1019,43 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
         compiled_keys, issues = compiled_bibliography(store.json(runtime_ref), ledger, allow_repair=True)
         if issues or _unknown_keys(latex, ledger, compiled_keys):
             raise AgentOutputError("Unknown citation keys remain after grounded correction")
-    binding_inputs = {"latex": latex, "latex_sha256": digest(latex.encode()), "ledger": ledger,
-                      "method_protocol_context": build_writer_context(store, ledger),
-                      "source_binding_context": binding_prompt_context(latex, ledger),
-                      "sources": inputs.get("sources", []), "synthetic_agents": controller.backend.synthetic,
-                      "supplementary_coverage": inputs.get("supplementary_coverage", []),
-                      "authoritative_runtime_ref": runtime_ref}
-    if compiled_keys is not None:
-        binding_inputs["compiled_citation_keys"] = compiled_keys
     responses = [{"concern_id": item["concern_id"],
         "status": {"executed": "executed", "partial": "limited", "unfulfilled": "unaddressed"}[item["status"]],
         "experiment_ids": item["observation_ids"],
         "explanation": "Recorded supplementary coverage; scientific resolution remains unverified."}
         for item in inputs.get("supplementary_coverage", [])]
 
-    def bind(value):
-        return bind_controller_manuscript(value, latex, ledger,
-            inputs.get("sources", []), synthetic_agents=controller.backend.synthetic,
-            concern_responses=responses, compiled_keys=compiled_keys)
+    if submission:
+        # §3.5 passes the writer's actual output to ScholarPeer. The compiler,
+        # bibliography and source are sealed here. Scientific judgments wait
+        # for the final method and its last meta-review.
+        manuscript = submission_metadata(latex, ledger, runtime_ref, compiled_keys,
+            synthetic_agents=controller.backend.synthetic, concern_responses=responses)
+        bindings = normalization_proof = None
+    else:
+        binding_inputs = {"latex": latex, "latex_sha256": digest(latex.encode()), "ledger": ledger,
+                          "method_protocol_context": build_writer_context(store, ledger),
+                          "source_binding_context": binding_prompt_context(latex, ledger),
+                          "sources": inputs.get("sources", []), "synthetic_agents": controller.backend.synthetic,
+                          "supplementary_coverage": inputs.get("supplementary_coverage", []),
+                          "authoritative_runtime_ref": runtime_ref}
+        if compiled_keys is not None:
+            binding_inputs["compiled_citation_keys"] = compiled_keys
 
-    def validate(value):
-        try:
-            bind(value)
-        except (ValueError, IntegrityError) as error:
-            raise AgentOutputError(str(error)) from error
+        def bind(value):
+            return bind_controller_manuscript(value, latex, ledger,
+                inputs.get("sources", []), synthetic_agents=controller.backend.synthetic,
+                concern_responses=responses, compiled_keys=compiled_keys)
 
-    bindings = controller.ask(key + "/bindings", "paperorchestra_bindings", binding_inputs,
-                              PaperOrchestraBindings, validator=validate)
-    manuscript, normalization_proof = bind(bindings)
+        def validate(value):
+            try:
+                bind(value)
+            except (ValueError, IntegrityError) as error:
+                raise AgentOutputError(str(error)) from error
+
+        bindings = controller.ask(key + "/bindings", "paperorchestra_bindings", binding_inputs,
+                                  PaperOrchestraBindings, validator=validate)
+        manuscript, normalization_proof = bind(bindings)
     rendered = render_bound_manuscript(store, manuscript, bindings, ledger,
         inputs.get("sources", []), latex_path=final_tex, pdf_path=final_pdf,
         runtime_ref=runtime_ref, image_digest=image,

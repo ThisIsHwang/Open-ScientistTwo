@@ -192,8 +192,16 @@ class MetricSpec(Record):
         return self
 
 
+class BenchmarkGridRef(Record):
+    """A pinned benchmark.json in a dedicated sibling of the native public tree."""
+
+    directory: str = Field(pattern=r"^[a-zA-Z0-9_-]+$")
+    manifest_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class DevelopmentSpec(Record):
     adapter: str = "vectorization"
+    benchmark_grid: BenchmarkGridRef | None = Field(default=None, exclude_if=lambda value: value is None)
     train_file: str = "train.csv"
     test_file: str = "test.csv"
     target: str = "Insult"
@@ -344,6 +352,9 @@ class Observation(Record):
     source_tree_ref: str | None = None
     timing_refs: list[str] = []
     metric_rows: list[dict] = Field(default_factory=list)
+    benchmark_grid_sha256: str | None = Field(
+        default=None, pattern=r"^[a-f0-9]{64}$", exclude_if=lambda value: value is None
+    )
     legacy_result_ref: str | None = None
     seconds: float = Field(default=0.0, ge=0)
 

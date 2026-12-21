@@ -38,13 +38,13 @@ def enabled(store, config):
         and config.development.adapter != "bundled-pilot"
         and not any(store.get(name) for name in (
             "inherited_model_accounting_ref", "contract_repair_manifest_ref",
-            "live_pilot_options_ref", "seed_prefix_ref", "study_plan_ref",
+            "live_pilot_options_ref", "seed_prefix_ref", "study_plan_ref", "suite_owner",
             "study_compute_budget", "native_binding_recovery_manifest_ref",
         ))
     )
 
 
-def transient_event(raw, diagnostic, *, tools, output, directory, schema):
+def transient_event(raw, diagnostic, *, tools, output, directory, schema, execution=False, delivered=None):
     """Classify before redaction. Never persist free text from a failed CLI.
 
     A successful CLI with a top-level error can still report one completed
@@ -67,7 +67,7 @@ def transient_event(raw, diagnostic, *, tools, output, directory, schema):
                 return None
             continue
         clean.append(line)
-    safe, problem = relay.safe_events("\n".join(clean), paper_tools_enabled=tools)
+    safe, problem = relay.safe_events("\n".join(clean), paper_tools_enabled=tools, execution=execution)
     if problem or relay.usage_tokens(safe) is None:
         return None
     # An error event must not hide a malformed structured answer or a forged
@@ -76,7 +76,7 @@ def transient_event(raw, diagnostic, *, tools, output, directory, schema):
         try:
             if tools:
                 from .paper_tools import resolve
-                output, _ = resolve(directory, output, safe)
+                output, _ = resolve(directory, output, safe, execution=execution, delivered=delivered)
             StructuredOutputCodec(schema).decode_json(output)
         except (OSError, ValueError, TypeError):
             return None
@@ -107,7 +107,7 @@ def _tokens(usage):
     return sum(usage[name] for name in ("input_tokens", "output_tokens"))
 
 
-def timeout_evidence(raw, reaped, diagnostic, *, tools):
+def timeout_evidence(raw, reaped, diagnostic, *, tools, execution=False):
     """Record an observed local process-group cancellation, never infer remote cost."""
     if (not raw.timed_out or raw.code != -signal.SIGKILL or len(reaped) != 1
             or raw.limit_exceeded is not None or raw.stdout_truncated or raw.stderr_truncated
@@ -132,7 +132,7 @@ def timeout_evidence(raw, reaped, diagnostic, *, tools):
         if "item" in event or _DENIED.search(str(event)) or categories != ["network"]:
             return None
         disconnects += 1
-    safe, problem = relay.safe_events("\n".join(clean), paper_tools_enabled=tools)
+    safe, problem = relay.safe_events("\n".join(clean), paper_tools_enabled=tools, execution=execution)
     if problem:
         return None
     usage = next((event["usage"] for event in map(strict_json_loads, jsonl_lines(safe))

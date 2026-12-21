@@ -28,8 +28,8 @@ ROLE_INSTRUCTIONS = {
     "baseline_plan": "Identify the permitted baseline preparation mode and its provenance. Prepared references are immutable. Reconstruction is allowed only when explicitly offered by the task; incomplete starters are not reproduced scientific baselines.",
     "baseline_coder": "Reconstruct the declared baseline within supplied approved files, dependencies and task constraints. Return reproducible candidate code, not model-written scores. Preserve evaluation and data protocols.",
     "baseline_engineer": "Repair the supplied reconstructed baseline using actual execution diagnostics. Preserve the declared reference method, data and scoring protocol; edit only task-permitted source. Do not replace it with an improved research candidate or fabricate scores.",
-    "full_set_coder": "Inspect the exact screened snapshot and full-development contract. Return ReuseSnapshot when no edit is needed. A ScalingPatch may change only task-declared scaling paths. ScientificChange requires renewed subset screening; never disguise a method change as scaling.",
-    "selection_review": "Explain selection among the offered eligible full-development results. Choose only an eligible ID under the controller-owned comparison policy. Consider recorded methodology critiques and limitations; never override failed constraints.",
+    "full_set_coder": "Inspect the exact screened snapshot and full-set evaluation contract. Return ReuseSnapshot when no edit is needed. A ScalingPatch may change only task-declared scaling paths. ScientificChange requires renewed subset screening; never disguise a method change as scaling.",
+    "selection_review": "Explain selection among the offered eligible full-set results. Choose only an eligible ID under the controller-owned comparison policy. Consider recorded methodology critiques and limitations; never override failed constraints.",
     "ablation_planner": "Plan component removal tests, without code. Name the scientific question, changed files, invariants and known confounds. Multiple files may implement one component. Do not equate file isolation with causal isolation.",
     "ablation_coder": "Implement only the declared ablation against the exact supplied parent. Return unique anchored edits; preserve other bytes, command, initialization and protocol unless explicitly in the plan. Never fabricate measurements.",
     "control_reviewer": "Inspect the declared question and materialized source difference before execution. Accept a supported control, Reject an invalid design, or DiagnosticOnly for a useful but confounded comparison. Identify changes to active capacity, initialization, normalization and compute. This is a scientific judgment, not proof of causal isolation.",
@@ -118,6 +118,14 @@ def _scored_idea(idea, assessment):
 
 
 class ResearchStages(PaperStages, DiagnosticStages):
+    def execute_candidate(self, key, candidate, phase="full", seeds=None, *, origin_key=None):
+        if self.paper_mode and not self.backend.synthetic:
+            from .agent_execution import execute_experiment
+            return execute_experiment(self, key, candidate, phase, seeds, origin_key=origin_key)
+        if seeds is None:
+            return self.runner.execute(key, candidate, phase)
+        return self.runner.execute(key, candidate, phase, seeds=seeds)
+
     def scientific_history(self):
         return [{"id": trial["id"], "idea": trial["idea"],
                  "decision": trial["decision"], "execution_status": trial["result"]["status"],
@@ -132,7 +140,10 @@ class ResearchStages(PaperStages, DiagnosticStages):
 
     def writing_calls(self, *, revision=False):
         if self.paper_mode:
+            from .manuscript import after_meta_integrity
             limit = self.config.workflow.paperorchestra_max_calls
+            if not self.store.get("paper/protocol") or after_meta_integrity(self.store):
+                return limit if limit is not None else (1 if revision else 3)
             if limit is not None:
                 return limit + 1  # Archived fixed allowance and evidence binding.
             # Only reserve known work. An initial draft needs the outline,
@@ -151,7 +162,8 @@ class ResearchStages(PaperStages, DiagnosticStages):
         # The paper planner includes design review. Execution checks are counted separately.
         return 2 + (1 if self.paper_mode else 2) * self.config.workflow.max_ablation_plans
 
-    def admit_block(self, key, *, model_calls, experiments=0, closing=False, optional=False):
+    def admit_block(self, key, *, model_calls, experiments=0, closing=False, optional=False,
+                    scoring_operations=0):
         """Conservative admission estimate; not a hard token or runtime guarantee."""
         deferred = self.store.get("research-deferred/" + key)
         if deferred:
@@ -172,9 +184,13 @@ class ResearchStages(PaperStages, DiagnosticStages):
         token_limit = self.config.token_stop_threshold
         reserve_tokens = max(math.ceil((token_limit or 0) * fraction),
                              reserve_calls * self.config.workflow.estimated_tokens_per_call)
-        # Writing and rebuttal happen before protected final evaluation too.
-        # They may consume reserved model calls but not its experiment slots.
-        reserve_experiments = 1 if closing and self.best is None else 2
+        # One execution turn per proposed arm. Post-hoc replay consumes
+        # only experiment slots and cannot trigger another agent.
+        if not 0 <= scoring_operations <= experiments:
+            raise ValueError("Invalid number of host scoring operations")
+        if self.paper_mode and not self.backend.synthetic:
+            model_calls += experiments - scoring_operations
+        reserve_experiments = 0 if self.paper_mode else (1 if closing and self.best is None else 2)
         estimate = model_calls * self.config.workflow.estimated_tokens_per_call
         # Actual deadline exhaustion is never an optional deferral.
         remaining = self.budget.remaining()
@@ -438,7 +454,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
         last = None
         for attempt in range(self.config.engineering_retries + 1):
             key = f"baseline/{phase}" if attempt == 0 else f"baseline/{phase}/repair/{attempt}"
-            last = self.runner.execute(key, base, phase)
+            last = self.execute_candidate(key, base, phase, origin_key="baseline/reconstruct")
             self.store.set("baseline-attempt/" + key, self.store.put_json(last, "baseline-attempt"))
             # Table 1 gives baseline reproduction no critic or engineering loop.
             if last.status == "success" or self.paper_mode:
@@ -502,7 +518,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
         self.store.event("baseline/alignment", "baseline",
                          "Full-development engineering changed the reference; verify its subset before search")
         self.admit_block(key + "/admission", model_calls=0, experiments=1)
-        aligned = self.runner.execute(key, base, "subset")
+        aligned = self.execute_candidate(key, base, "subset")
         self.store.set("baseline-attempt/" + key, self.store.put_json(aligned, "baseline-attempt"))
         updates = {"aligned_subset_id": aligned.id,
                    "aligned_subset_ref": self.store.put_json(aligned),
@@ -539,7 +555,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
                 reference = self.baselines.get("full")
                 comparison = self.comparison(result, reference) if reference else None
                 if (trial["decision"]["decision"] != "Good" or result.phase != "full"
-                        or not published_comparison(self.config, result, comparison)["improved"]):
+                        or not published_comparison(self.config, result, comparison, synthetic=self.backend.synthetic)["improved"]):
                     raise IntegrityError("Paper selection requires validated full-set successes")
                 eligible.append(trial["id"])
                 continue
@@ -642,9 +658,10 @@ class ResearchStages(PaperStages, DiagnosticStages):
                              experiments=2 if matched is None else 1)
             if matched is None:
                 incumbent = Candidate.model_validate(best["candidate"])
-                matched = self.runner.execute(key + "/matched", incumbent, "full")
+                matched = self.execute_candidate(key + "/matched", incumbent, "full")
                 evidence.append(matched)
-            control = self.runner.execute(f"{key}/{index}/control", candidate, "full")
+            control = self.execute_candidate(f"{key}/{index}/control", candidate, "full",
+                                             origin_key=f"{key}/{index}/code")
             if self.paper_mode:
                 if (control.id != f"{key}/{index}/control" or control.phase != "full"
                         or control.protocol_hash != matched.protocol_hash
@@ -795,15 +812,22 @@ class ResearchStages(PaperStages, DiagnosticStages):
                 raise IntegrityError("Discarded writer receipts changed on resume")
         raise AgentOutputError("PaperOrchestra failed after 3 writeup attempts: " + failure["reason"])
 
-    def _draft_attempt(self, key, attempt_key, best, evidence, manuscript_revision):
-        from .manuscript import (ManuscriptRecord, build_evidence_ledger, validate_manuscript,
-                                 legacy_draft_view, render_manuscript, CompilationPolicy,
-                                 freeze_research_history, writer_history_contract)
-        from .reviews import WritingCriticReview, validate_review_references
-        from .compiler import IsolatedCompiler
+    def _draft_material(self, key, attempt_key, best, evidence, manuscript_revision):
+        from .manuscript import build_evidence_ledger, freeze_research_history, verify_evidence_ledger
         from .writer_comparisons import include_phase_baselines, register_writer_comparisons
-        self.admit_block(attempt_key + "/writing", model_calls=self.writing_calls(
-            revision=manuscript_revision is not None), closing=True)
+
+        if self.paper_mode and (manuscript_revision or {}).get("kind") == "integrity_correction":
+            # A refused method change may already have added trials to the
+            # live history. Repair only the evidence and method actually reviewed.
+            submission = self.store.json(self.store.get("paper/current_submission"))
+            if (submission["manuscript_ref"] != manuscript_revision["previous_draft"]["manuscript_ref"]
+                    or submission["candidate_id"] != best["id"]
+                    or submission["evidence_ids"] != [obs.id for obs in evidence]):
+                raise IntegrityError("Correction must retain the reviewed method and observations")
+            ledger = self.store.json(submission["ledger_ref"])
+            verify_evidence_ledger(self.store, ledger)
+            return ledger, self.store.json(submission["comparisons_ref"]), None
+
         from .manuscript import paper_comparison_context
         # Older frozen writer campaigns omitted the publication when a local
         # full reference had also been executed for relative guardrails.
@@ -853,6 +877,18 @@ class ResearchStages(PaperStages, DiagnosticStages):
             ledger, comparisons = register_writer_comparisons(self.store, ledger, self.baselines)
             if canonical(initial_entries) != canonical(ledger["entries"]):
                 raise IntegrityError("Literature discovery changed experimental evidence")
+        return ledger, comparisons, literature_ref
+
+    def _draft_attempt(self, key, attempt_key, best, evidence, manuscript_revision):
+        from .manuscript import (ManuscriptRecord, validate_manuscript,
+                                 legacy_draft_view, render_manuscript, CompilationPolicy,
+                                 writer_history_contract)
+        from .reviews import WritingCriticReview, validate_review_references
+        from .compiler import IsolatedCompiler
+        self.admit_block(attempt_key + "/writing", model_calls=self.writing_calls(
+            revision=manuscript_revision is not None), closing=True)
+        ledger, comparisons, literature_ref = self._draft_material(
+            key, attempt_key, best, evidence, manuscript_revision)
         comparison_ref = self.store.put_json(comparisons, "writer-comparison-provenance")
         self.store.set("writer-comparisons/" + key, comparison_ref)
         ledger_ref = self.store.put_json(ledger, "manuscript-ledger")
@@ -956,25 +992,27 @@ class ResearchStages(PaperStages, DiagnosticStages):
         """Give every reviewer the actual submitted source, not just its index."""
         if rendered is None or self.config.workflow.writer_backend != "paperorchestra":
             return {}
-        from ..integrations.paperorchestra.manuscript_binding import verify_bound_manifest
+        from ..integrations.paperorchestra.manuscript_binding import verify_writer_bundle
         if hasattr(rendered, "model_dump"):
             rendered = rendered.model_dump(mode="json")
-        manifest = self.store.json(rendered["manifest_ref"])
-        verify_bound_manifest(self.store, manifest,
-                              expected_image_digest=self.config.workflow.compiler_image)
+        manifest = verify_writer_bundle(self.store, rendered, expected_image_digest=self.config.workflow.compiler_image)
+        description = ("Review the accompanying LaTeX. The submission metadata identifies its source and "
+                       "recorded supplementary coverage. Scientific support remains unverified."
+                       if manifest["writer"].get("submission_format") else
+                       "Review this actual manuscript; the structured manuscript is its evidence index. "
+                       "A valid index does not establish that all prose is supported.")
         return {"authoritative_manuscript": {
             "writer": "paperorchestra", "latex_ref": rendered["latex_ref"],
             "latex": self.store.read(rendered["latex_ref"]).decode(),
             "pdf_ref": rendered["pdf_ref"], "manifest_ref": rendered["manifest_ref"],
             "binding": manifest["writer"],
-            "instruction": "Review this actual manuscript; the structured manuscript is its evidence index. "
-                           "A valid index does not establish that all prose is supported."}}
+            "instruction": description}}
 
     def research_review(self, key, draft, evidence, *, manuscript_revision=None):
-        from .manuscript import ManuscriptRecord, validate_manuscript
+        from .manuscript import read_manuscript, validate_manuscript
         from .reviews import ScientificReview, review_gate, validate_review_references, validate_live_review_scale
         from ..live.models import LiveReview
-        manuscript = ManuscriptRecord.model_validate(self.store.json(draft.manuscript_ref))
+        manuscript = read_manuscript(self.store.json(draft.manuscript_ref))
         bundle = self.store.json(self.store.get("research_manuscript_bundle"))
         manifest = self.store.json(bundle["manifest_ref"])
         if manifest["manuscript_ref"] != draft.manuscript_ref:
@@ -990,7 +1028,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
         checks = validate_manuscript(manuscript, ledger, self.sources)
         def validate_review(value):
             errors = validate_live_review_scale(value) + validate_review_references(
-                value, evidence_ids=set(ledger["entries"]), claim_ids={c.id for c in manuscript.claims},
+                value, evidence_ids=set(ledger["entries"]), claim_ids={c.id for c in getattr(manuscript, "claims", ())},
                 prior_concerns=list(latest.values()))
             if errors:
                 raise AgentOutputError("; ".join(errors))

@@ -301,7 +301,7 @@ def after_freeze(
         or state.get("outcome") != "development_improvement"
     ):
         return None
-    if not store.get("live_frozen") or store.get("live_backend", {}).get("synthetic") is not False:
+    if not (store.get("paper/result") or store.get("live_frozen")) or store.get("live_backend", {}).get("synthetic") is not False:
         raise IntegrityError("A frozen, live manuscript is required for external review")
     integrity = store.json(store.get("paper/current_integrity"))
     bundle = store.json(store.get("research_manuscript_bundle"))

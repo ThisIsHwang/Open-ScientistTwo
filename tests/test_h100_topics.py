@@ -144,18 +144,26 @@ def test_h100_explicit_limits_and_gpu_binding(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(("budget", "expected"), [(None, 14400), (3600, 3600)])
 def test_h100_timeout_reaches_candidate_executor(tmp_path, monkeypatch, budget, expected):
+    from scientisttwo.live.adapters import load_development
     from scientisttwo.live.runtime import Budget, DevelopmentRunner
     from scientisttwo.store import Store
-    from test_research_workflow import ResearchStagedAdapter, ResearchStagedTransport
+    from test_benchmark_grid import GridTransport, grid_config
 
     app, args, output, _, _ = _inputs(tmp_path, monkeypatch, "h100-neurips26-01")
     if budget:
         args += ["--seconds", str(budget)]
     result = CliRunner().invoke(app, args)
     assert result.exit_code == 0, (result.output, result.exception)
-    cfg = LiveSpec.model_validate_json(output.read_text())
-    adapter = ResearchStagedAdapter(cfg.native)
-    transport = ResearchStagedTransport()
+    preset = LiveSpec.model_validate_json(output.read_text())
+    # Exercise the live scheduler with the CLI's exact GPU and timeout settings
+    # on the offline grid. Each cell runs under the same campaign deadline.
+    root = tmp_path / "fixture"
+    root.mkdir()
+    cfg = grid_config(root)
+    cfg.native.resources = preset.native.resources
+    cfg.campaign_seconds = preset.campaign_seconds
+    adapter = load_development(cfg.native, cfg.development)
+    transport = GridTransport()
     calls = []
 
     def capture(argv, timeout, **options):
@@ -169,8 +177,9 @@ def test_h100_timeout_reaches_candidate_executor(tmp_path, monkeypatch, budget, 
         runner.preflight()
         observation = runner.execute("experiment", adapter.baseline())
         assert observation.status == "success", observation.reason
-        ((command, seconds),) = calls
-        assert "device=3" in " ".join(command)
-        assert expected - 30 < seconds <= expected
+        assert len(calls) == len(adapter.grid.cells) * len(cfg.development.seeds)
+        for command, seconds in calls:
+            assert "device=3" in " ".join(command)
+            assert expected - 30 < seconds <= expected
     finally:
         store.close()

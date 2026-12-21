@@ -16,7 +16,7 @@ from test_local_codex_retries import KEY, campaign as campaign
 
 
 def executable(c, results):
-    c.config.call_seconds = 2.6  # Relay leaves 2 s for returning the receipt.
+    c.config.call_seconds = 4  # Allow 2 s for process startup under load plus the 2 s relay margin.
     directory = c.store.root.parent
     command = directory / "offline-cli"
     counter = directory / "calls"

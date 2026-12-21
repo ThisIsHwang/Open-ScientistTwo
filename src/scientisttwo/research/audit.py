@@ -31,7 +31,7 @@ from .literature import (
     retrieve_literature,
     validate_novelty,
 )
-from .manuscript import ManuscriptRecord, validate_manuscript, verify_evidence_ledger
+from .manuscript import PaperSubmission, after_meta_integrity, read_manuscript, validate_manuscript, verify_evidence_ledger
 
 
 class _ReplayStore(Store):
@@ -421,7 +421,8 @@ def _selection(store, config, adapter):
             from .paper import published_comparison
             baseline = store.json(store.get("paper/baseline"))["reproduced"].get("full")
             comparison = compare(observed, Observation.model_validate(baseline)) if baseline else None
-            published = published_comparison(config, observed, comparison)
+            published = published_comparison(config, observed, comparison,
+                synthetic=store.get("live_backend", {}).get("synthetic") is True)
             if (trial["decision"]["decision"] != "Good" or not published["improved"]
                     or trial["id"] not in eligible):
                 raise IntegrityError("Paper selector received an ineligible full-development candidate")
@@ -507,7 +508,9 @@ def _manuscripts(store, replay, config):
                 from ..integrations.paperorchestra.manuscript_binding import verify_bound_manifest
                 check["authoritative_writer"] = verify_bound_manifest(
                     store, manifest, expected_image_digest=config.workflow.compiler_image)
-            manuscript = ManuscriptRecord.model_validate(store.json(manifest["manuscript_ref"]))
+            manuscript = read_manuscript(store.json(manifest["manuscript_ref"]))
+            if isinstance(manuscript, PaperSubmission) != (paperorchestra and after_meta_integrity(store)):
+                raise IntegrityError("Manuscript submission differs from the frozen writing protocol")
             validation = validate_manuscript(manuscript, ledger, ledger["sources"])
             if validation.status != "pass" or canonical(validation) != canonical(
                 store.json(manifest["validation_ref"])
@@ -718,6 +721,18 @@ def audit_research(output, *, reexecute=False, include_final=False):
             except (ValueError, OSError, KeyError, TypeError, IntegrityError) as error:
                 checks["model_accounting"] = {"status": "fail", "error": str(error)}
                 errors.append("model_accounting: " + str(error))
+        if (config.workflow.paper and store.get("live_backend", {}).get("synthetic") is False
+                and store.get("live_state", {}).get("outcome") not in {
+                    "no_successful_idea", "unsupported_contribution", "development_improvement"}):
+            from .live_pilot import paper_dispatches
+            # A partial study can have valid receipts. It cannot have passed
+            # the complete paper and harness audit.
+            api_unverified = True
+            checks["model_accounting"] = {"status": "unverified", "reason": "incomplete paper study"}
+            if store.db.execute("SELECT 1 FROM live_operations WHERE kind='model'").fetchone():
+                bindings = paper_dispatches(store, config, completed=False, allow_timeout_retries=True)
+                checks["model_accounting"].update(dispatches_reconciled=True,
+                                                  successful_tool_calls=sum(bindings.values()))
         pilot = config.development.adapter == "bundled-pilot"
         if pilot:
             from .pilot_bridge import create_pilot_campaign, audit_pilot_campaign

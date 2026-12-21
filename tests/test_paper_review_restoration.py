@@ -136,7 +136,7 @@ def test_meta_change_restores_only_the_retained_methods_review_state(tmp_path, m
     with closing(store):
         result = controller.run()
         assert result["outcome"] == "development_improvement", result
-        assert (store.get("live_frozen")["best"]["id"] != "meta/0") == rollback
+        assert (store.get("paper/result")["best"]["id"] != "meta/0") == rollback
         assert len(store.json(store.get("research_manuscript"))["concern_responses"]) == int(rollback)
         assert verify_paper(store, controller.config)[0]["verified_reviews"] == (2 if rollback else 3)
         before = deepcopy(inspect(controller))

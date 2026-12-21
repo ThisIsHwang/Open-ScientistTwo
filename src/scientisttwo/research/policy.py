@@ -38,6 +38,9 @@ class PaperProblem(Record):
     metric: str = Field(min_length=1)
     direction: Literal["maximize", "minimize"]
     reported_value: float = Field(allow_inf_nan=False, strict=True)
+    benchmark_grid_sha256: str | None = Field(
+        default=None, pattern=r"^[a-f0-9]{64}$", exclude_if=lambda value: value is None
+    )
     # N0 is not specified. Figure 9 distinguishes the initial batch from k=1..4.
     initial_count: int = Field(default=2, ge=1, le=4)
     # Freeze this at preparation so a resumed review cannot drift into future literature.

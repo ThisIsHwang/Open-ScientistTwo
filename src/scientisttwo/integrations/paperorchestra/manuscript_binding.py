@@ -21,10 +21,11 @@ from ...models import Record
 from ...research.manuscript import (
     PUBLISHED_TARGET, SECTIONS, CompilationResult, LedgerClaim, ManuscriptRecord, RenderedManuscript,
     SectionRecord, _bib_key, _number_matches, _source_index,
+    SUBMISSION_FORMAT, PaperSubmission, read_manuscript,
     validate_manuscript, verify_evidence_ledger,
 )
 from ...store import IntegrityError, canonical, digest
-from .citations import citation_keys, compiled_bibliography
+from .citations import BIBLIOGRAPHY_PROTOCOL, citation_keys, compiled_bibliography, without_comments
 from .evidence import diagnostic_numeric_values
 
 SectionName = Literal[
@@ -480,6 +481,22 @@ def _authoritative_receipt(store, report, latex_sha256, pdf_sha256, image_digest
     raise IntegrityError("No committed isolated compilation matches the authoritative PaperOrchestra PDF")
 
 
+def submission_metadata(latex, ledger, runtime_ref, compiled_keys, *, synthetic_agents, concern_responses):
+    """Extract only the identity needed for review. Bibliography approval comes after meta."""
+    _body(latex)
+    source = without_comments(latex)
+    title = re.search(r"\\title\s*(?:\[[^\]]*\]\s*)?\{((?:[^{}]|\{[^{}]*\})+)\}", source)
+    text = title[1].strip()[:1000] if title else ""
+    registry = {_bib_key(sid): sid for sid in ledger["sources"]}
+    keys = citation_keys(latex, registry) if compiled_keys is None else set(compiled_keys)
+    return PaperSubmission(
+        latex_sha256=digest(latex.encode()), runtime_ref=runtime_ref,
+        title=text or "Untitled manuscript", synthetic_agents=synthetic_agents,
+        source_ids=sorted(registry[k] for k in keys if k in registry),
+        concern_responses=concern_responses,
+    )
+
+
 def render_bound_manuscript(
     store, manuscript, bindings, ledger, sources=(), *, latex_path, pdf_path,
     runtime_ref, image_digest, project_dir=None, project_files=None, normalization_proof=None,
@@ -493,14 +510,23 @@ def render_bound_manuscript(
     if not pdf.startswith(b"%PDF-"):
         raise IntegrityError("PaperOrchestra selected PDF has an invalid header")
     latex = raw.decode("utf-8")
-    bindings = PaperOrchestraBindings.model_validate(bindings)
-    manuscript = ManuscriptRecord.model_validate(manuscript)
+    manuscript = read_manuscript(manuscript)
+    submission = isinstance(manuscript, PaperSubmission)
+    if not submission:
+        bindings = PaperOrchestraBindings.model_validate(bindings)
     verify_evidence_ledger(store, ledger)
     source_map = _source_index(sources or ledger.get("sources", {}))
     if canonical(source_map) != canonical(ledger.get("sources", {})):
         raise IntegrityError("PaperOrchestra literature differs from its frozen evidence ledger")
-    compiled_keys, _ = compiled_bibliography(store.json(runtime_ref), ledger)
-    if normalization_proof is None:
+    report = store.json(runtime_ref)
+    compiled_keys, _ = compiled_bibliography(report, ledger, allow_repair=submission)
+    if submission:
+        if (bindings is not None or normalization_proof is not None
+                or report["controller_identity"].get("submission_format") != SUBMISSION_FORMAT):
+            raise IntegrityError("Unexpected binding protocol for a PaperOrchestra submission")
+        expected = submission_metadata(latex, ledger, runtime_ref, compiled_keys,
+            synthetic_agents=manuscript.synthetic_agents, concern_responses=manuscript.concern_responses)
+    elif normalization_proof is None:
         expected = bind_paperorchestra_manuscript(bindings, latex, ledger, source_map,
             synthetic_agents=manuscript.synthetic_agents, concern_responses=manuscript.concern_responses,
             compiled_keys=compiled_keys)
@@ -512,7 +538,6 @@ def render_bound_manuscript(
             raise IntegrityError("PaperOrchestra normalization proof differs from deterministic replay")
     if canonical(expected) != canonical(manuscript):
         raise IntegrityError("Canonical manuscript is not the exact source-bound review projection")
-    report = store.json(runtime_ref)
     receipt, receipt_ref, source_name = _authoritative_receipt(
         store, report, digest(raw), digest(pdf), image_digest)
     if (project_dir is None) == (project_files is None):
@@ -544,7 +569,7 @@ def render_bound_manuscript(
     ledger_ref = store.put_json(ledger, "manuscript_evidence_ledger")
     validation = validate_manuscript(manuscript, ledger, source_map)
     validation_ref = store.put_json(validation, "manuscript_validation")
-    bindings_ref = store.put_json(bindings, "paperorchestra_controller_bindings")
+    bindings_ref = None if submission else store.put_json(bindings, "paperorchestra_controller_bindings")
     normalization_ref = (store.put_json(normalization_proof, "paperorchestra_binding_normalization")
                          if normalization_proof is not None else None)
     pdf_ref = store.put(pdf, "pdf", "paperorchestra_authoritative_pdf")
@@ -552,13 +577,16 @@ def render_bound_manuscript(
         "manuscript.md": ("# " + manuscript.title + "\n\n"
             "Authoritative manuscript: the accompanying unchanged PaperOrchestra LaTeX and PDF.\n"
             "This is a literal source view, not an independently generated Markdown manuscript.\n"
-            "Mechanical source/value checks passed. Scientific support and claim completeness remain unverified.\n\n"
+            + ("Source and PDF identity preserved. The manuscript is subject to scientific review.\n\n"
+               if submission else
+               "Mechanical source/value checks passed. Scientific support and claim completeness remain unverified.\n\n") +
             "````latex\n" + latex + "\n````\n").encode(),
         "evidence/manuscript.json": canonical(manuscript),
         "evidence/ledger.json": canonical(ledger),
         "evidence/validation.json": canonical(validation),
-        "evidence/paperorchestra-bindings.json": canonical(bindings),
     })
+    if not submission:
+        files["evidence/paperorchestra-bindings.json"] = canonical(bindings)
     if normalization_ref:
         files["evidence/paperorchestra-binding-normalization.json"] = canonical(normalization_proof)
     files["inputs-manifest.json"] = canonical({
@@ -592,9 +620,13 @@ def render_bound_manuscript(
     compiled = CompilationResult(status="success", diagnostics="Preserved exact PaperOrchestra compiled output.",
         pdf_path=str(target), receipt_ref=receipt_ref, image_digest=image_digest,
         network_disabled=True, shell_escape_disabled=True)
-    writer = {"type": "paperorchestra", "bindings_ref": bindings_ref, "runtime_ref": runtime_ref,
+    writer = {"type": "paperorchestra", "runtime_ref": runtime_ref,
         "latex_sha256": digest(raw), "source_pdf_ref": pdf_ref, "compilation_receipt_ref": receipt_ref,
         "source_entrypoint": source_name, "image_digest": image_digest}
+    if submission:
+        writer["submission_format"] = SUBMISSION_FORMAT
+    else:
+        writer["bindings_ref"] = bindings_ref
     if normalization_ref:
         writer["binding_normalization_ref"] = normalization_ref
     manifest = {"schema_version": "manuscript-bundle-v1", "project_sha256": project_hash,
@@ -613,6 +645,20 @@ def render_bound_manuscript(
         compilation=compiled, pdf_ref=pdf_ref)
 
 
+def verify_writer_bundle(store, bundle, *, expected_image_digest=None):
+    """Verify the exact files passed to reviewers and to the next editor."""
+    if isinstance(bundle, RenderedManuscript):
+        bundle = bundle.model_dump(mode="json")
+    manifest = store.json(bundle["manifest_ref"])
+    if (any(bundle[k] != manifest[k] for k in ("manuscript_ref", "ledger_ref", "validation_ref", "pdf_ref"))
+            or any(bundle[k] != manifest["files"][name]["ref"] for k, name in (
+                ("latex_ref", "main.tex"), ("bibliography_ref", "references.bib"),
+                ("markdown_ref", "manuscript.md")))):
+        raise IntegrityError("PaperOrchestra submission differs from its sealed files")
+    verify_bound_manifest(store, manifest, expected_image_digest=expected_image_digest)
+    return manifest
+
+
 def verify_bound_manifest(store, manifest, *, expected_image_digest=None):
     """Replay binding and authoritative-PDF checks using only sealed artifacts."""
     writer = manifest.get("writer", {})
@@ -620,15 +666,36 @@ def verify_bound_manifest(store, manifest, *, expected_image_digest=None):
         raise IntegrityError("Expected an authoritative PaperOrchestra manuscript bundle")
     ledger = store.json(manifest["ledger_ref"])
     verify_evidence_ledger(store, ledger)
-    manuscript = ManuscriptRecord.model_validate(store.json(manifest["manuscript_ref"]))
+    manuscript = read_manuscript(store.json(manifest["manuscript_ref"]))
     latex = store.read(manifest["files"]["main.tex"]["ref"])
     if digest(latex) != writer["latex_sha256"]:
         raise IntegrityError("Authoritative PaperOrchestra source hash changed")
-    compiled_keys, _ = compiled_bibliography(store.json(writer["runtime_ref"]), ledger)
-    raw_bindings = store.json(writer["bindings_ref"])
+    report = store.json(writer["runtime_ref"])
+    submission = isinstance(manuscript, PaperSubmission)
+    expected_format = SUBMISSION_FORMAT if submission else None
+    if (report.get("controller_identity", {}).get("submission_format") != expected_format
+            or writer.get("submission_format") != expected_format):
+        raise IntegrityError("PaperOrchestra submission protocol changed")
+    compiled_keys, _ = compiled_bibliography(report, ledger, allow_repair=submission)
+    raw_bindings = None if submission else store.json(writer["bindings_ref"])
     normalization_name = "evidence/paperorchestra-binding-normalization.json"
     normalization_ref = writer.get("binding_normalization_ref")
-    if normalization_ref is None:
+    if submission:
+        identity = report["controller_identity"]
+        if (identity.get("synthetic_agents") is not manuscript.synthetic_agents
+                or not manuscript.synthetic_agents and
+                identity.get("bibliography_protocol") != BIBLIOGRAPHY_PROTOCOL):
+            raise IntegrityError("Submission lacks the frozen backend or bibliography protocol")
+        if ("bindings_ref" in writer or "binding_normalization_ref" in writer
+                or normalization_name in manifest["files"]
+                or "evidence/paperorchestra-bindings.json" in manifest["files"]):
+            raise IntegrityError("Unexpected binding artifacts in source-only submission")
+        bound = submission_metadata(latex.decode(), ledger, writer["runtime_ref"], compiled_keys,
+            synthetic_agents=manuscript.synthetic_agents, concern_responses=manuscript.concern_responses)
+        for field in ("manuscript", "ledger", "validation"):
+            if manifest["files"]["evidence/" + field + ".json"]["ref"] != manifest[field + "_ref"]:
+                raise IntegrityError("Submission evidence differs from sealed source bundle")
+    elif normalization_ref is None:
         if normalization_name in manifest["files"]:
             raise IntegrityError("Normalization artifact has no authoritative provenance reference")
         bound = bind_paperorchestra_manuscript(raw_bindings, latex.decode(), ledger,
@@ -650,7 +717,7 @@ def verify_bound_manifest(store, manifest, *, expected_image_digest=None):
     if canonical(bound) != canonical(manuscript):
         raise IntegrityError("Canonical review manuscript differs from the authoritative source")
     validation = validate_manuscript(manuscript, ledger)
-    if canonical(validation) != canonical(store.json(manifest["validation_ref"])):
+    if validation.status != "pass" or canonical(validation) != canonical(store.json(manifest["validation_ref"])):
         raise IntegrityError("PaperOrchestra evidence validation differs from its sealed proof")
     pdf = store.read(manifest["pdf_ref"])
     if not pdf.startswith(b"%PDF-") or writer["source_pdf_ref"] != manifest["pdf_ref"]:
@@ -684,7 +751,7 @@ def verify_bound_manifest(store, manifest, *, expected_image_digest=None):
             raise IntegrityError("Authoritative PaperOrchestra supporting input changed")
     return {"authoritative_source_binding": "pass", "authoritative_pdf": "pass",
         **({"binding_normalization": "pass"} if normalization_ref else {}),
-        "shared_compilation_accounting": "pass", "rendered_numeric_values": "pass",
+        "shared_compilation_accounting": "pass", "rendered_numeric_values": "unverified" if submission else "pass",
         "scientific_validity": "unverified", "natural_language_claim_completeness": "unverified",
         "citation_entailment": "unverified", "table_label_entailment": "unverified"}
 

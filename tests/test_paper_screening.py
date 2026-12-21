@@ -76,7 +76,7 @@ def test_ablation_reuses_exact_selected_execution_without_another_run_or_screen(
     monkeypatch.setattr(controller, "paper_screen", inspect)
     state = controller.run()
     assert state["outcome"] == "development_improvement", state
-    best = store.get("live_frozen")["best"]
+    best = store.get("paper/result")["best"]
     stage = "method/0/ablation/0"
     control = stage + "/0/control"
     for observed in (calls, reviews):
@@ -154,6 +154,16 @@ def test_planner_can_exceed_recommendation_and_reserves_only_executable_designs(
     block = store.json(store.get(key))
     assert block["required_experiments"] == 7 and block["required_model_calls"] == 15
     assert verify_paper(store, controller.config)
+    from scientisttwo.research.paper_audit import _verify_ablation_reference
+    incumbent = store.get("paper/result")["best"]["id"]
+    original = store.get("paper/protocol")
+    store.set("paper/protocol", store.put_json(dict(store.json(original), execution="agent_tool")))
+    with pytest.raises(IntegrityError, match="ablation admission"):
+        _verify_ablation_reference(store, controller.config, stage, incumbent)
+    store.set(key, store.put_json(dict(block, required_model_calls=22)))
+    controls, _ = _verify_ablation_reference(store, controller.config, stage, incumbent)
+    assert len(controls) == 7
+    store.set("paper/protocol", original)
     store.set(key, store.put_json(dict(block, required_experiments=6)))
     with pytest.raises(IntegrityError, match="ablation admission"):
         verify_paper(store, controller.config)

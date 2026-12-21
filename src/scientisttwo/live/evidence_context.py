@@ -88,7 +88,7 @@ def _protocol(store, observation):
     # evaluator source closures, hardware identifiers, or input/output manifests.
     components = {name: digest(canonical(record[name])) for name in (
         "adapter", "data", "evaluation", "runtime", "execution", "artifacts", "pipeline",
-        "paired_timing"
+        "paired_timing", "benchmark_grid"
     ) if name in record}
     return {"status": "recorded", "ref": observation.protocol_ref,
             "hash": observation.protocol_hash, "phase": observation.phase,
@@ -119,6 +119,13 @@ def _execution(store, observation, index, seed):
         return {"seed": seed, "status": "unverified", "reason": "No training receipt"}
     ref = observation.log_refs[index]
     receipt = store.json(ref)
+    if receipt.get("kind") == "benchmark_grid":
+        from .grid_execution import grid_receipts
+        launches = grid_receipts(store, observation, index, seed)
+        return {"seed": seed, "kind": "benchmark_grid", "receipt_ref": ref,
+                "cell_launches": len(launches), "seconds": receipt["seconds"],
+                "status": "recorded_failure" if receipt["returncode"] or receipt["timed_out"]
+                else "recorded_success"}
     result = {"seed": seed, "receipt_ref": ref, "status": "unverified",
               "reason": "Receipt omits independent execution binding"}
     if observation.timing_refs:
@@ -325,6 +332,9 @@ def _summarize(store, observation, ref, sources):
             result["prediction_evidence"].append({"seed": seed, "kind": "scored_prediction_bundle",
                 **prediction, "observation_reference_status": "matches" if declared_ref == prediction_ref else
                 "legacy_or_incorrect_alias; authoritative prediction bundle taken from bound evaluation"})
+        elif observation.benchmark_grid_sha256 and index < len(observation.prediction_refs):
+            result["prediction_evidence"].append({"seed": seed, "kind": "benchmark_grid",
+                **_bundle(store, observation.prediction_refs[index])})
         elif index < len(observation.prediction_refs):
             # Older/file/timing adapters use a direct file ref. Do not parse its
             # contents or reinterpret arbitrary JSON as a prediction/checkpoint.
@@ -490,7 +500,9 @@ def build_evidence_context(store, observations, *, controls=(), trials=(), max_s
         "interpretation_rules": [
             "Content-addressed hashes describe equal bytes, not whether training ran again. Use bound training execution receipts and seed lists to assess repeated execution.",
             "Training/checkpoint bundles and scored prediction bundles are separate artifacts. Shared checkpoint config.json hashes do not imply identical learned weights or predictions.",
-            "A seed identifies a training invocation; distinct seeds/receipts do not certify statistical independence or that candidate code used the seed correctly.",
+            ("Benchmark grids group one launch per cell under each seed. Distinct seeds/receipts do not certify statistical independence or that candidate code used the seed correctly."
+             if any(item.get("benchmark_grid_sha256") for item in distinct.values()) else
+             "A seed identifies a training invocation; distinct seeds/receipts do not certify statistical independence or that candidate code used the seed correctly."),
             "Protocol hashes include phase, seeds, runtime, evaluator and data identities. A mismatch requires explanation and matched controls; do not compare unmatched runs as if their protocols matched.",
             "Source excerpts show only frozen editable files. Omitted code, semantic isolation, and mechanism attribution remain unverified; file-level isolation is not semantic equivalence.",
             "This package is a presentation of committed records, not an independent audit, final-test evidence, or proof that an experiment request was fully satisfied.",

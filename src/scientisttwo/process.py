@@ -215,6 +215,33 @@ def _write_input(pipe, payload):
         pipe.close()
 
 
+class ExperimentWait:
+    """One controller-owned runner interval, bounded by the campaign clock."""
+
+    def __init__(self, expires_at):
+        if not math.isfinite(expires_at):
+            raise ValueError("Missing experiment deadline")
+        self.expires_at = expires_at
+        self._lock = threading.Lock()
+        self._start = self._end = None
+
+    def __enter__(self):
+        with self._lock:
+            if self._start is not None or time.time() >= self.expires_at:
+                raise ValueError("Expired or reused experiment wait")
+            self._start = time.monotonic()
+
+    def __exit__(self, *_):
+        with self._lock:
+            self._end = time.monotonic()
+
+    def seconds(self):
+        with self._lock:
+            if self._start is None:
+                return 0.0
+            return (self._end if self._end is not None else time.monotonic()) - self._start
+
+
 def run_process(
     argv: list[str],
     timeout: float,
@@ -227,6 +254,7 @@ def run_process(
     monitor: Callable[[], str | None] | None = None,
     poll_interval: float = 0.1,
     on_timeout_reaped: Callable[[int], None] | None = None,
+    experiment_wait: ExperimentWait | None = None,
 ) -> ProcessResult:
     """Run argv with bounded capture and process-group cancellation.
 
@@ -304,11 +332,14 @@ def run_process(
                 if limit_exceeded:
                     _kill_group(proc)
                 break
-            if now - started >= timeout:
+            left = timeout - (now - started)
+            if experiment_wait is not None:
+                left = min(left + experiment_wait.seconds(), experiment_wait.expires_at - time.time())
+            if left <= 0:
                 timed_out = True
                 killed = _kill_group(proc)
                 break
-            threading.Event().wait(min(poll_interval, max(0.001, timeout - (now - started))))
+            threading.Event().wait(min(poll_interval, max(0.001, left)))
         proc.wait(timeout=10)
         for thread in threads:
             thread.join(timeout=5)

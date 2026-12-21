@@ -74,7 +74,7 @@ def test_expanded_citations_follow_real_tex_outputs_not_literal_macros(tmp_path)
 
 
 @pytest.mark.parametrize("case", ["corrected", "persistent", "comment"])
-def test_unknown_reference_is_reviewed_before_binding_and_rechecked_after_edit(tmp_path, monkeypatch, case):
+def test_unknown_reference_reaches_scholarpeer_and_must_be_fixed_before_release(tmp_path, monkeypatch, case):
     monkeypatch.setattr("scientisttwo.research.literature.time.sleep", lambda _: None)
     controller, store, roles = make(tmp_path)
     original = controller.backend.responder
@@ -103,10 +103,15 @@ def test_unknown_reference_is_reviewed_before_binding_and_rechecked_after_edit(t
     controller.backend.responder = respond
     try:
         state = controller.run()
+        assert roles.index("peer_review") < roles.index("paper_meta") < roles.index("paper_references")
+        assert "paperorchestra_bindings" not in roles
+        reviewed_ref = store.json(store.get("paper/current_peer"))["bundle_ref"]
+        original_tex = store.read(store.json(reviewed_ref)["latex_ref"]).decode()
+        assert (bad in original_tex) == (case != "comment")
         if case == "persistent":
-            assert state["outcome"] == "invalid_agent_output", state
-            assert len(edits) == len(reviews) == 1
-            assert "paperorchestra_bindings" not in roles and not store.get("paper/current_integrity")
+            assert state["outcome"] == "paper_evidence_incomplete", state
+            assert len(edits) == 1 and len(reviews) == 2
+            assert not store.get("research_final_bundle") and not store.get("paper/current_integrity")
             return
         assert state["outcome"] == "development_improvement", state
         proof = store.json(store.get("paper/current_integrity"))
@@ -120,18 +125,17 @@ def test_unknown_reference_is_reviewed_before_binding_and_rechecked_after_edit(t
         assert len(edits) == 1 and len(reviews) == 2
         assert reviews[0]["cited_keys"] == ["missingSource"] and reviews[0]["lookup"]["corrections"]
         assert reviews[1]["cited_keys"] == [known] and not reviews[1]["lookup"]["corrections"]
-        assert roles.index("paper_references") < roles.index("paperorchestra_bindings")
-        assert roles.count("paperorchestra_bindings") == 1
+        assert roles.count("peer_review") == roles.count("paper_meta") == 1
+        assert proof["reviewed_bundle_ref"] == reviewed_ref != store.get("research_final_bundle")
+        assert bad not in store.read(proof["latex_ref"]).decode()
         assert len(verify_writer_tool_routes(store)) == roles.count("paperorchestra_model")
         before = list(roles)
         assert controller.run() == state and roles == before
-        request_key = next(r[0] for r in store.db.execute(
-            "SELECT key FROM calls WHERE key LIKE 'live-agent/%/unbound-references'"))
-        key = request_key.removeprefix("live-agent/")
+        key = "paper/final-review/references"
         request = store.json(store.get("request/" + key))
         request["inputs"]["latex"] += "altered"
         store.set("request/" + key, store.put_json(request))
         with pytest.raises(IntegrityError):
-            verify_writer_tool_routes(store)
+            verify_paper(store, controller.config)
     finally:
         store.close()

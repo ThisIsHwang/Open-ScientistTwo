@@ -171,6 +171,18 @@ def _native_task(store, protocols):
             "direction": config.development.direction, "seeds": config.development.seeds},
         "seed_semantics": "Protocol seeds and native.final_seed identify timing/training repetitions; they are not workload-generation seeds",
         "workload_generation": {"status": "unavailable"}}
+    if config.development.benchmark_grid:
+        value["fields"].pop("final_seed", None)
+        value["seed_semantics"] = "Full-set seeds follow the source benchmark. Rebuttal tests can request additional seeds."
+        from ...live.benchmark_grid import benchmark_grid_sha256
+        for item in protocols.values():
+            grid = store.json(item["ref"]).get("benchmark_grid", {})
+            declaration = grid.get("declaration")
+            if (not isinstance(declaration, dict)
+                    or grid.get("sha256") != benchmark_grid_sha256(config.development)
+                    or value.setdefault("benchmark_grid", declaration) != declaration):
+                raise IntegrityError("Writer benchmark grid differs from the selected method")
+            item["cells"] = grid["cells"]
     if "revision" in native:
         value["fields"]["revision"] = native["revision"]
     # The adapter identity already freezes this manifest. Seal the declaration
@@ -371,7 +383,8 @@ def numeric_metadata(context):
                     add(["task", "dataset_metadata", dataset, name], record[name], task["ref"],
                         ["settings", "dataset_metadata", dataset, name])
     if task.get("status") == "recorded_native_task_declaration":
-        add(["task", "fields", "final_seed"], task["fields"]["final_seed"], task["ref"], ["native", "final_seed"])
+        if "final_seed" in task["fields"]:
+            add(["task", "fields", "final_seed"], task["fields"]["final_seed"], task["ref"], ["native", "final_seed"])
         for index, seed in enumerate(task["development"]["seeds"]):
             add(["task", "development", "seeds", index], seed, task["ref"], ["development", "seeds", index])
         generation = task["workload_generation"]

@@ -79,6 +79,7 @@ def cli_creation(tmp_path, monkeypatch):
         raise AssertionError("Manifest creation cannot construct a live backend")
 
     monkeypatch.setattr(live_cli, "preflight", preflight)
+    monkeypatch.setattr("scientisttwo.live.benchmark_grid.grid_preflight", lambda config: preflight(config.native))
     monkeypatch.setattr(live_cli, "load_development", lambda *args: controller.adapter)
     monkeypatch.setattr(live_cli, "CodexBackend", forbidden_backend)
     output = tmp_path / "live.json"

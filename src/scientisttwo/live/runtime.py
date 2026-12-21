@@ -194,13 +194,19 @@ class DevelopmentRunner:
         return candidate, code_ref
 
     def preflight(self):
-        checks = preflight(self.spec)
+        from .benchmark_grid import require_paper_grid, grid_preflight
+        paper_grid = self.config.workflow.paper and self.config.development.benchmark_grid
+        if paper_grid:
+            checks = grid_preflight(self.config)
+        else:
+            if self.store.get("live_backend", {}).get("synthetic") is not True:
+                require_paper_grid(self.config)
+            checks = preflight(self.spec)
         if not checks["ready"]:
             raise ValueError("Native prerequisites unavailable: " + "; ".join(checks["errors"]))
-        images = {
-            "execution": self._image(self.spec.image),
-            "grading": self._image(self.spec.grader_image),
-        }
+        images = {"execution": self._image(self.spec.image)}
+        if not paper_grid:
+            images["grading"] = self._image(self.spec.grader_image)
         if self.store.get("live_images") not in (None, images):
             raise IntegrityError("Runtime images changed; create a new live campaign")
         self.store.set("live_images", images)
@@ -230,21 +236,69 @@ class DevelopmentRunner:
                 self.store.set(
                     "prepared/" + phase, self.store.put_json(prepared, "development-partition")
                 )
+            if self.config.development.benchmark_grid:
+                self.adapter.validate_partition(phase, prepared)
+
+    def _launch_candidate(self, result, candidate, adapter, prepared, seed, stage, work, protected):
+        work.mkdir(parents=True, exist_ok=False)
+        restore_source_tree(self.store, result.source_tree_ref, work)
+        for path in [work, *work.rglob("*")]:
+            if path.is_dir():
+                path.chmod(0o777)
+        execution = execution_descriptor(adapter, prepared, seed)
+        if execution["kind"] == "python_driver":
+            control = self.store.root / "control" / stage
+            control.mkdir(parents=True, exist_ok=True)
+            (control / "driver.py").write_text(execution["source"])
+        process, receipt = self._launch(
+            stage,
+            self.image,
+            {
+                "seed": seed,
+                "command": candidate.command,
+                "execution": execution,
+            },
+            [(work, "/workspace", "rw"), (Path(prepared["public"]), "/data/public", "ro")]
+            + asset_mounts(self.spec, "execute", protected=[self.spec.private_dir, getattr(self.spec, "evaluator_dir", None), protected]),
+            min(self.spec.resources.seconds, self.budget.remaining()),
+            gpus=self.spec.resources.gpus,
+            bridge=Path(__file__).with_name("worker.py"),
+        )
+        return process, receipt
+
+    def _check_source(self, result, work):
+        source_manifest = load_bundle(self.store, self.store.json(result.source_tree_ref)["bundle_ref"])
+        for name, original in source_manifest.files.items():
+            source = work / name
+            if source.is_symlink() or not source.is_file() or file_hash(source) != original.sha256:
+                raise IntegrityError("Candidate modified its frozen source during execution")
 
     def execute(self, key, candidate, phase="full", seeds=None):
-        paired = getattr(self.adapter, "evaluate_pair", None)
+        c = self.config.development
+        grid = self.adapter.grid if c.benchmark_grid else None
+        paired = None if grid else getattr(self.adapter, "evaluate_pair", None)
         if callable(paired):
             result = paired(self, key, candidate, phase, seeds)
             if result is not None:
                 return Observation.model_validate(result)
-        c = self.config.development
-        seeds = seeds or (c.seeds[:1] if phase == "subset" else c.seeds)
+        if grid:
+            if phase not in {"subset", "full", "rebuttal"}:
+                raise ValueError("Original benchmark evaluation requires a scientific phase")
+            seeds = grid.phase_seeds(phase) if seeds is None else seeds
+            if (not seeds or any(type(s) is not int or s < 0 for s in seeds)
+                    or len(set(seeds)) != len(seeds)
+                    or phase != "rebuttal" and seeds != grid.phase_seeds(phase)):
+                raise ValueError("Benchmark evaluation seeds differ from the frozen grid")
+        else:
+            seeds = seeds or (c.seeds[:1] if phase == "subset" else c.seeds)
         prepared = self.store.json(
             self.store.get("prepared/" + ("subset" if phase == "subset" else "full"))
         )
         validate_prepared(
             prepared, self.store.root / "development" / ("subset" if phase == "subset" else "full")
         )
+        if grid:
+            self.adapter.validate_partition(phase, prepared)
         protocol_spec = {
             "adapter": self.adapter.identity(),
             "data": prepared["files"],
@@ -255,7 +309,9 @@ class DevelopmentRunner:
             "execution": [execution_descriptor(self.adapter, prepared, seed) for seed in seeds],
             "artifacts": [spec.model_dump(mode="json") for spec in artifact_contracts(self.adapter, prepared)],
         }
-        pipeline = declared_pipeline(self.adapter, prepared)
+        if grid:
+            protocol_spec["benchmark_grid"] = grid.protocol(phase, prepared["benchmark_grid_sha256"])
+        pipeline = None if grid else declared_pipeline(self.adapter, prepared)
         if pipeline:
             if pipeline.private_dir and not pipeline.private_dir.resolve().is_relative_to((self.store.root / "development" / ("subset" if phase == "subset" else "full")).resolve()):
                 raise ValueError("Development scoring labels must belong to the owned phase directory")
@@ -274,6 +330,7 @@ class DevelopmentRunner:
             protocol_ref=self.store.put_json(protocol_spec, "evaluation-protocol"),
             code_ref=code_ref,
             metric=c.metric,
+            benchmark_grid_sha256=prepared["benchmark_grid_sha256"] if grid else None,
         )
         prior = self.budget.reserve("experiment/" + key, "experiment", request)
         if prior:
@@ -294,42 +351,27 @@ class DevelopmentRunner:
             scores = []
             for seed in seeds:
                 self.budget.remaining()
-                stage = "dev-" + digest((key + str(seed)).encode())[:24]
+                identity = canonical([key, seed]) if grid else (key + str(seed)).encode()
+                stage = "dev-" + digest(identity)[:24]
                 work = self.store.root / "work" / stage
-                work.mkdir(parents=True, exist_ok=False)
-                restore_source_tree(self.store, result.source_tree_ref, work)
-                for path in [work, *work.rglob("*")]:
-                    if path.is_dir():
-                        path.chmod(0o777)
-                execution = execution_descriptor(self.adapter, prepared, seed)
-                if execution["kind"] == "python_driver":
-                    control = self.store.root / "control" / stage
-                    control.mkdir(parents=True, exist_ok=True)
-                    (control / "driver.py").write_text(execution["source"])
-                process, receipt = self._launch(
-                    stage,
-                    self.image,
-                    {
-                        "seed": seed,
-                        "command": candidate.command,
-                        "execution": execution,
-                    },
-                    [(work, "/workspace", "rw"), (Path(prepared["public"]), "/data/public", "ro")]
-                    + asset_mounts(self.spec, "execute", protected=[self.spec.private_dir, getattr(self.spec, "evaluator_dir", None), pipeline.private_dir if pipeline else None]),
-                    min(self.spec.resources.seconds, self.budget.remaining()),
-                    gpus=self.spec.resources.gpus,
-                    bridge=Path(__file__).with_name("worker.py"),
+                if grid:
+                    from .grid_execution import run_grid_seed
+
+                    row = run_grid_seed(self, result, candidate, prepared, seed, work)
+                    if row is None:
+                        break
+                    scores.append(row)
+                    continue
+                process, receipt = self._launch_candidate(
+                    result, candidate, self.adapter, prepared, seed, stage, work,
+                    pipeline.private_dir if pipeline else None,
                 )
                 result.log_refs.append(receipt)
                 if process.code or process.timed_out:
                     result.status = "timeout" if process.timed_out else "execution_failed"
                     result.reason = "Candidate process failed; consult execution log"
                     break
-                source_manifest = load_bundle(self.store, self.store.json(result.source_tree_ref)["bundle_ref"])
-                for name, original in source_manifest.files.items():
-                    source = work / name
-                    if source.is_symlink() or not source.is_file() or file_hash(source) != original.sha256:
-                        raise IntegrityError("Candidate modified its frozen source during execution")
+                self._check_source(result, work)
                 contracts = artifact_contracts(self.adapter, prepared)
                 self.budget.remaining()
                 bundle_ref = freeze_bundle(self.store, work, contracts)
@@ -364,7 +406,8 @@ class DevelopmentRunner:
                     result.metric_values[c.metric],
                     result.metrics[c.metric],
                 )
-                result.reason = "Trusted development evaluator accepted predictions"
+                result.reason = ("Trusted evaluator scored every declared benchmark cell and seed"
+                                 if grid else "Trusted development evaluator accepted predictions")
         except PipelineInterrupted as error:
             result.status, result.reason = "interrupted", str(error)
         except LiveBudgetExhausted as error:
@@ -372,6 +415,8 @@ class DevelopmentRunner:
             budget_error = error
         except (ValueError, OSError, KeyError, SyntaxError) as error:
             result.status, result.reason = "invalid", str(error)
+        if grid and result.status != "success":
+            result.metric_rows.clear()
         result.seconds = time.monotonic() - started
         result = Observation.model_validate(result.model_dump())
         self.budget.finish("experiment/" + key, result.status, result, result.seconds)
@@ -382,6 +427,8 @@ class DevelopmentRunner:
 
     def final(self, key, candidate):
         """No model calls occur after the controller enters this method."""
+        if self.config.workflow.paper and self.config.development.benchmark_grid:
+            raise ValueError("ScientistTwo benchmark evaluation cannot enter protected native grading")
         paired = getattr(self.adapter, "evaluate_final", None)
         if callable(paired):
             result = paired(self, key, candidate)

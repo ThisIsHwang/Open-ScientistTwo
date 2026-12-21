@@ -191,7 +191,7 @@ def _abstract(tex, manuscript):
         {
             "title": manuscript.title,
             "authors": next(iter(re.findall(r"\\author\{([^\n]{1,500})\}", header)), "Anonymous"),
-            "abstract": match.group(1).strip() if match else manuscript.abstract.text,
+            "abstract": match.group(1).strip() if match else getattr(getattr(manuscript, "abstract", None), "text", ""),
         }
     )
 
@@ -764,10 +764,91 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
             raise IntegrityError("Revised manuscript lost cumulative rebuttal evidence")
 
 
+def _verify_final_handoff(store, key, reviewed_ref):
+    """Keep the exact ScholarPeer submission even when the final Writer fixes it."""
+    from ..audit import _agent
+    from ..manuscript import read_manuscript, legacy_draft_view
+    from ..paper import (FINAL_CORRECTION, FINAL_REVIEW, final_writer_revision,
+                         finding_cleared, reference_packet)
+    from ...integrations.paperorchestra.citations import compiled_bibliography
+    from ...integrations.paperorchestra.manuscript_binding import verify_writer_bundle
+    from ...store import canonical
+
+    submission_ref = store.get("paper/current_submission")
+    submission = store.json(submission_ref)
+    reviewed = store.json(reviewed_ref)
+    final_ref = store.get("research_manuscript_bundle")
+    final = store.json(final_ref)
+    integrity_ref = store.get("paper/current_integrity")
+    integrity = store.json(integrity_ref)
+    stage = FINAL_CORRECTION if final_ref != reviewed_ref else FINAL_REVIEW
+    fields = ("ledger_ref", "manuscript_ref", "latex_ref", "pdf_ref")
+    if (submission_ref != store.get("paper/submission/" + key.replace("/review/", "/draft/"))
+            or submission_ref != store.get("paper/meta_submission/" + key.split("/review/")[0] + "/meta")
+            or integrity.get("reviewed_submission_ref") != submission_ref
+            or reviewed_ref != submission["bundle_ref"] or reviewed_ref != integrity["reviewed_bundle_ref"]
+            or final_ref != integrity["bundle_ref"] or integrity_ref != store.get("paper/integrity/" + stage)
+            or integrity["alignment_key"] != stage + "/alignment"
+            or integrity["citations"]["review_key"] != stage + "/references"
+            or any(submission[k] != reviewed[k] or integrity[k] != final[k] for k in fields)
+            or any(integrity[k] != submission[k] for k in (
+                "candidate_id", "ledger_ref", "evidence_ids", "observed", "screens", "specification",
+                "attribution", "comparisons_ref"))):
+        raise IntegrityError("ScholarPeer submission differs from final review provenance")
+    if stage == FINAL_REVIEW:
+        return
+
+    # The editor receives the original source and the two actual findings,
+    # never a reconstruction from a later submission or unrelated codebase.
+    prior = store.json(store.get("paper/integrity/" + FINAL_REVIEW))
+    ledger = store.json(reviewed["ledger_ref"])
+    latex = store.read(reviewed["latex_ref"]).decode()
+    bib = store.read(reviewed["bibliography_ref"]).decode()
+    writer = store.json(reviewed["manifest_ref"])["writer"]
+    compiled, issues = compiled_bibliography(store.json(writer["runtime_ref"]), ledger, allow_repair=True)
+    packet = reference_packet(latex, bib, ledger["sources"], compiled)
+    reference, finding = _agent(store, FINAL_REVIEW + "/references")
+    inputs = reference["inputs"]
+    lookup = inputs["lookup"]
+    citations = {**lookup, "review": finding, "review_key": FINAL_REVIEW + "/references",
+                 "corrections": [*lookup["corrections"], *finding["corrections"], *issues]}
+    alignment, judgment = _agent(store, FINAL_REVIEW + "/alignment")
+    sent = alignment["inputs"]
+    current, _ = _agent(store, integrity["alignment_key"])
+    source = sent["authoritative_manuscript"]
+    if (any(prior[k] != value for k, value in submission.items())
+            or prior["alignment_key"] != FINAL_REVIEW + "/alignment"
+            or prior["citations"] != citations or prior["alignment"] != judgment
+            or (not citations["corrections"] and finding_cleared(judgment))
+            or reference["role"] != "paper_references" or inputs["latex"] != latex
+            or any(inputs[k] != v for k, v in packet.items())
+            or sorted(finding["checked_keys"]) != packet["cited_keys"]
+            or alignment["role"] != "paper_alignment" or sent["citations"] != citations
+            or sent["manuscript"] != store.json(reviewed["manuscript_ref"])
+            or source["latex"] != latex or source["binding"] != writer
+            or any(source[k] != reviewed[k] for k in ("latex_ref", "pdf_ref", "manifest_ref"))
+            or any(sent.get(k) != current["inputs"].get(k) for k in (
+                "implementation", "public_sources", "problem", "published_target", "evidence",
+                "historical_measurements", "attribution"))):
+        raise IntegrityError("Final correction differs from the original integrity findings")
+    manuscript = read_manuscript(store.json(reviewed["manuscript_ref"]))
+    draft = legacy_draft_view(manuscript, ledger).model_copy(update={"manuscript_ref": reviewed["manuscript_ref"]})
+    revision = final_writer_revision(draft, ledger, latex, prior, compiled, issues)
+    manifest = verify_writer_bundle(store, final, expected_image_digest=writer["image_digest"])
+    report = store.json(manifest["writer"]["runtime_ref"])
+    files = store.json(report["attempt_ref"])["files"]
+    if (store.read(files["initial_manuscript.tex"]["ref"]) != latex.encode()
+            or store.read(files["revision_feedback.txt"]["ref"]) != canonical({"manuscript_revision": revision})
+            or store.json(final["manuscript_ref"])["concern_responses"] != sent["manuscript"]["concern_responses"]
+            or store.get("manuscript/" + FINAL_CORRECTION) != final["manuscript_ref"]
+            or final["latex_ref"] == reviewed["latex_ref"]):
+        raise IntegrityError("Final writer edit is not linked to the reviewed manuscript and findings")
+
+
 def verify_reviews(store, config):
     """Replay prompt binding and all searches using committed receipts only."""
     from ..audit import _agent, _metadata
-    from ..manuscript import ManuscriptRecord
+    from ..manuscript import PaperSubmission, after_meta_integrity, read_manuscript
     from ..reviews import validate_live_review_scale, validate_review_references
 
     def replay_ask(key, role, inputs, schema, *, validator):
@@ -792,7 +873,7 @@ def verify_reviews(store, config):
         errors = validate_review_references(
             value,
             evidence_ids=set(ledger["entries"]),
-            claim_ids={c.id for c in manuscript.claims},
+            claim_ids={c.id for c in getattr(manuscript, "claims", ())},
             prior_concerns=[c for prior in prior_reviews for c in prior.concerns],
         )
         _ensure(not errors, "; ".join(errors))
@@ -822,7 +903,12 @@ def verify_reviews(store, config):
             or bundle["latex_ref"] != manifest["files"]["main.tex"]["ref"]
         ):
             raise IntegrityError("ScholarPeer submission does not match its manifest")
-        manuscript = ManuscriptRecord.model_validate(store.json(bundle["manuscript_ref"]))
+        manuscript = read_manuscript(store.json(bundle["manuscript_ref"]))
+        if isinstance(manuscript, PaperSubmission) != after_meta_integrity(store):
+            raise IntegrityError("ScholarPeer submission does not match its frozen protocol")
+        if isinstance(manuscript, PaperSubmission):
+            from ...integrations.paperorchestra.manuscript_binding import verify_writer_bundle
+            verify_writer_bundle(store, bundle, expected_image_digest=config.workflow.compiler_image)
         ledger = store.json(manifest["ledger_ref"])
         search = ScholarSearch(
             store,
@@ -854,9 +940,11 @@ def verify_reviews(store, config):
             if (
                 latest["review_ref"] != review_ref
                 or latest["score"] != review.score
-                or store.get("research_manuscript_bundle") != bundle_ref
+                or (not after_meta_integrity(store) and store.get("research_manuscript_bundle") != bundle_ref)
             ):
                 raise IntegrityError("ScholarPeer review is not bound to the final submission")
+            if after_meta_integrity(store):
+                _verify_final_handoff(store, key, bundle_ref)
         prior_reviews.append(review)
         if round_id and previous.get((method, round_id - 1), 10) >= 8:
             raise IntegrityError("Invalid ScholarPeer rebuttal order")

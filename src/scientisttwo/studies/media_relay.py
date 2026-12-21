@@ -277,10 +277,14 @@ def validate_prompt_schema(prompt, schema, *, paper_harness=False):
             or not isinstance(value["inputs"], dict)):
         raise RelayError("Only the fixed response-only research prompt is allowed")
     expected = INSTRUCTIONS
+    if value["role"] == "experiment_executor" and not paper_harness:
+        raise RelayError("Development execution requires the direct paper harness")
     if paper_harness:
         from ..research import diagram, paper_tools
         if diagram.enabled(value["role"], value["inputs"]):
             expected = diagram.INSTRUCTIONS
+        elif value["role"] == paper_tools.EXECUTION_ROLE:
+            expected = paper_tools.EXECUTION_INSTRUCTIONS
         elif paper_tools.enabled(value["role"], value["inputs"]):
             expected = paper_tools.INSTRUCTIONS
     if value["instructions"] != expected:
@@ -482,6 +486,9 @@ class LocalService:
     def serve(self, request):
         self.policy.verify_relay_source()
         request_hash = validate_request(request, self.policy, paper_harness=self.paper_harness)
+        if request["role"] == "experiment_executor":
+            from ..research.agent_execution import active_execution
+            active_execution(strict_json_loads(request["prompt"])["inputs"])
         lock = self._lock()
         try:
             return self._serve_locked(request, request_hash)
@@ -522,6 +529,12 @@ class LocalService:
             raise RelayError("Local model-call or observed-token stop threshold reached")
         if time.time() >= min(request["deadline"], self.policy.expires_at):
             return response_envelope(request, _result(124, timed_out=True, stderr="Request deadline expired"))
+        campaign_end = self.policy.expires_at
+        runner_wait = 0.0
+        if request["role"] == "experiment_executor":
+            from ..research.agent_execution import active_execution
+            action = active_execution(strict_json_loads(request["prompt"])["inputs"])
+            campaign_end = min(campaign_end, time.time() + action.controller.budget.remaining())
         if sha(Path(self.executable).read_bytes()) != self.executable_sha256:
             raise RelayError("Local Codex executable changed after service initialization")
         entry.mkdir(mode=0o700)
@@ -552,7 +565,8 @@ class LocalService:
                 output = None
             else:
                 argv = cli_argv(self.executable, directory, self.policy.model, images=images)
-                use_tools = use_diagram = False
+                use_tools = use_diagram = execution = False
+                delivered = None
                 if self.paper_harness:
                     from ..research import diagram, paper_tools
                     prompt = strict_json_loads(request["prompt"])
@@ -561,13 +575,25 @@ class LocalService:
                     if use_diagram:
                         argv[argv.index("image_generation") - 1] = "--enable"
                     elif use_tools:
-                        argv = paper_tools.prepare(directory, argv, prompt["inputs"], request["schema"])
+                        execution = request["role"] == paper_tools.EXECUTION_ROLE
+                        argv = paper_tools.prepare(
+                            directory, argv, prompt["inputs"], request["schema"],
+                            execution_deadline=campaign_end if execution else None,
+                        )
                 from ..process import run_process
                 reaped = []
                 options = ({"on_timeout_reaped": reaped.append}
                            if timeouts is not None and self.executor is run_process else {})
-                raw = self.executor(argv, remaining, stdin=request["prompt"], max_output_bytes=OUTPUT_LIMIT,
-                                    **options)
+                if execution:
+                    from ..research.agent_execution import dispatch
+                    raw, delivered, runner_wait = dispatch(
+                        action, directory, self.executor, argv, remaining,
+                        request_id=request["request_id"], expires_at=campaign_end - 2,
+                        stdin=request["prompt"], max_output_bytes=OUTPUT_LIMIT, **options,
+                    )
+                else:
+                    raw = self.executor(argv, remaining, stdin=request["prompt"], max_output_bytes=OUTPUT_LIMIT,
+                                        **options)
                 observed_tokens, jsonl_diagnostic = usage_diagnostic(raw.stdout)
                 cli_diagnostics = {
                     "schema_version": "codex-dispatch-diagnostic-v1",
@@ -582,6 +608,10 @@ class LocalService:
                     "jsonl": jsonl_diagnostic,
                     "agent_messages": structured_message_diagnostic(raw.stdout),
                 }
+                if delivered is not None:
+                    cli_diagnostics["paper_execution"] = delivered
+                if execution:
+                    cli_diagnostics["experiment_wait_seconds"] = runner_wait
                 if observed_tokens is None:
                     usage_status = "unknown"
                 result = asdict(raw)
@@ -598,16 +628,17 @@ class LocalService:
                 # diagnostics and hashes, following the core backend's failure policy.
                 from scientisttwo.backends import failure_diagnostic
                 result["stderr"] = failure_diagnostic(raw.stdout, raw.stderr)
-                if (reaped and not output_path.is_symlink() and
+                runner_error = execution and action.error is not None
+                if (reaped and not runner_error and not output_path.is_symlink() and
                         (not output_path.exists() or output_path.is_file() and not output_path.stat().st_size)):
                     from ..research.codex_retry import timeout_evidence
-                    marker = timeout_evidence(raw, reaped, result["stderr"], tools=use_tools)
+                    marker = timeout_evidence(raw, reaped, result["stderr"], tools=use_tools, execution=execution)
                     if marker:
                         cli_diagnostics["paper_timeout"] = marker
                 if raw.code or raw.timed_out or raw.limit_exceeded or raw.stdout_truncated or raw.stderr_truncated:
                     result["stdout"] = ""
                 else:
-                    result["stdout"], event_error = safe_events(raw.stdout, paper_tools_enabled=use_tools)
+                    result["stdout"], event_error = safe_events(raw.stdout, paper_tools_enabled=use_tools, execution=execution)
                     if use_diagram and not event_error:
                         try:
                             output, proof = diagram.resolve(self.state, output, raw.stdout, started)
@@ -616,17 +647,19 @@ class LocalService:
                             event_error = "Missing or invalid GPT diagram receipt"
                     if use_tools and not event_error:
                         try:
-                            output, trace = paper_tools.resolve(directory, output, result["stdout"])
+                            output, trace = paper_tools.resolve(directory, output, result["stdout"],
+                                                               execution=execution, delivered=delivered)
                             cli_diagnostics["paper_harness"] = trace
                         except (OSError, ValueError, TypeError):
                             event_error = "Missing or invalid ScientistTwo tool receipt"
                     if event_error:
-                        if (self.paper_harness and not self.synthetic and event_error == FAILED_EVENT
+                        if (self.paper_harness and not self.synthetic and not runner_error and event_error == FAILED_EVENT
                                 and usage_status == "known" and not output_path.is_symlink()
                                 and result["limit_exceeded"] is None):
                             from ..research.codex_retry import transient_event
                             marker = transient_event(raw, result["stderr"], tools=use_tools, output=output,
-                                                     directory=directory, schema=request["schema"])
+                                                     directory=directory, schema=request["schema"],
+                                                     execution=execution, delivered=delivered)
                             if marker:
                                 cli_diagnostics["paper_transient"] = marker
                         result.update(code=125, limit_exceeded=event_error)
@@ -634,8 +667,9 @@ class LocalService:
                 if usage_status == "unknown" and "paper_timeout" not in cli_diagnostics:
                     result.update(code=125, stdout="", limit_exceeded="Completed token usage is unknown; automatic dispatch halted")
                     output = None
-        result["seconds"] = time.time() - started
-        if time.time() >= request["deadline"]:
+        completed = time.time()
+        result["seconds"] = completed - started
+        if completed >= min(request["deadline"] + runner_wait, campaign_end):
             result.update(code=124, timed_out=True)
             if cli_diagnostics:
                 cli_diagnostics.pop("paper_transient", None)
@@ -645,7 +679,7 @@ class LocalService:
             response = response_envelope(request, result)
         validate_response(response, request)
         publish_new(entry / "dispatch.json", {
-            "request_sha256": request_hash, "started_at": started, "completed_at": time.time(),
+            "request_sha256": request_hash, "started_at": started, "completed_at": completed,
             "observed_tokens": observed_tokens, "prior_observed_tokens": tokens,
             **({"allow_timeout_retries": timeouts.allow_timeout_retries,
                 "prior_unknown_calls": len(unknown), "prior_unknown_sha256": sha(canonical(sorted(unknown)))}
@@ -779,7 +813,7 @@ def usage_diagnostic(stdout):
     return (total if report["usage_error"] is None else None), report
 
 
-def safe_events(stdout, *, paper_tools_enabled=False):
+def safe_events(stdout, *, paper_tools_enabled=False, execution=False):
     """Keep actual success events; never persist raw CLI account-error text."""
     from scientisttwo.backends import failure_diagnostic
     output = []
@@ -803,7 +837,7 @@ def safe_events(stdout, *, paper_tools_enabled=False):
                          json.loads(failure_diagnostic(json.dumps(event), ""))}, "redacted": True}
             elif paper_tools_enabled and item_type == "mcp_tool_call":
                 from ..research import paper_tools
-                if not paper_tools.admitted(item):
+                if not paper_tools.admitted(item, execution=execution):
                     return "", "Unexpected tool outside the ScientistTwo workspace"
                 event = {"type": kind, "item": {"type": item_type, "server": item["server"],
                          "tool": item["tool"], "status": "completed" if item.get("status") == "completed"

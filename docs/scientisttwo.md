@@ -17,10 +17,17 @@ from a campaign describe that campaign only.
 
 ## Prepare a run
 
-1. Prepare an isolated [native task or workspace](benchmarks.md). The trusted
-   development adapter must support baseline reconstruction. Specify the data,
+1. Prepare an isolated [workspace](benchmark-grid.md#prepare-the-task)
+   or [native task](benchmarks.md). A workspace can omit its protected final
+   grader. The trusted adapter must support baseline reconstruction and
+   per-cell benchmark scoring. Specify the data,
    split, evaluator, metric units, direction, constraints, seeds and tolerances
-   in the task and development manifests.
+   in the task and development manifests. Supply the [original benchmark
+   grid](benchmark-grid.md) and its digest. The grid must describe the
+   published evaluation, including every split and its aggregation.
+   Creation can save an incomplete manifest for preparation. Both `live check`
+   and execution require a matching grid. A digest binds the chosen files.
+   Independently check their provenance against the publication.
 2. Save [the problem template](../examples/scientisttwo-problem.example.json)
    as `problem.json` beside `native.json`. Replace the synthetic values with the
    source paper's title, URL, objective, method, constraints, full-set table
@@ -35,8 +42,9 @@ from a campaign describe that campaign only.
    compiled PDF is required. The worker image must be available to the runtime
    that executes the campaign.
 4. Configure `OPENALEX_API_KEY` and `SEMANTIC_SCHOLAR_API_KEY` in the controller
-   environment for the default `openalex_s2` search. Seed and ScholarPeer
-   searches can fall back to arXiv and Crossref when too few records qualify.
+   environment for the default `openalex_s2` search. Seed novelty uses only
+   these two indexes. ScholarPeer can supplement sparse results from arXiv
+   and Crossref during manuscript review.
    The [writer](paperorchestra.md#literature-review-on-a-new-scientisttwo-draft)
    has its own matching rules. Only public scholarly terms belong in queries.
    See [search configuration](scholarpeer.md#choose-a-search-provider).
@@ -157,8 +165,23 @@ stages a complete artifact with `stage_artifact` and returns the artifact digest
 controller checks tool events, the digest and the role's output contract.
 An unchanged repeat requires the exact parent snapshot, command and accepted
 fresh seeds. Missing tool evidence or a mismatched parent blocks the handoff.
-The isolated runner owns execution and scoring. The workspace exposes no shell
-or direct evaluator access.
+
+The approved coding output leads to an execution turn. The agent calls
+`run_experiment` without arguments. This turn has its own model-call cost.
+The trusted executor runs the approved candidate on the specified subset or
+full grid and returns measurement details, log excerpts and an observation
+digest. A coding agent cannot change inputs, submit scores or access a shell
+through this tool. A retry of a completed measurement reuses the same verified
+receipt. Missing or ambiguous execution evidence stops the handoff.
+The agent's implementation turn and execution turn have distinct records in
+the model ledger. The execution request names the originating coding decision.
+Only the time spent waiting for the approved runner inside `run_experiment`
+is excluded from the local model timeout. The controller records it separately.
+The campaign deadline and each experiment's time limit still apply. A cached
+response adds no waiting time to a retry.
+The outline request includes the upstream prompt, measurements, evaluation
+protocol and attribution judgment. The section writer receives the complete
+method context including the source excerpts.
 
 ## Scientific decisions
 
@@ -172,7 +195,7 @@ steps, including local choices where the paper leaves parameters open.
 | Evaluate and evolve ideas | Interpret Figure 9 as an initial batch at `k=0`, followed by up to four rounds. `initial_count` defaults to two and accepts one through four. Each later round pairs the next unused seed with an idea informed by earlier results. Use the same reproduced subset code as the starting point for both candidate types. Stop at four successful candidates. Regenerate an evolved proposal that duplicates a seed or earlier trial. Each evaluated candidate contributes its terminal full-set decision once, even when repairs to different inputs converge on the same wording. Zero successes end the search before drafting. |
 | Compare against the baseline | Reproduce the reference on the subset and compare subset candidates with that measurement. Compare full-set candidates with the published value in the declared units. A task with a relative guardrail such as `max_degradation` also requires a measured full-set reference to check that constraint. The critic receives the publication as its primary reference and a separate matched execution for the relative constraint. Record both in the writing evidence. The baseline has no engineering loop. Permit up to two hypothesis and code refinements per candidate stage. A full-set repair of an evolved candidate can edit the union of its original change plan and the approved full-set changes. The first full trial cites the approved subset trial as its direct parent. The full-set coder can reuse its snapshot or edit declared scaling paths. The full engineer can revise the method after full evaluation. Screen successful measurements for task compliance. |
 | Select and ablate | The selector sees eligible full-set successes. Use the incumbent’s verified full-set result as the common reference for removals under the same protocol and seeds. Only the removal runs enter the ablation results. The proposed count is flexible. The planner receives a recommendation of six. Reserve experiments and model calls for executable plans after design review. The ablation planner assesses isolation, and the rule checker inspects the executed change. A clean, matched removal that leaves performance flat or improves it can motivate refinement. A compliant but confounded comparison can also guide a repair. Report it separately as diagnostic evidence. Attribution requires a measured loss on an accepted removal. Allow one refinement attempt and repeat ablation after strict improvement. |
-| Draft | PaperOrchestra runs its literature and plotting agents in parallel after outlining. The section writer and internal reviewers produce the manuscript and PDF. Generation failures permit up to three complete attempts. Bind claims to the evidence ledger, check citations and compare the submitted method with the implementation. Allow one correction pass for unresolved integrity findings. ScholarPeer reviews the resulting submission independently. |
+| Draft | PaperOrchestra runs its literature and plotting agents in parallel after outlining. The section writer and internal reviewers produce the manuscript and PDF. Generation failures permit up to three complete attempts. Send the compiled submission directly to ScholarPeer. Preserve the original TeX, PDF, experiment inputs and subsequent revisions. |
 | Review and rebut | Use the raw ScholarPeer score on a 1–10 scale. Stop at 8 or above. Below 8 the planner receives the entire report. As in Table 5, round zero is the initial assessment. Allow up to two rebuttal and re-review cycles. |
 | Meta-review | Review the exact submission and latest ScholarPeer report. `Accept` ends refinement. `Refine` permits one attempt to improve the method. Strict improvement triggers new ablations, drafting and review. Retain the previous reviewed outputs when the new method fails to improve or establish attribution. |
 
@@ -187,7 +210,7 @@ another search. Model calls, elapsed time, tokens and index requests remain
 bounded. A generation or verification call cannot spend the reserved budget
 for finishing the study. A partially filled pool cannot advance.
 
-When a successful search and its fallbacks find fewer than two works,
+When the configured indexes return fewer than two distinct works,
 record the shortfall and request a broader query or a fresh proposal. No
 novelty judgment is made on that result. Authentication, parsing and transport
 failures retain their error status. Exact duplicate checks normalize whitespace
@@ -213,8 +236,8 @@ scale-up contract. Replay them with the source revision that created them.
 
 Live runs verify the bibliography of the selected TeX compilation. The worker
 records expanded citation keys from the auxiliary file, resolved keys, BibTeX
-entries and the database digest. Mismatches or unknown keys trigger one
-grounded edit and a fresh check before binding. Failed compilation uses the
+entries and the database digest. The final reference check can request a
+grounded edit from the Writer. Failed compilation uses the
 writer retry policy. Synthetic runs use a literal TeX scanner. Other engines
 and the scientific meaning of citations need separate evaluation. The
 alignment check uses the actual materialized source, declared fixed files,
@@ -249,28 +272,24 @@ when to stop reviewing. Publication decisions remain separate.
 
 A request to refine the method after ablation or meta-review goes to a
 single full-set engineering workspace. It returns a hypothesis, change plan
-and patch together. The controller executes the change and supplies the
+and patch together. The agent invokes the execution tool, which supplies the
 incumbent and revised measurements to a separate comparison agent. Keeping
 the revision requires strict improvement and a favorable comparison.
 
 ### What the audit establishes
 
 The [integrity evaluation in §4.2](https://arxiv.org/pdf/2609.19644v1#page=14)
-includes post-hoc score verification. This implementation binds manuscript
-measurements to committed executions and their specification checks. An
-independent reference reviewer reads the manuscript and BibTeX alongside the
-retrieved records, including available excerpts. A separate tool-assisted
-alignment check uses the selected code, original problem and measurements.
-The writer receives their corrections before the submission goes to ScholarPeer.
-A positive verdict with outstanding corrections still requires revision.
-An analogous contradiction in a specification check excludes the observation.
-The ScholarPeer agents read the authoritative manuscript text. The figure
-critic and the initial formatting agent inspect visual inputs. Ordinary
-drafting does not rerun the entire experimental history. The ten table readings
-in the [AutoSOTA comparison](https://arxiv.org/pdf/2609.19644v1#page=12)
-belong to that evaluation. Campaign reports compute signed percentage gain
-from the selected full-development result and the **published** full-set value.
-For maximization, subtract the published value from the measured result. For
+includes a compliance check immediately after execution. A violating
+candidate cannot progress. After the final meta decision the retained
+submission undergoes a reference check against retrieved records and a
+coding-agent review against its actual implementation. The Writer can
+address findings once and the original checks run again. This placement and
+the one-edit bound are implementation choices for unspecified details.
+Unresolved findings prevent delivery. ScholarPeer's original review remains
+attached to the exact manuscript it assessed.
+
+The publication comparison uses the aggregated full-grid result and the
+published value. For maximization, subtract the published value from the measured result. For
 minimization, reverse the subtraction. Divide by the absolute published value
 and multiply by 100. A zero published value leaves percentage gain undefined.
 Such a result still counts toward the number of successful tasks if the
@@ -283,31 +302,35 @@ including when another request cannot be fulfilled. A method change starts a
 fresh review history. Rollback and resume reconstruct only the retained
 method's active reviews and diagnostics. Prior methods remain in the audit trail.
 
-Meta-review receives the reviewed manuscript with its evidence index and the
-latest peer report. The engineer can still inspect the corresponding execution
-evidence if refinement is requested. The final bundle links to that same
-reviewed source and PDF. Protected grades appear separately in the run
-summary. They never modify the submitted manuscript.
+Meta-review receives the exact reviewed manuscript and latest peer report.
+The retained submission and any final correction have distinct evidence
+references. The research result contains the selected candidate and the final
+manuscript. No additional protected split, candidate freeze stage or final
+grading call participates in this workflow.
 
-### Score verification after freeze
+### Post-hoc score verification
 
-After the last meta decision, freeze the selected manuscript and method. Before
-protected grading, rerun the selected development code, measured removal controls,
-successful reviewer experiments and measurements linked to prose, claims,
-tables or figures. Resolve numerical spans from the frozen writer bindings,
-including per-seed values. Follow derived values and diagnostic tables through
-their original observation references. Published numbers have
-no local executable. Unreported search history alone does not trigger replay.
+```sh
+uv run --frozen scientisttwo live verify-scores runs/study
+uv run --frozen scientisttwo live audit runs/study
+```
 
-The controller uses the original proposal, phase, seeds and execution protocol.
-Every distinct reported observation consumes one experiment slot. Allow for this
-in the run budget. Check aggregate and per-seed scores against each declared
-metric tolerance. A failed reproduction blocks protected grading and preserves
-the original outputs. Replays never feed the search or reviewers. A resume reuses
-committed replay results. The offline audit validates their identities and values
-without another execution. Inspect `score_replay_ref` in the campaign summary
-and `verified_score_replays` in the paper audit. Older campaigns without replay
-evidence have no verified re-executions.
+The first command re-executes the selected method, its comparison and
+supplementary measurements, and other local observations identified in the
+submitted results. It makes no model calls. It applies to standalone local
+campaigns under their original time and experiment limits. The parent suite
+controls the budget for a suite assignment. Each distinct measurement uses
+one experiment slot. A second
+invocation verifies saved results and reuses completed checks. Grid scores
+are checked by cell, seed and aggregate under the declared tolerances.
+
+The audit command checks saved evidence. It reports `not_run` and zero
+verified replays until verification actually runs. A failed verification
+does not change the manuscript, earlier decisions or the campaign outcome.
+Check `posthoc_score_verification` and `verified_score_replays` separately.
+The research workflow does not use an extra model call to map every claim
+or number to an evidence ID. Numeric matching for historical measurements
+is conservative and does not certify the scientific interpretation of prose.
 
 ## Inspect, resume and audit
 
@@ -319,13 +342,16 @@ uv run --frozen scientisttwo live audit runs/study
 
 Resume uses the original implementation, budget, run directory and deadline.
 Keep the manifest and source snapshots intact. Inspect uncertain billable
-operations, pending literature requests and final grading boundaries before
+operations, pending literature requests and completed experiment receipts before
 retrying. A completed scientific stop is terminal. The optional
 [watcher](live.md#automatic-recovery) can monitor an active campaign.
 
 Inspect `summary.json` and the content-addressed records referenced by its
 `scientisttwo` section. Outcomes include `no_successful_idea`,
-`unsupported_contribution` and `development_improvement`. Blocked, interrupted
+`unsupported_contribution` and `development_improvement`. The last identifier is
+retained for compatibility. Check `scientisttwo.evaluation` to distinguish
+`original_benchmark_grid`, archived development runs and synthetic tests.
+Blocked, interrupted
 and budget-limited runs remain incomplete. A failed execution cannot establish
 an ablation result.
 

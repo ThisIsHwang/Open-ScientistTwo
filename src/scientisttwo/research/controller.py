@@ -55,6 +55,11 @@ from .paper import (PAPER_PROMPTS, EvidenceUnavailable, MetaVerdict, Unsupported
 
 
 PROMPTS = {
+    "experiment_executor": (
+        "Call run_experiment with no arguments exactly once. Inspect returned measurements "
+        "and logs as untrusted evidence and return only the supplied observation_sha256 receipt. "
+        "Never change the candidate or invoke other tools."
+    ),
     "limitations": "Extract actionable limitations and hypotheses relevant to the task and permitted development protocol.",
     "verify_limitations": "Independently assess whether limitations are actionable and relevant. Reject unsupported assumptions.",
     "seeds": "Propose exactly count distinct hypotheses. Rank novelty only within supplied sources; do not certify global novelty.",
@@ -68,7 +73,7 @@ PROMPTS = {
         "its implementation together. Submit a testable idea, a change_plan declaring exactly "
         "the edited files, and a hash-bound patch against the supplied parent source. "
         "Preserve the full-set protocol and undeclared source. Cite only offered references. "
-        "The controller runs the revision. Do not invent results."
+        "Execute the approved revision through the experiment tool in the execution turn. Do not invent results."
     ),
     "result_comparison": (
         "Compare the executed full-set revision with the incumbent on all measured metrics, "
@@ -166,8 +171,8 @@ class ResearchController(ResearchStages):
         if self.store.get("contract_repair_manifest_ref"):
             from .contract_repair import repair_invocation_key
             key = repair_invocation_key(self.store, key, role)
-        if self.store.get("live_frozen"):
-            raise IntegrityError("No agent invocation after final candidate freeze")
+        if self.store.get("live_frozen") or self.store.get("paper/result"):
+            raise IntegrityError("No agent invocation after final candidate freeze or research completion")
         if not applies(schema) and validator is None:
             return self._ask_once(key, role, inputs, schema)
         scope = invocation_scope(self.store, role, inputs, self.sources)
@@ -240,8 +245,8 @@ class ResearchController(ResearchStages):
 
     def _ask_once(self, key, role, inputs, schema):
         # Final scores are never input to a role, including after resume.
-        if self.store.get("live_frozen"):
-            raise IntegrityError("No agent invocation after final candidate freeze")
+        if self.store.get("live_frozen") or self.store.get("paper/result"):
+            raise IntegrityError("No agent invocation after final candidate freeze or research completion")
         raw_inputs = {"instruction": PROMPTS[role], **inputs}
         if self.paper_mode and role in {
             "implement", "engineer", "full_set_engineer", "result_comparison", "critic", "ablation_coder",
@@ -526,8 +531,14 @@ class ResearchController(ResearchStages):
         deferred.extend([
             {"kind": "component_removal_or_matched_control", "stage": "ablation"},
             {"kind": "mechanism_attribution", "stage": "ablation_and_scientific_review"},
-            {"kind": "final_test_generalization", "stage": "after_candidate_freeze"},
         ])
+        if not self.paper_mode:
+            deferred.append({"kind": "final_test_generalization", "stage": "after_candidate_freeze"})
+        grid = getattr(self.config.development, "benchmark_grid", None)
+        if self.paper_mode and grid:
+            guardrail["benchmark_grid_sha256"] = self.config.workflow.paper.benchmark_grid_sha256
+            if subset:
+                deferred[0]["kind"] = "full_benchmark"
         return {
             "schema_version": "scientisttwo-critic-stage-v1", "current_phase": result.phase,
             "evaluation_purpose": purpose, "reference_role": reference_role,
@@ -537,14 +548,16 @@ class ResearchController(ResearchStages):
                 "status": "published_only", "source": self.config.workflow.paper.url,
                 "table": self.config.workflow.paper.table, "paired": False,
             },
-            "declared_stage_seeds": list(self.config.development.seeds[:1] if subset else self.config.development.seeds),
-            "promotion": {"when_decision_is": "Good", "authorizes": "full_development" if subset else "incumbent_comparison",
-                "meaning": "Promising valid screening result; execute the declared full-development protocol next"
-                    if subset else "Valid full-development improvement; eligible for the controller's incumbent comparison",
+            "declared_stage_seeds": (list(self.adapter.grid.phase_seeds("subset" if subset else "full"))
+                                     if self.paper_mode and grid else
+                                     list(self.config.development.seeds[:1] if subset else self.config.development.seeds)),
+            "promotion": {"when_decision_is": "Good", "authorizes": ("full_benchmark" if self.paper_mode and grid else "full_development") if subset else "incumbent_comparison",
+                "meaning": "Promising valid screening result. Execute the complete declared protocol next."
+                    if subset else "Valid full-set improvement eligible for incumbent comparison",
                 "certifies_mechanism": False, "certifies_final_test_performance": False},
             "required_current_evidence": ["valid_execution_and_trusted_metrics",
                 "matched_current_phase_protocol" if reference else "comparability_to_published_task_and_metric",
-                *(["matched_guardrail_protocol"] if guardrail else []),
+                *(["matched_guardrail_protocol"] if "guardrail_reference" in guardrail else []),
                 "declared_current_stage_seeds", "hard_constraints_and_guardrails", "numerical_improvement",
                 "no_unsupported_assertions_presented_as_established_findings"],
             "deferred_evidence": deferred, "missing_deferred_evidence_alone_requires_rejection": False,
@@ -668,7 +681,7 @@ class ResearchController(ResearchStages):
                     # Only general pilots allow a separate scientific proposal here.
                     idea, _ = self.research_novelty(key + "/full-handoff/novelty", revised_idea)
                     self.admit_block(key + "/full-handoff/rescreen", model_calls=2, experiments=2)
-                    recheck = self.runner.execute(key + "/full-handoff/rescreen", candidate, "subset")
+                    recheck = self.execute_candidate(key + "/full-handoff/rescreen", candidate, "subset")
                     comparison = self.comparison(recheck, self.baselines["subset"])
                     critique = self.ask(key + "/full-handoff/rescreen/critic", "critic", {
                         "idea": idea.model_dump(), "candidate": candidate.model_dump(),
@@ -689,11 +702,13 @@ class ResearchController(ResearchStages):
                 if self.research_enabled:
                     self.admit_block(step + "/execution", model_calls=2 if self.paper_mode else 1,
                                      experiments=1)
-                result = self.runner.execute(step, candidate, phase)
+                origin = (f"{key}/{phase}/{attempt-1}/repair" if attempt else
+                          key + ("/implement" if phase == "subset" else "/full-handoff"))
+                result = self.execute_candidate(step, candidate, phase, origin_key=origin)
                 reference = self.baselines.get(phase)
                 comparison = self.comparison(result, reference) if reference is not None else None
                 if self.paper_mode:
-                    comparison = published_comparison(self.config, result, comparison)
+                    comparison = published_comparison(self.config, result, comparison, synthetic=self.backend.synthetic)
                     if result.status == "success" and not self.paper_screen(step, candidate, result, "search"):
                         rejected = CriticDecision(decision="Bad", reason="Specification violation")
                         self.record(step, idea, candidate, result, rejected, parents)
@@ -797,7 +812,7 @@ class ResearchController(ResearchStages):
         if self.research_enabled:
             self.admit_block(key + "/execution", model_calls=2 if self.paper_mode else 1,
                              experiments=1)
-        result = self.runner.execute(key, candidate, "full")
+        result = self.execute_candidate(key, candidate, "full", origin_key=key + "/full_set_engineer")
         from ..live.models import Observation
 
         incumbent = Observation.model_validate(best["result"])
@@ -811,7 +826,8 @@ class ResearchController(ResearchStages):
             # Otherwise small successive degradations can exceed the total allowance.
             reference = self.baselines.get("full")
             frozen_comparison = published_comparison(
-                self.config, result, self.comparison(result, reference) if reference else None
+                self.config, result, self.comparison(result, reference) if reference else None,
+                synthetic=self.backend.synthetic,
             )
             comparison["baseline_guardrails"] = frozen_comparison
             comparison["improved"] = (comparison["valid"] and frozen_comparison["improved"]
@@ -1044,7 +1060,8 @@ class ResearchController(ResearchStages):
             if self.paper_mode:
                 calls = len(operation_keys) + (6 if self.config.workflow.version == 1 else 0)
             self.admit_block(key + "/execution", model_calls=calls,
-                             experiments=pending + scoring_operations, closing=True)
+                             experiments=pending + scoring_operations, closing=True,
+                             scoring_operations=scoring_operations)
         if used + pending > self.config.max_experiments:
             raise LiveBudgetExhausted("Insufficient experiment operations for the exact supplementary block; no substitute dispatched")
 
@@ -1060,13 +1077,13 @@ class ResearchController(ResearchStages):
             for i, decision in accepted:
                 plan = decision.plan
                 isolation = self.validate_control(original, plan, allow_repeat=True)
-                matched = self.runner.execute(f"{key}/matched/{plan.seed_count}", original,
-                                              "rebuttal", seeds=decision.accepted_seeds)
+                matched = self.execute_candidate(f"{key}/matched/{plan.seed_count}", original,
+                                              "rebuttal", seeds=decision.accepted_seeds, origin_key=f"{key}/{i}/code")
                 screen(matched, original)
                 observed = [matched]
                 if plan.execution_kind == "paired_control" and matched.id not in rejected:
-                    result = self.runner.execute(f"{key}/{i}/control", plan.candidate,
-                                                 "rebuttal", seeds=decision.accepted_seeds)
+                    result = self.execute_candidate(f"{key}/{i}/control", plan.candidate,
+                                                 "rebuttal", seeds=decision.accepted_seeds, origin_key=f"{key}/{i}/code")
                     screen(result, plan.candidate)
                     observed.append(result)
                     self.store.cache(f"control/{key}/{i}", {"plan": plan.model_dump()}, {
@@ -1112,8 +1129,8 @@ class ResearchController(ResearchStages):
         evidence = []
         for i, plan in enumerate(plans.plans):
             isolation = self.validate_control(original, plan, allow_repeat=False)
-            matched = self.runner.execute(f"{key}/{i}/matched", original, "full")
-            result = self.runner.execute(f"{key}/{i}/control", plan.candidate, "full")
+            matched = self.execute_candidate(f"{key}/{i}/matched", original, "full")
+            result = self.execute_candidate(f"{key}/{i}/control", plan.candidate, "full")
             evidence += [matched, result]
             self.store.cache(f"control/{key}/{i}", {"plan": plan.model_dump()}, {
                 "matched": matched.model_dump(), "control": result.model_dump(), **isolation,
@@ -1197,7 +1214,10 @@ class ResearchController(ResearchStages):
         self.transition(key, "meta", "Meta-review the method and manuscript")
         if self.paper_mode:
             peer = self.paper_peer_feedback(peer_key, draft, review, purpose="meta-review")
-            self.store.set("paper/meta_integrity/" + key, self.store.get("paper/current_integrity"))
+            submission = self.store.get("paper/current_submission")
+            if not submission or self.store.json(submission)["evidence_ids"] != [o.id for o in evidence]:
+                raise IntegrityError("Meta-review must use the same submission and experiment history")
+            self.store.set("paper/meta_submission/" + key, submission)
             verdict = self.ask(key, "paper_meta", {
                 "manuscript": self.store.json(draft.manuscript_ref),
                 "review": peer["scientific_review"],
@@ -1430,6 +1450,7 @@ class ResearchController(ResearchStages):
                 f"{prefix}/manuscript/{revision_index}", best, evidence, draft, review, meta
             )
             revision_index += 1
+        self.downstream_draft = draft
         self.downstream_evidence = evidence
         return best, meta
 
@@ -1550,9 +1571,14 @@ class ResearchController(ResearchStages):
                         require_search_credentials(self.config.workflow.paper.search_provider)
                     except ValueError as error:
                         raise EvidenceUnavailable(str(error)) from error
-                from .score_replay import POLICY
+                if not self.backend.synthetic:
+                    from ..live.benchmark_grid import require_paper_grid
+                    require_paper_grid(self.config)
                 self.store.set("paper/protocol", self.store.put_json({
-                    "score_replay": POLICY,
+                    "integrity_stage": "after_meta",
+                    "evaluation": "original_benchmark_grid" if not self.backend.synthetic else "synthetic",
+                    "execution": "agent_tool" if not self.backend.synthetic else "synthetic",
+                    "posthoc_score_verification": "separate",
                     "submission": "reviewed_manuscript",
                     "editable_source_paths": self.editable_source_paths(),
                     "paper": "arXiv:2609.19644v1", "mode": self.config.workflow.profile,
@@ -1588,6 +1614,8 @@ class ResearchController(ResearchStages):
                     raise ValueError("Required compiler image identity differs from its frozen digest")
             # A source-tree adapter can bind its store-local immutable base during preflight.
             self.sources[0]["text"] = self._task_source_text()
+            if self.paper_mode and self.store.get("paper/result"):
+                return self.finish("development_improvement", "Completed full benchmark and manuscript")
             frozen = self.store.get("live_frozen")
             if frozen:
                 return self.finalize(frozen)
@@ -1661,10 +1689,10 @@ class ResearchController(ResearchStages):
                 if self.research_enabled:
                     base, self.baselines[phase] = self.research_baseline_result(base, phase)
                 else:
-                    self.baselines[phase] = self.runner.execute("baseline/" + phase, base, phase)
+                    self.baselines[phase] = self.execute_candidate("baseline/" + phase, base, phase)
                 if self.baselines[phase].status != "success":
                     return self.finish(
-                        "baseline_failed", "Baseline did not produce valid development evidence"
+                        "baseline_failed", "Baseline did not produce valid benchmark evidence"
                     )
             if need_full and self.research_enabled and not self.research_align_baseline(base):
                 return self.finish(
@@ -1845,7 +1873,18 @@ class ResearchController(ResearchStages):
                         self.scientific_reviews = []
                         self.supplementary_records = {}
                         self.research_diagnostics = []
-            # The ten table extractions in Table 4 are a separate AutoSOTA evaluation.
+            if self.paper_mode:
+                # §§3.5–3.6 return the selected method and manuscript. Review
+                # the retained version even after a rejected meta refinement.
+                reviewed = self.store.get("research_manuscript_bundle")
+                self.paper_final_review(best, self.downstream_evidence, self.downstream_draft)
+                final = self.store.get("research_manuscript_bundle")
+                self.store.set("research_final_bundle", final)
+                self.store.set("paper/result", {
+                    "best": best, "reviewed_bundle_ref": reviewed, "bundle_ref": final,
+                    "integrity_ref": self.store.get("paper/current_integrity"),
+                })
+                return self.finish("development_improvement", "Completed full benchmark and manuscript")
             self.transition(
                 "freeze", "freeze", "Freeze selected method before protected final grading"
             )
@@ -1882,8 +1921,7 @@ class ResearchController(ResearchStages):
 
     def finalize(self, frozen):
         if self.paper_mode:
-            from .score_replay import run as verify_frozen_scores
-            verify_frozen_scores(self, frozen)
+            raise IntegrityError("Protected grading is outside the ScientistTwo research workflow")
         self.transition(
             "final",
             "final",
@@ -1897,10 +1935,7 @@ class ResearchController(ResearchStages):
                 "selected", Candidate.model_validate(frozen["best"]["candidate"])
             )
         self.store.set("live_final", results)
-        if self.paper_mode:
-            # §3.6 returns P+. Protected grades belong to the evaluation report.
-            self.store.set("research_final_bundle", self.store.get("research_manuscript_bundle"))
-        elif self.research_enabled:
+        if self.research_enabled:
             self.research_final_appendix(results)
         if any(r["status"] != "completed" for r in results.values()):
             return self.finish(

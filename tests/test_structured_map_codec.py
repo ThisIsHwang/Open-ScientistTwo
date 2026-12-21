@@ -23,6 +23,7 @@ from scientisttwo.research.contracts import (
     SelectionReview, SupplementaryDesigns, PaperSupplementaryDesigns, PaperSupplementaryBatch, RepeatHandoff,
     FullSetEngineering, PaperScalingHandoff, ResultComparison, SeedProposal,
 )
+from scientisttwo.research.agent_execution import ExecutionReceipt
 from scientisttwo.research.controller import PROMPTS
 from scientisttwo.research.literature import NoveltyAssessment, SeedNoveltyAssessment
 from scientisttwo.research.manuscript import ManuscriptRecord
@@ -39,6 +40,7 @@ from scientisttwo.research.paper import (
 
 
 ROLE_SCHEMAS = {
+    "experiment_executor": [ExecutionReceipt],
     "paper_rules": [Finding], "paper_attribution": [Attribution],
     "paper_references": [ReferenceFinding], "paper_alignment": [Finding], "paper_meta": [MetaVerdict], "paper_tables": [TableReading],
     **{"peer_" + k: [v] for k, v in PEER_SCHEMAS.items()},

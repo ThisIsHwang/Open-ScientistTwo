@@ -36,6 +36,36 @@ _NUMBER = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?%?(?![\w.])"
 _HISTORY_VERSION = "research-history-context-v1"
 _HISTORY_LIMIT = 256
 PUBLISHED_TARGET = "published:target"
+SUBMISSION_FORMAT = "paperorchestra-submission-v1"
+
+
+def after_meta_integrity(store):
+    """Archived campaigns used per-draft indexing and review."""
+    ref = store.get("paper/protocol")
+    return bool(ref and store.json(ref).get("integrity_stage") == "after_meta")
+
+
+class PaperSubmission(Record):
+    """Identity of the exact PaperOrchestra manuscript sent to ScholarPeer.
+
+    The TeX and PDF are authoritative. There is no second, model-generated
+    representation of their claims, section boundaries or numeric spans.
+    """
+    schema_version: Literal["paperorchestra-submission-v1"] = SUBMISSION_FORMAT
+    latex_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    runtime_ref: str
+    title: str = Field(min_length=1, max_length=1000)
+    source_ids: list[str]
+    synthetic_agents: bool
+    concern_responses: list[ConcernResponse]
+
+
+def read_manuscript(value):
+    if isinstance(value, PaperSubmission) or (
+        isinstance(value, dict) and value.get("schema_version") == SUBMISSION_FORMAT
+    ):
+        return PaperSubmission.model_validate(value)
+    return ManuscriptRecord.model_validate(value)
 
 
 class SectionRecord(Record):
@@ -706,6 +736,28 @@ def _attribution_errors(claim, ledger):
 
 
 def validate_manuscript(manuscript, ledger, sources=()) -> ManuscriptValidation:
+    if isinstance(manuscript, PaperSubmission):
+        # Actual source/compilation identity is independently checked in
+        # verify_bound_manifest. Neither draft submission nor artifact
+        # preservation claims that a paper has passed scientific review.
+        errors = []
+        if set(manuscript.source_ids) - ledger["sources"].keys():
+            errors.append("Submission references an unknown literature record")
+        seen = set()
+        for response in manuscript.concern_responses:
+            if (response.concern_id in seen
+                    or set(response.experiment_ids) - ledger["observations"].keys()
+                    or (response.status == "executed" and not response.experiment_ids)):
+                errors.append("Invalid supplementary coverage: " + response.concern_id)
+            seen.add(response.concern_id)
+        return ManuscriptValidation(
+            status="fail" if errors else "pass", errors=errors,
+            checks={"submission_metadata": "fail" if errors else "pass",
+                    "structured_claims": "unverified", "rendered_numeric_values": "unverified",
+                    "citation_existence": "unverified", "citation_entailment": "unverified",
+                    "method_code_consistency": "unverified", "scientific_validity": "unverified",
+                    "natural_language_claim_completeness": "unverified"},
+        )
     manuscript = ManuscriptRecord.model_validate(manuscript)
     sources = _source_index(sources or ledger.get("sources", {}))
     errors, citation_errors, id_errors, content_errors, bibliography_errors = [], [], [], [], []
@@ -1236,6 +1288,9 @@ def fixture_manuscript(ledger, sources=(), *, title="Scripted research evidence 
 
 def legacy_draft_view(manuscript, ledger) -> Draft:
     """Lossy compatibility view only; the canonical manuscript remains authoritative."""
+    if isinstance(manuscript, PaperSubmission):
+        return Draft(title=manuscript.title, claims=[], limitations=[],
+                     source_ids=manuscript.source_ids, concern_responses=manuscript.concern_responses)
     manuscript = ManuscriptRecord.model_validate(manuscript)
     claims = []
     for claim in manuscript.claims:

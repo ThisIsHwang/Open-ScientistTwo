@@ -58,13 +58,15 @@ def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=N
                 raise IntegrityError("Writer dispatch receipt differs from the admitted image attachments")
         if paper_harness and process["code"] == 0:
             enabled = paper_tools.enabled(request["role"], json.loads(request["prompt"])["inputs"])
-            sanitized, error = relay.safe_events(process["stdout"], paper_tools_enabled=enabled)
+            execution = request["role"] == paper_tools.EXECUTION_ROLE
+            sanitized, error = relay.safe_events(process["stdout"], paper_tools_enabled=enabled,
+                                                   execution=execution)
             if error:
                 raise IntegrityError("Unexpected tool activity in the paper ledger")
             if enabled:
                 events = [json.loads(line) for line in sanitized.splitlines()]
                 proof = (receipt.get("cli_diagnostics") or {}).get("paper_harness")
-                if (not output or not paper_tools.completed(events)
+                if (not output or not paper_tools.completed(events, execution=execution)
                         or proof != paper_tools.trace(output.encode(), events)):
                     raise IntegrityError("Invalid paper tool receipt or staged output")
                 if tool_bindings is not None:
@@ -140,6 +142,11 @@ def paper_dispatches(store, config, *, completed=False, allow_timeout_retries=Fa
                     verified_timeouts.add(proof["request_id"])
             from . import diagram
             req = claim["request"]
+            if req["role"] == paper_tools.EXECUTION_ROLE:
+                from .agent_execution import verify_dispatch
+                verify_dispatch(store, req, dispatch, response["response"], expires_at=policy.expires_at)
+            elif {"experiment_wait_seconds", "paper_execution"} & (dispatch.get("cli_diagnostics") or {}).keys():
+                raise IntegrityError("Unexpected development receipt outside the experiment executor")
             if diagram.enabled(req["role"], json.loads(req["prompt"])["inputs"]):
                 if not dispatch["returncode"]:
                     diagram.verify(root, dispatch, response)
@@ -396,6 +403,12 @@ class DirectPilotExecutor:
         relay.private_directory(directory)
         schema = relay.read_json(directory / "response-schema.json", relay.SCHEMA_LIMIT, private=False)
         role = relay.validate_prompt_schema(stdin, schema, paper_harness=self.paper_harness)
+        if role == paper_tools.EXECUTION_ROLE:
+            from . import agent_execution
+            if (self.accounting_store is None or file_digest(Path(agent_execution.__file__)) !=
+                    self.config.implementation.get("research/agent_execution.py")):
+                raise IntegrityError("Experiment dispatch requires the frozen local runner")
+            agent_execution.active_execution(json.loads(stdin)["inputs"], store=self.accounting_store)
         if self.paper_harness and file_digest(Path(paper_tools.__file__)) != self.config.implementation.get(
             "research/paper_tools.py"
         ):

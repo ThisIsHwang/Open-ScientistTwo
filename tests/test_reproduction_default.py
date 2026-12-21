@@ -88,8 +88,9 @@ def test_only_subset_reproduced_and_distinct_published_target(tmp_path):
         assert not store.get("baseline-attempt/baseline/full")
         assert not store.get("request/baseline/full/rules")
         report = verify_paper(store, controller.config)[0]
-        score = store.get("live_frozen")["best"]["result"]["value"]
+        assert not store.get("live_frozen") and not store.get("live_final")
+        score = store.get("paper/result")["best"]["result"]["value"]
         assert report["gain_percent"] == pytest.approx(100 * (0.75 - score) / 0.75)
-        assert report["gain_source"] == "measured_development_vs_published"
+        assert report["gain_source"] == "synthetic"
     finally:
         store.close()

@@ -408,6 +408,10 @@ def test_all_current_research_roles_and_direct_coding_are_supported():
     for role in relay.allowed_roles():
         prompt = json.dumps({"role": role, "prompt_version": "scientisttwo-v1",
                              "instructions": relay.INSTRUCTIONS, "inputs": {}})
+        if role == "experiment_executor":
+            with pytest.raises(relay.RelayError, match="direct paper harness"):
+                relay.validate_prompt_schema(prompt, {"type": "object"})
+            continue
         assert relay.validate_prompt_schema(prompt, {"type": "object"}) == role
 
 

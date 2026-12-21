@@ -4,6 +4,8 @@ Only trusted preparation and scoring execute here. Baseline source is returned a
 text and executes through the isolated runner, exactly like model proposals.
 """
 
+import csv
+from io import StringIO
 from pathlib import Path
 
 import numpy as np
@@ -30,12 +32,14 @@ CLASSIFICATION = {"roc_auc", "log_loss", "accuracy", "macro_f1", "f1", "dice"}
 
 
 class CSVDevelopment:
-    def __init__(self, native, config):
+    def __init__(self, native, config, *, benchmark_public=None):
         self.native, self.config = native, config
+        self.input_root = benchmark_public or native.public_dir
+        self.grid_inputs = benchmark_public is not None
         self.settings = config.settings
         if config.train_file == config.test_file:
             raise ValueError("Training and prediction input files must differ")
-        self.frame = pd.read_csv(native.public_dir / config.train_file)
+        self.frame = pd.read_csv(self.input_root / config.train_file)
         if config.target not in self.frame or self.frame[config.target].isna().any():
             raise ValueError("Configured target missing or containing null training targets")
         self.labels = self.frame[config.target].to_numpy()
@@ -101,9 +105,9 @@ class CSVDevelopment:
         sample = self.settings.get("sample_submission")
         if sample is not None:
             sample = relative_path(sample)
-            samples = [native.public_dir / sample]
+            samples = [self.input_root / sample]
         else:
-            samples = sorted(native.public_dir.glob("sample*.csv"))
+            samples = sorted(self.input_root.glob("sample*.csv"))
         declared = self.settings.get("submission_columns")
         if declared is None:
             if len(samples) != 1:
@@ -119,12 +123,16 @@ class CSVDevelopment:
         ):
             raise ValueError("Submission columns must contain predictions and available metadata")
         self.submission_columns = declared
-        self.sample_paths = [p.relative_to(native.public_dir).as_posix() for p in samples]
+        self.sample_paths = [p.relative_to(self.input_root).as_posix() for p in samples]
         self.prediction_file = relative_path(
             self.settings.get("prediction_file", getattr(native, "submission", "submission.csv"))
         )
         if self.prediction_file in {config.train_file, config.test_file, *self.sample_paths}:
             raise ValueError("Prediction path cannot replace an input file")
+        if self.grid_inputs:
+            # An original split is already complete. Never derive a replacement
+            # train/validation split, even for the subset screening stage.
+            return
         self.split = self.settings.get(
             "split", {"kind": "random" if self.problem_type == "regression" else "stratified"}
         )
@@ -182,10 +190,10 @@ class CSVDevelopment:
     def identity(self):
         result = {
             "adapter": file_hash(Path(__file__)),
-            "public_train": file_hash(self.native.public_dir / self.config.train_file),
+            "public_train": file_hash(self.input_root / self.config.train_file),
         }
         for name in self.sample_paths:
-            result["submission_schema/" + name] = file_hash(self.native.public_dir / name)
+            result["submission_schema/" + name] = file_hash(self.input_root / name)
         return result
 
     def context(self):
@@ -194,7 +202,9 @@ class CSVDevelopment:
             "only. Write the declared prediction artifact with one row per test row in unchanged "
             "order; preserve submission identifiers. Read SCIENTISTTWO_SEED for randomness. "
             "No downloads or external services.",
-            "configuration": self.config.model_dump(),
+            "configuration": self.config.model_dump(exclude=(
+                {"split_seed", "validation_fraction", "subset_fraction"} if self.grid_inputs else set()
+            )),
             "scaling_paths": self.scaling_paths_for(self.baseline()),
             "scaling_scope": "Adapt memory use or chunked processing in the training script only. "
             "Keep the estimator, training data selection, preprocessing and prediction order unchanged.",
@@ -203,8 +213,10 @@ class CSVDevelopment:
             "columns": list(self.frame.columns),
             "submission_columns": self.submission_columns,
             "prediction_artifacts": [self.prediction_file],
-            "training_rows": len(self.frame),
-            "sample_training_rows": self.frame.iloc[self.subset[:3]].fillna("").to_dict("records"),
+            **({} if self.grid_inputs else {
+                "training_rows": len(self.frame),
+                "sample_training_rows": self.frame.iloc[self.subset[:3]].fillna("").to_dict("records"),
+            }),
         }
 
     def baseline(self):
@@ -268,7 +280,71 @@ out[{self.submission_columns!r}].to_csv(path, index=False)
             description="Fixed train-fitted tabular preprocessing and linear model reference",
         )
 
+    def benchmark_cell(self, cell, public, answers):
+        """Resolve an original train/test pair with externally supplied answers."""
+        c = self.config
+        if (set(cell.public) != {c.train_file, c.test_file, *self.sample_paths}
+                or set(cell.answers) != {"labels.csv"}):
+            raise ValueError("CSV cells require train/test inputs and separate labels.csv")
+        contract = CSVDevelopment(self.native, c, benchmark_public=public)
+        test = pd.read_csv(public / c.test_file)
+        truth = pd.read_csv(answers / "labels.csv")
+        if (contract.submission_columns != self.submission_columns or contract.frame.empty
+                or test.empty or c.target in test
+                or not {k for values in self.features.values() for k in values} <= set(test)
+                or not set(self.id_columns) <= set(test)
+                or set(truth) != {*self.id_columns, c.target}
+                or truth[c.target].isna().any() or len(truth) != len(test)):
+            raise ValueError("Benchmark CSV inputs, labels or submission schema differ")
+        if self.id_columns and (test[self.id_columns].isna().any().any()
+                or test.duplicated(self.id_columns).any()
+                or not test[self.id_columns].equals(truth[self.id_columns])):
+            raise ValueError("Benchmark answer identifiers must match test rows in order")
+        for path in self.sample_paths:
+            sample = pd.read_csv(public / path)
+            if (list(sample) != self.submission_columns or len(sample) != len(test)
+                    or not sample[self.id_columns].equals(test[self.id_columns])):
+                raise ValueError("Benchmark sample submission differs from the declared test rows")
+        labels = truth[c.target]
+        if self.problem_type == "regression":
+            labels = pd.to_numeric(labels, errors="raise")
+            if not np.isfinite(labels).all():
+                raise ValueError("Benchmark regression targets must be finite")
+        elif not set(labels) <= set(contract.labels) or (c.metric == "roc_auc" and len(set(labels)) < 2):
+            raise ValueError("Benchmark labels do not satisfy the classification contract")
+        return {"labels": labels.tolist(), "identifiers": test[self.id_columns].to_dict("list"),
+                "classes": pd.unique(contract.labels).tolist() if self.problem_type == "classification" else []}
+
+    def benchmark_subset(self, state, public, rows):
+        """Use a pinned sample of original test rows without changing the training set."""
+        count = len(state["labels"])
+        if len(rows) >= count or rows[-1] >= count:
+            raise ValueError("Screening rows must be a proper subset of the original test rows")
+        labels = [state["labels"][i] for i in rows]
+        if self.config.metric == "roc_auc" and len(set(labels)) < 2:
+            raise ValueError("Screening rows must include both classes for ROC AUC")
+        identifiers = {k: [values[i] for i in rows] for k, values in state["identifiers"].items()}
+        replacements = {}
+        selected = set(rows)
+        for name in (self.config.test_file, *self.sample_paths):
+            output = StringIO(newline="")
+            writer = csv.writer(output, lineterminator="\n")
+            with (public / name).open(encoding="utf-8-sig", newline="") as source:
+                reader = csv.reader(source, strict=True)
+                writer.writerow(next(reader))
+                size = 0
+                for i, record in enumerate(reader):
+                    if i in selected:
+                        writer.writerow(record)
+                    size += 1
+                if size != count:
+                    raise ValueError("CSV record boundaries differ from the original answer rows")
+            replacements[name] = output.getvalue().encode()
+        return {**state, "labels": labels, "identifiers": identifiers}, replacements
+
     def prepare(self, phase, destination):
+        if self.grid_inputs:
+            raise ValueError("Original benchmark cells must be prepared by the grid adapter")
         c = self.config
         public = destination / "public"
         public.mkdir(parents=True, exist_ok=True)
@@ -335,17 +411,17 @@ out[{self.submission_columns!r}].to_csv(path, index=False)
                 raise ValueError("Prediction identifiers differ from test row order")
         pred = frame[c.prediction_columns].to_numpy()
         metrics = list(metric_specs(c))
-        result = {name: self._score(name, labels, pred) for name in metrics}
+        result = {name: self._score(name, labels, pred, prepared.get("classes")) for name in metrics}
         if not all(np.isfinite(value) for value in result.values()):
             raise ValueError("Nonfinite calculated metric")
         return result if getattr(c, "metric_specs", {}) else float(result[c.metric])
 
-    def _score(self, metric, labels, pred):
+    def _score(self, metric, labels, pred, classes=None):
         c = self.config
         if metric in {"accuracy", "macro_f1", "f1", "dice"}:
             if pd.isna(pred).any():
                 raise ValueError("Missing prediction labels")
-            if not set(pred[:, 0]) <= set(self.labels):
+            if not set(pred[:, 0]) <= set(classes if classes is not None else self.labels):
                 raise ValueError("Prediction labels are outside the declared training classes")
             if metric == "accuracy":
                 return float(accuracy_score(labels, pred[:, 0]))

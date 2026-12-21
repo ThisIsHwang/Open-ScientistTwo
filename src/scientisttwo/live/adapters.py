@@ -231,8 +231,14 @@ class VectorizationDevelopment:
 
 
 def load_development(native, config):
+    grid = root = None
+    if getattr(config, "benchmark_grid", None):
+        from .benchmark_grid import GridAdapter, grid_inputs
+        grid, root = grid_inputs(native, config)
     if config.adapter in {"csv", "tabular"}:
-        adapter = CSVDevelopment(native, config)
+        adapter = CSVDevelopment(native, config, benchmark_public=(
+            root / grid.cells[0].id / "public" if grid else None
+        ))
     elif config.adapter == "vectorization":
         adapter = VectorizationDevelopment(native, config)
     else:
@@ -240,6 +246,8 @@ def load_development(native, config):
         if len(entries) != 1:
             raise ValueError("Install one trusted native development adapter for this task")
         adapter = RegisteredDevelopment(entries[0].load()(native, config), entries[0])
+    if grid:
+        adapter = GridAdapter(adapter, native, config, grid, root)
     return validate_adapter(with_baseline(adapter, config, native))
 
 

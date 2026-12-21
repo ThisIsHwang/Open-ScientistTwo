@@ -13,7 +13,7 @@ from .pipeline import EvaluationPipeline
 
 
 class WorkspaceSpec(Record):
-    """User-prepared code/data and a separately isolated trusted final evaluator.
+    """User-prepared code and public data, optionally with a native evaluator.
 
     The evaluator is task infrastructure, never an agent-generated score file.
     Development evaluation is supplied independently by a development adapter.
@@ -30,15 +30,15 @@ class WorkspaceSpec(Record):
     public_dir: Path
     private_dir: Path | None = None
     candidate_dir: Path
-    evaluator_dir: Path
+    evaluator_dir: Path | None = None
     command: list[str] = Field(min_length=1, max_length=32)
-    evaluator_command: list[str] = Field(min_length=1, max_length=32)
+    evaluator_command: list[str] | None = Field(default=None, min_length=1, max_length=32)
     submission: str = "submission.csv"
     metric: str = Field(min_length=1)
     direction: Literal["maximize", "minimize"]
     final_seed: int = Field(default=0, ge=0)
     image: str
-    grader_image: str
+    grader_image: str | None = Field(default=None, min_length=1)
     runtime: Literal["docker", "podman"] = "docker"
     context: str | None = None
     resources: NativeResources = Field(default_factory=NativeResources)
@@ -55,6 +55,11 @@ class WorkspaceSpec(Record):
     @model_validator(mode="after")
     def paths_and_commands(self):
         relative_path(self.submission)
+        evaluator = (self.evaluator_dir, self.evaluator_command, self.grader_image)
+        if any(v is None for v in evaluator):
+            if (any(v is not None for v in evaluator) or self.private_dir is not None
+                    or self.private_manifest or self.evaluator_manifest or self.evaluation_pipeline):
+                raise ValueError("Supply a complete native evaluator or omit its protected inputs entirely")
         if self.evaluation_pipeline:
             if not self.output_artifacts:
                 raise ValueError("Staged final evaluation requires declared candidate artifacts")
@@ -76,7 +81,7 @@ class WorkspaceSpec(Record):
                     raise ValueError(
                         "Public, private, candidate and evaluator trees must be separate"
                     )
-        for command in (self.command, self.evaluator_command):
+        for command in (self.command, self.evaluator_command or []):
             if any(not arg or "\x00" in arg for arg in command):
                 raise ValueError("Execution commands must be explicit nonempty argv")
         if self.runtime != "docker" and self.context:

@@ -104,11 +104,20 @@ PAPER_PROMPTS = {
 }
 
 
-def published_comparison(spec, result, comparison):
+def published_comparison(spec, result, comparison, *, synthetic=False):
     """Keep the execution reference separate from the full-set publication target."""
     problem = spec.workflow.paper
     if not problem or result.phase != "full":
         return comparison
+    if not synthetic or spec.development.benchmark_grid:
+        from ..live.benchmark_grid import require_paper_grid, verify_observation
+        try:
+            grid = require_paper_grid(spec, verify_files=False)
+            if grid is None:
+                raise ValueError("No original benchmark declaration for publication comparison")
+            verify_observation(spec, result, grid)
+        except (OSError, ValueError, OverflowError) as exc:
+            return {"valid": False, "improved": False, "reason": str(exc)}
     if comparison is None:
         # The publication supplies a score, never a fabricated local Observation.
         try:
@@ -220,6 +229,28 @@ def ablation_reference(store, config, best):
     ):
         raise IntegrityError("Ablation incumbent differs from the frozen full-set protocol")
     return observed
+
+
+FINAL_REVIEW = "paper/final-review"
+FINAL_CORRECTION = FINAL_REVIEW + "/integrity-correction"
+
+
+def final_writer_revision(draft, ledger, latex, report, compiled_keys, issues):
+    """A reproducible handoff of the precise final findings and retrieved alternatives."""
+    from ..integrations.paperorchestra.controller_writer import _citation_feedback, _unknown_keys
+
+    citations = report["citations"]
+    feedback = {"alignment": report["alignment"], "citations": citations}
+    if citations["corrections"]:
+        repair = _citation_feedback(ledger, citations, _unknown_keys(latex, ledger, compiled_keys), issues)
+        feedback.update({key: repair[key] for key in ("unknown_keys", "compiler_issues", "retrieved_alternatives")})
+    return {
+        "previous_draft": draft.model_dump(), "kind": "integrity_correction", "feedback": feedback,
+        "instruction": "Correct the existing manuscript from the final code audit and retrieved evidence. "
+                       "Fix all listed discrepancies. Use only supplied bibliography keys that support "
+                       "the cited claims. Remove unverifiable references and unsupported claims. Preserve "
+                       "the method, actual measurements, and unaffected responses to the peer review.",
+    }
 
 
 class PaperStages:
@@ -502,7 +533,7 @@ class PaperStages:
             repeat = self.runner.execute(
                 replay_keys[obs.id], source, obs.phase, seeds=protocol["seeds"]
             )
-            passed = matches(self.config, obs, repeat)
+            passed = matches(self.config, obs, repeat, protocol=protocol)
             refs[obs.id] = self.store.put_json(
                 {
                     "original": self.store.put_json(obs),
@@ -617,6 +648,7 @@ class PaperStages:
                 "corrections": [*lookup["corrections"], *finding.corrections]}
 
     def paper_draft(self, key, best, evidence, revision):
+        """§3.5. Preserve the submitted document and evidence without judging its prose."""
         material = [*self.baselines.values(), *evidence]
         history = [Observation.model_validate(t["result"]) for t in self.paper_history()]
         # Section 4.2 treats score re-execution as post-hoc evaluation.
@@ -626,25 +658,70 @@ class PaperStages:
             if obs.phase == "final" or not approved_screen(self.store, obs):
                 raise EvidenceUnavailable("Unscreened manuscript observation: " + obs.id)
             executed_proposal(self.store, obs)
-        # One bounded correction pass for citation/method mismatches. Do not silently
-        # count these edits as scientific rebuttals or modify the frozen method.
+        draft = self.draft(key, best, evidence, manuscript_revision=revision)
+        bundle_ref = self.store.get("research_manuscript_bundle")
+        rendered = self.store.json(bundle_ref)
+        ledger = self.store.json(rendered["ledger_ref"])
+        measured = {k for k, v in ledger["observations"].items() if v["status"] == "success"}
+        if (measured != originals.keys() or rendered["manuscript_ref"] != draft.manuscript_ref
+                or self.store.get("manuscript-ledger/" + key) != rendered["ledger_ref"]):
+            raise IntegrityError("Manuscript measurements differ from verified observations")
+        submission = {
+            "bundle_ref": bundle_ref, "candidate_id": best["id"],
+            "evidence_ids": [obs.id for obs in evidence],
+            "observed": {k: self.store.put_json(obs) for k, obs in originals.items()},
+            "screens": {k: self.store.get("paper/rules/" + k) for k in originals},
+            "specification": self.store.get("paper/rules/" + best["id"]),
+            "attribution": self.store.get("paper/current_attribution"),
+            "comparisons_ref": self.store.get("writer-comparisons/" + key),
+            **{k: rendered[k] for k in ("ledger_ref", "manuscript_ref", "latex_ref", "pdf_ref")},
+        }
+        ref = self.store.put_json(submission, "paper-submission")
+        self.store.set("paper/submission/" + key, ref)
+        self.store.set("paper/current_submission", ref)
+        return draft
+
+    def paper_final_review(self, best, evidence, draft):
+        """§4.2. Review the retained method after meta-review and verify any Writer edit."""
+        reviewed_ref = self.store.get("paper/current_submission")
+        reviewed = self.store.json(reviewed_ref)
+        peer = self.store.json(self.store.get("paper/current_peer"))
+        if (reviewed["bundle_ref"] != self.store.get("research_manuscript_bundle")
+                or reviewed["bundle_ref"] != peer["bundle_ref"]
+                or reviewed["candidate_id"] != best["id"]
+                or reviewed["evidence_ids"] != [obs.id for obs in evidence]
+                or reviewed["manuscript_ref"] != draft.manuscript_ref
+                or reviewed["attribution"] != self.store.get("paper/current_attribution")):
+            raise IntegrityError("Final review must retain the method and submission reviewed by ScholarPeer")
+        material = [*self.baselines.values(), *evidence]
+        ledger = self.store.json(reviewed["ledger_ref"])
+        history = [Observation.model_validate(self.store.json(reviewed["observed"][item["observation_id"]]))
+                   for item in ledger["research_history"]["entries"].values()
+                   if item["execution_status"] == "success"]
+        originals = {obs.id: obs for obs in [*material, *history] if obs.status == "success"}
+        if (originals.keys() != reviewed["observed"].keys() or any(
+                obs.model_dump() != self.store.json(reviewed["observed"][key])
+                or approved_screen(self.store, obs) != reviewed["screens"][key]
+                for key, obs in originals.items())):
+            raise IntegrityError("Final review evidence differs from the original submission")
         for attempt in range(2):
-            stage = key if not attempt else key + "/integrity-correction"
-            draft = self.draft(stage, best, evidence, manuscript_revision=revision)
+            stage = FINAL_REVIEW if not attempt else FINAL_CORRECTION
             rendered = self.store.json(self.store.get("research_manuscript_bundle"))
-            ledger = self.store.json(rendered["ledger_ref"])
-            measured = {k for k, v in ledger["observations"].items() if v["status"] == "success"}
-            if measured != originals.keys():
-                raise IntegrityError("Manuscript measurements differ from verified observations")
+            if (rendered["ledger_ref"] != reviewed["ledger_ref"]
+                    or draft.manuscript_ref != rendered["manuscript_ref"]):
+                raise IntegrityError("Writer correction changed the reviewed evidence")
             authoritative = self.authoritative_writer_context(rendered)
             latex = authoritative["authoritative_manuscript"]["latex"]
             from ..integrations.paperorchestra.citations import compiled_bibliography
             writer = self.store.json(rendered["manifest_ref"])["writer"]
-            compiled_keys, _ = compiled_bibliography(self.store.json(writer["runtime_ref"]), ledger)
+            compiled_keys, issues = compiled_bibliography(
+                self.store.json(writer["runtime_ref"]), ledger, allow_repair=True)
             citations = self.paper_reference_review(
                 stage + "/references", latex, self.store.read(rendered["bibliography_ref"]).decode(),
                 ledger["sources"], compiled_keys,
             )
+            if issues:
+                citations["corrections"].extend(issues)
             public_sources = public_source_documents(self.adapter.context())
             alignment_inputs = {
                 **authoritative,
@@ -665,7 +742,7 @@ class PaperStages:
             expected = canonical(alignment_inputs)
             judgment = self.ask(stage + "/alignment", "paper_alignment", alignment_inputs, Finding)
             # Bind the reviewed inputs, including transformed and fixed sources,
-            # before this verdict can admit the draft or affect a later cycle.
+            # before this verdict can authorize publication or a writer edit.
             from .audit import _agent
 
             request, decision = _agent(self.store, stage + "/alignment")
@@ -675,12 +752,10 @@ class PaperStages:
                 raise IntegrityError("Alignment request differs from the executed method or manuscript")
             checks = self.store.json(self.store.get("research_manuscript_validation"))
             report = {
-                "observed": {k: self.store.put_json(obs) for k, obs in originals.items()},
-                "screens": {k: self.store.get("paper/rules/" + k) for k in originals},
-                "ledger_ref": rendered["ledger_ref"],
-                "candidate_id": best["id"],
-                "specification": self.store.get("paper/rules/" + best["id"]),
-                "attribution": self.store.get("paper/current_attribution"),
+                **reviewed,
+                "reviewed_submission_ref": reviewed_ref,
+                "reviewed_bundle_ref": reviewed["bundle_ref"],
+                "bundle_ref": self.store.get("research_manuscript_bundle"),
                 "citations": citations,
                 "alignment_key": stage + "/alignment",
                 "alignment": judgment.model_dump(),
@@ -691,29 +766,14 @@ class PaperStages:
             }
             ref = self.store.put_json(report, "paper-integrity")
             self.store.set("paper/integrity/" + stage, ref)
-            if (
-                finding_cleared(report["alignment"])
-                and not citations["corrections"]
-                and checks["status"] == "pass"
-                and report["specification"]
-                and rendered["pdf_ref"]
-            ):
+            if (finding_cleared(report["alignment"]) and not citations["corrections"]
+                    and checks["status"] == "pass" and report["specification"] and rendered["pdf_ref"]):
                 self.store.set("paper/current_integrity", ref)
                 return draft
-            revision = {
-                "previous_draft": draft.model_dump(),
-                "kind": "integrity_correction",
-                "feedback": {
-                    **(revision or {}).get("feedback", {}),
-                    "alignment": judgment.model_dump(),
-                    "citations": citations,
-                    "mechanical_checks": checks,
-                },
-                "instruction": "Repair the manuscript from existing evidence. Address every listed "
-                "alignment and citation correction even if the reviewer also marked supported=true. "
-                "Remove unverifiable references.",
-            }
-        raise EvidenceUnavailable("Unresolved paper integrity findings after correction")
+            if not attempt:
+                revision = final_writer_revision(draft, ledger, latex, report, compiled_keys, issues)
+                draft = self.draft(FINAL_CORRECTION, best, evidence, manuscript_revision=revision)
+        raise EvidenceUnavailable("Unresolved paper integrity findings after final correction")
 
     def paper_extract(self, best):
         """Independently read the main comparison ten times before final freeze."""

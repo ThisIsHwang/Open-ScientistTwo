@@ -104,7 +104,22 @@ def write_report(store, config, synthetic):
             return store.json(reference) if reference else None
 
         review = store.json(store.get("live_review")) if store.get("live_review") else {}
+        protocol = paper_record("protocol") or {}
+        if protocol.get("integrity_stage") == "after_meta":
+            summary["checks"]["structured_claims"] = "not_applicable"
+            summary["checks"]["citation_id_resolution"] = "unverified"
+            if store.get("paper/current_integrity"):
+                summary["checks"]["citation_id_resolution"] = "pass"
+        verification = store.get("paper/posthoc-status", "not_run")
+        if verification == "pass" and (not store.get("paper/score_replay")
+                                       or store.get("paper/posthoc-complete") != store.get("paper/score_replay")):
+            verification = "unverified"
         summary["scientisttwo"] = {
+            "evaluation": protocol.get("evaluation", "historical_development"),
+            "benchmark_grid_sha256": config.workflow.paper.benchmark_grid_sha256,
+            "experiment_execution": protocol.get("execution", "controller"),
+            "reviewed_bundle_ref": (store.get("paper/result") or {}).get("reviewed_bundle_ref"),
+            "posthoc_score_verification": verification,
             "input_id": config.workflow.paper.benchmark_id,
             "reasoning_effort": config.provider.reasoning_effort,
             "protocol_ref": store.get("paper/protocol"),
@@ -146,7 +161,9 @@ def write_report(store, config, synthetic):
         "",
         f"Data provenance: {config.native.data_provenance}. Leaderboard eligible: false.",
         "",
-        "Development measurements follow the declared local protocol; they are not official benchmark scores.",
+        ("Measurements use the declared original benchmark grid. Dataset provenance requires independent verification."
+         if summary.get("scientisttwo", {}).get("evaluation") == "original_benchmark_grid" else
+         "Development measurements follow the declared local protocol; they are not official benchmark scores."),
         "",
         "| Experiment | Status | Metric | Value | Evidence |",
         "| --- | --- | --- | --- | --- |",
@@ -168,7 +185,11 @@ def write_report(store, config, synthetic):
             )
             label = f"{result['id']} / {metric}"
             latex_rows.append(f"{tex(label)} & {tex(value)} & \\path{{{evidence_ref}}} \\\\")
-    lines += ["", "## Frozen final evaluation", ""]
+    if store.get("live_final"):
+        lines += ["", "## Frozen final evaluation", ""]
+    if store.get("paper/result"):
+        lines += ["", "## Post-hoc score verification", "",
+                  summary["scientisttwo"]["posthoc_score_verification"]]
     for label, result in (store.get("live_final") or {}).items():
         lines.append(
             f"- {label}: {result['status']}; score {result.get('score')}. [Native report](final/{label}/report.md)."
@@ -188,7 +209,7 @@ def write_report(store, config, synthetic):
         else:
             lines.append(f"Review status is {held_out['status']}. Research remains frozen.")
     latex_prose = []
-    if draft:
+    if draft and summary.get("scientisttwo", {}).get("evaluation") not in {"original_benchmark_grid", "synthetic"}:
         lines += [
             "",
             "## Model-proposed limitations (unverified prose)",
@@ -242,7 +263,12 @@ def write_report(store, config, synthetic):
         "",
         "## Interpretation",
         "",
-        "Native grading receipts cover execution only; the outer campaign records agent provenance. Final grades never enter model prompts. Review acceptance is internal. File-scoped controls do not certify causal mechanism isolation. Timing includes process/container startup. This run does not establish general autonomous research quality.",
+        ("Measurements follow the registered original benchmark. "
+         "Independent score verification is recorded separately. Review scores are internal."
+         if summary.get("scientisttwo", {}).get("evaluation") == "original_benchmark_grid" else
+         "Native grading receipts cover execution only. The outer campaign records agent provenance. "
+         "Final grades never enter model prompts. Review acceptance is internal."),
+        "File-scoped controls do not certify causal mechanism isolation. Timing includes process/container startup. This run does not establish general autonomous research quality.",
         "",
         f"[Complete summary]({ref})",
         "",
@@ -263,7 +289,7 @@ def write_report(store, config, synthetic):
                 r"\par",
                 tex(review_status_text),
                 r"\begin{longtable}{p{0.29\linewidth}p{0.15\linewidth}p{0.46\linewidth}}",
-                "Experiment & Development value & Evidence \\\\ ",
+                "Experiment & Value & Evidence \\\\ ",
                 *latex_rows,
                 r"\end{longtable}",
                 *latex_prose,

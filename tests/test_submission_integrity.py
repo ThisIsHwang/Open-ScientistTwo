@@ -1,4 +1,4 @@
-"""A revised submission goes to ScholarPeer with actual citation and code checks."""
+"""The reviewed submission keeps its identity through final citation and code checks."""
 import pytest
 
 from scientisttwo.store import IntegrityError
@@ -33,6 +33,8 @@ def test_citation_review_triggers_correction_without_a_separate_peer_score(tmp_p
         assert result["outcome"] == "development_improvement", result
         assert roles.count("paper_references") == roles.count("paper_alignment") == 2
         assert roles.count("peer_summary") == 1
+        assert roles.index("peer_review") < roles.index("paper_meta") < roles.index("paper_references")
+        assert "paperorchestra_bindings" not in roles
         assert corrected == ["content_refinement"]
         assert verify_paper(store, controller.config)
         proof = store.json(store.get("paper/current_integrity"))

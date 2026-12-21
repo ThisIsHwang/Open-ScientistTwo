@@ -132,7 +132,7 @@ def test_rebuttal_rule_violation_excludes_pair_and_preserves_review(campaign, ar
     state = controller.run()
     assert state["outcome"] == "development_improvement", state
     assert store.json(store.get("paper/rules/" + target))["decision"] == verdict
-    assert roles.count("peer_review") == 2 and store.get("live_frozen")
+    assert roles.count("peer_review") == 2 and store.get("paper/result")
     for row in controller.supplementary_coverage():
         assert not row["observation_ids"] and row["status"] == "unfulfilled"
         assert any(target in reason for reason in row["reasons"])
@@ -304,7 +304,7 @@ def test_integrity_repair_preserves_reviewer_questions_and_rebuttal_evidence(cam
 
     def respond(role, inputs):
         output = scripted(role, inputs)
-        if role == "paper_alignment" and roles.count(role) == 2:
+        if role == "paper_alignment" and roles.count(role) == 1:
             output.update(supported=supported, corrections=["Clarify how the control was run."])
         if role == "paperorchestra_model" and inputs.get("paper_draft_enhancement"):
             marker = "--- FROZEN SCIENTISTTWO MANUSCRIPT REVISION REQUEST ---\n"
@@ -320,13 +320,18 @@ def test_integrity_repair_preserves_reviewer_questions_and_rebuttal_evidence(cam
     assert state["outcome"] == "development_improvement", state
     assert repairs
     for feedback in repairs:
-        assert feedback["scientific_review"]["questions"] == ["More tests?"]
-        assert feedback["scholarpeer_ref"] == store.get("paper/peer/method/0/review/0")
-        assert feedback["supplementary_coverage"][0]["observation_ids"]
+        # The final editor sees the already reviewed TeX and the corrections.
+        # The review transcript remains attached to its original manuscript.
+        assert store.get("paper/peer/method/0/review/0")
+        assert store.json(store.get("supplementary/method/0/rebuttal/0"))["coverage"][0]["observation_ids"]
         assert feedback["alignment"]["supported"] is supported
         assert feedback["alignment"]["corrections"] == ["Clarify how the control was run."]
     assert roles.count("peer_review") == 2 and roles.count("rebuttal_coder") == 1
-    assert roles.count("paper_alignment") == 3
+    assert roles.count("paper_alignment") == 2
+    assert roles.index("paper_alignment") > roles.index("paper_meta")
+    proof = store.json(store.get("paper/current_integrity"))
+    assert proof["reviewed_bundle_ref"] == store.json(store.get("paper/current_peer"))["bundle_ref"]
+    assert proof["bundle_ref"] == store.get("research_final_bundle")
     assert verify_paper(store, controller.config)[0]["verified_reviews"] == 2
     proof = store.json(store.get("paper/current_integrity"))
     assert proof["alignment"]["supported"] and not proof["alignment"]["corrections"]
@@ -336,7 +341,7 @@ def test_integrity_repair_preserves_reviewer_questions_and_rebuttal_evidence(cam
         verify_paper(store, controller.config)
 
 
-def test_persistent_alignment_correction_cannot_reach_peer_review(campaign):
+def test_unresolved_final_alignment_retains_review_but_cannot_certify_result(campaign):
     controller, store, roles = campaign
     scripted = controller.backend.responder
 
@@ -350,7 +355,8 @@ def test_persistent_alignment_correction_cannot_reach_peer_review(campaign):
     state = controller.run()
     assert state["status"] == "blocked" and state["outcome"] == "paper_evidence_incomplete"
     assert roles.count("paper_alignment") == 2
-    assert not {"peer_summary", "paper_meta"} & set(roles)
+    assert roles.index("peer_summary") < roles.index("paper_meta") < roles.index("paper_alignment")
+    assert store.get("paper/current_submission") and not store.get("paper/result")
     assert not store.get("paper/current_integrity") and not store.get("live_frozen")
 
 

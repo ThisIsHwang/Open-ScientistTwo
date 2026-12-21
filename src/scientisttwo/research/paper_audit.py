@@ -46,6 +46,7 @@ def _verify_tool_calls(store, config):
 
     bindings = paper_dispatches(store, config, completed=True)
     writer_calls = verify_writer_tool_routes(store)
+    executions = set()
     count = 0
     for row in store.db.execute("SELECT * FROM calls WHERE key LIKE 'live-agent/%'"):
         key = row["key"].removeprefix("live-agent/")
@@ -55,6 +56,7 @@ def _verify_tool_calls(store, config):
         require(row["input_hash"] == digest(canonical(request)), "request hash mismatch")
         if request["role"] == "paperorchestra_model":
             require(key in writer_calls, "unbound PaperOrchestra model call")
+        is_execution = request["role"] == "experiment_executor"
         is_image = diagram.enabled(request["role"], request["inputs"])
         if not is_image and not paper_tools.enabled(request["role"], request["inputs"]):
             continue
@@ -68,13 +70,18 @@ def _verify_tool_calls(store, config):
             and isinstance(events, list)
             and events
             and all(isinstance(e, dict) and isinstance(e.get("item", {}), dict) for e in events)
-            and (is_image or paper_tools.completed(events))
+            and (is_image or (paper_tools.completed(events, execution=True) if is_execution else paper_tools.completed(events)))
             and events[-1].get("type") == "scientisttwo.structured_output_codec"
             and events[-1].get("origin") == "local_backend"
             and events[-1].get("validated_payload_sha256")
             == digest(canonical(response["payload"])),
             "invalid tool evidence or response binding",
         )
+        if is_execution:
+            from .agent_execution import verify_execution
+            verify_execution(store, key, request, response["payload"])
+            require(key.startswith("execution/"), "wrong experiment role key")
+            executions.add(key.removeprefix("execution/"))
         codec = events[-1]
         if is_image:
             require(codec["wire_output_sha256"] == digest(canonical(response["payload"])),
@@ -89,6 +96,11 @@ def _verify_tool_calls(store, config):
         require(bindings[binding] > 0, "missing matching dispatch receipt")
         bindings[binding] -= 1
         count += 1
+    if store.get("paper/protocol") and store.json(store.get("paper/protocol")).get("execution") == "agent_tool":
+        expected = {row[0].removeprefix("experiment/") for row in store.db.execute(
+            "SELECT key FROM live_operations WHERE kind='experiment' AND key LIKE 'experiment/%'"
+        ) if not row[0].startswith("experiment/paper-recheck/")}
+        require(executions == expected, "missing or unexpected experiment execution tool calls")
     require(count, "missing specialist calls")
     return count
 
@@ -415,6 +427,14 @@ def _verify_search(store, config):
         inputs = request["inputs"]
         if reference_policy:
             stage = inputs["stage_contract"]
+            if protocol.get("evaluation") == "original_benchmark_grid":
+                from ..live.benchmark_grid import require_paper_grid, verify_observation
+                grid = require_paper_grid(config, verify_files=False)
+                require(stage.get("benchmark_grid_sha256") == problem.benchmark_grid_sha256
+                        and stage["declared_stage_seeds"] == list(grid.phase_seeds(phase)),
+                        "benchmark protocol was not supplied to the critic")
+                if result.status == "success":
+                    verify_observation(config, result, grid)
             local = measured.get(phase)
             guard = stage.get("guardrail_reference")
             if phase == "subset":
@@ -738,7 +758,9 @@ def _verify_full_set_change(store, config, key, incumbent, feedback):
         reference = compare_observations(config, result, _observation(store, measured["id"])) if measured else None
         gain = compare_observations(config, result, _observation(store, incumbent))
         require(
-            gain["valid"] and gain["delta"] > 0 and published_comparison(config, result, reference)["improved"],
+            gain["valid"] and gain["delta"] > 0 and published_comparison(
+                config, result, reference, synthetic=store.get("live_backend", {}).get("synthetic") is True
+            )["improved"],
             "full-set promotion without strict improvement: " + key,
         )
     return key if promote else incumbent
@@ -772,7 +794,8 @@ def _verify_ablation_reference(store, config, stage, incumbent):
             and request["inputs"].get("recommended_plans") == config.workflow.max_ablation_plans,
             "ablation plan recommendation or schema changed",
         )
-        for part, calls, runs in (("planning", 1, 0), ("execution", 2 * count + 1, count)):
+        per_control = 3 if store.json(store.get("paper/protocol")).get("execution") == "agent_tool" else 2
+        for part, calls, runs in (("planning", 1, 0), ("execution", per_control * count + 1, count)):
             key = f"{stage}/{part}"
             ref = store.get("research-admission/" + key)
             if part == "execution" and not count:
@@ -881,15 +904,27 @@ def _verify_full_set_refinements(store, config, outcome):
             sent = request["inputs"]
             require(set(sent) == {"instruction", "manuscript", "authoritative_manuscript",
                                   "review", "scholarpeer_ref"}, "unexpected meta-review input")
-            reviewed = store.json(store.get("paper/meta_integrity/" + prefix + "/meta"))
+            post_meta = protocol.get("integrity_stage") == "after_meta"
+            record = "paper/meta_submission/" if post_meta else "paper/meta_integrity/"
+            reviewed = store.json(store.get(record + prefix + "/meta"))
             require(reviewed["candidate_id"] == incumbent
                     and store.json(reviewed["manuscript_ref"]) == sent["manuscript"]
                     and reviewed["latex_ref"] == sent["authoritative_manuscript"]["latex_ref"]
                     and reviewed["pdf_ref"] == sent["authoritative_manuscript"]["pdf_ref"],
                     "meta-review does not identify the reviewed implementation")
-            aligned, _ = _agent(store, reviewed["alignment_key"])
-            require(aligned["role"] == "paper_alignment", "missing code alignment")
-            evidence = _verify_alignment_inputs(store, config, reviewed, aligned["inputs"], protocol)
+            if post_meta:
+                from .audit import _observation
+                ledger = store.json(reviewed["ledger_ref"])
+                ids = reviewed["evidence_ids"]
+                evidence = [_observation(store, name).model_dump(mode="json") for name in ids]
+                require(incumbent in ids and all(
+                    row["id"] in ledger["observations"] and canonical(row) == canonical(
+                        store.json(ledger["observations"][row["id"]]["observation_ref"]))
+                    for row in evidence), "meta-review evidence differs from the original observations")
+            else:
+                aligned, _ = _agent(store, reviewed["alignment_key"])
+                require(aligned["role"] == "paper_alignment", "missing code alignment")
+                evidence = _verify_alignment_inputs(store, config, reviewed, aligned["inputs"], protocol)
         else:
             evidence = request["inputs"]["evidence"]
         if verdict["decision"] == "Accept" or method == config.meta_refinements:
@@ -908,7 +943,7 @@ def _verify_full_set_refinements(store, config, outcome):
     )}
     require(actual == changes, "unexpected full-set engineering trial")
     if outcome == "development_improvement":
-        require(store.get("live_frozen")["best"]["id"] == incumbent, "wrong full-set incumbent frozen")
+        require((store.get("paper/result") or store.get("live_frozen"))["best"]["id"] == incumbent, "wrong full-set incumbent")
     return len(changes)
 
 
@@ -942,6 +977,15 @@ def verify_paper(store, config):
         and protocol["scholarpeer"]["review_cutoff"] == problem.review_cutoff,
         "protocol or model changed",
     )
+    if "research/agent_execution.py" in config.implementation:
+        require(protocol.get("execution") == ("synthetic" if synthetic else "agent_tool")
+                and protocol.get("integrity_stage") == "after_meta"
+                and protocol.get("posthoc_score_verification") == "separate"
+                and protocol.get("evaluation") == ("synthetic" if synthetic else "original_benchmark_grid"),
+                "altered ScientistTwo benchmark or audit protocol")
+        if not synthetic:
+            from ..live.benchmark_grid import require_paper_grid
+            require_paper_grid(config)
     successes, success_count = _verify_search(store, config)
     if synthetic:
         # The synthetic transport has no paid tool receipts, but its sealed
@@ -972,7 +1016,16 @@ def verify_paper(store, config):
     if outcome == "unsupported_contribution":
         return [report]
 
-    frozen = store.get("live_frozen")["best"]
+    if protocol.get("integrity_stage") == "after_meta":
+        completion = store.get("paper/result")
+        require(completion and not store.get("live_frozen") and not store.get("live_final")
+                and completion["bundle_ref"] == store.get("research_final_bundle")
+                and completion["reviewed_bundle_ref"] == store.json(
+                    store.get("paper/current_integrity"))["reviewed_bundle_ref"],
+                "full benchmark result does not identify both manuscript versions")
+        frozen = completion["best"]
+    else:
+        frozen = store.get("live_frozen")["best"]
     selected_id = frozen["id"]
     selected = _observation(store, selected_id)
     record = store.json(store.get("paper/baseline"))
@@ -989,6 +1042,9 @@ def verify_paper(store, config):
         and canonical(selected) == canonical(frozen["result"]),
         "full-set comparison changed",
     )
+    if protocol.get("evaluation") == "original_benchmark_grid":
+        from ..live.benchmark_grid import require_paper_grid, verify_observation
+        verify_observation(config, selected, require_paper_grid(config, verify_files=False))
     integrity = store.json(store.get("paper/current_integrity"))
     bundle = store.json(store.get("research_manuscript_bundle"))
     if protocol.get("submission") == "reviewed_manuscript":
@@ -1173,7 +1229,21 @@ def verify_paper(store, config):
         "submission changed",
     )
     from . import score_replay
-    if protocol.get("score_replay") == score_replay.POLICY:
+    if protocol.get("posthoc_score_verification") == "separate":
+        receipt = store.get("paper/score_replay")
+        completion = store.get("paper/posthoc-complete")
+        status = store.get("paper/posthoc-status", "not_run")
+        if receipt:
+            report["verified_score_replays"] = score_replay.verify(store, config, integrity)
+            require(status in {"running", "failed", "pass"} and completion in (None, receipt)
+                    and (status != "pass" or completion == receipt),
+                    "Missing post-hoc completion or changed receipt")
+        else:
+            require(not completion and status in {"not_run", "running", "failed"},
+                    "Missing post-hoc score verification")
+            report["verified_score_replays"] = 0
+        report["posthoc_score_verification"] = status
+    elif protocol.get("score_replay") == score_replay.POLICY:
         report["verified_score_replays"] = score_replay.verify(store, config, integrity)
     elif store.get("paper/score_replay") or "score_replay" in protocol:
         raise IntegrityError("Unknown score verification policy")
@@ -1213,7 +1283,9 @@ def verify_paper(store, config):
     require(store.json(review["review_ref"])["score"] == review["score"], "score changed")
     report.update(
         gain_percent=gain,
-        gain_source="legacy_table_readings" if legacy else "measured_development_vs_published",
+        gain_source=("legacy_table_readings" if legacy else
+                     "benchmark_grid_vs_published" if protocol.get("evaluation") == "original_benchmark_grid"
+                     else "synthetic" if synthetic else "measured_development_vs_published"),
         internal_score=review["score"],
         verified_reviews=verify_reviews(store, config),
         pdf_sha256=Path(integrity["pdf_ref"]).stem,

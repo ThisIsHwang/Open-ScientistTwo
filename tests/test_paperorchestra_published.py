@@ -218,7 +218,7 @@ def test_full_guardrails_preserve_the_publication_through_writing_and_audit(tmp_
     try:
         result = controller.run()
         assert result["outcome"] == "development_improvement", result
-        selected = store.get("live_frozen")["best"]["result"]
+        selected = store.get("paper/result")["best"]["result"]
         proof = store.json(store.get("paper/current_integrity"))
         ledger = store.json(proof["ledger_ref"])
         target = ledger["entries"][PUBLISHED_TARGET]

@@ -325,6 +325,7 @@ def test_selector_and_audit_share_the_original_guardrail_reference(tmp_path, mon
     baseline = observation("baseline/full", 1.0, 10.0)
     candidate = observation("A", 0.9, 11.0)
     best = observation("B", 0.8, 8.0)
+    store.set("live_backend", {"synthetic": True})
     controller.baselines["full"] = baseline
     trials = [
         {"id": v.id, "decision": {"decision": "Good"}, "result": v.model_dump()}

@@ -36,16 +36,19 @@ writes an ICLR 2025 manuscript and conducts review, rebuttal and revision.
 A search without a qualifying candidate ends before drafting.
 
 - [Codex max](docs/scientisttwo.md#codex-workspace) supplies the research agents.
-  Coding roles work through a scoped tool harness. The controller runs experiments
-  in containers and keeps protected evaluation data out of prompts.
+  Coding agents submit code and call `run_experiment` in a scoped execution turn.
+  An isolated worker runs that exact candidate and returns measurements and logs.
+  Only the trusted scorer sees benchmark answers.
+- [Original benchmark grids](docs/benchmark-grid.md) define the screening subset
+  and every full-set condition used to compare a method with the publication.
 - [OpenAlex and Semantic Scholar](docs/scholarpeer.md#openalex-and-semantic-scholar)
   are the default discovery services. Each seed novelty check uses two papers.
 - [PaperOrchestra](docs/paperorchestra.md) generates the outline and then runs
   literature retrieval and synthesis alongside figure generation. The section
   writer waits for both. GPT image generation renders diagrams. An isolated
   Matplotlib worker executes statistical plotting code.
-- [Score verification](docs/scientisttwo.md#score-verification-after-freeze) reruns
-  reported development results after the last review and before protected grading.
+- [Post-hoc score verification](docs/scientisttwo.md#post-hoc-score-verification)
+  reproduces reported measurements independently after the research cycle.
 - [ScholarPeer](docs/scholarpeer.md) provides the review prompts. An optional
   [external evaluation](docs/stanford.md) requires separate upload authorization.
 - The [2026 H100 shortlist](docs/h100-2026.ko.md) supplies ten additional
@@ -110,7 +113,9 @@ through `--runtime podman`; the release verification scope is recorded separatel
 - `report.md` and `summary.json`: convenient summaries; the sealed artifact
   references remain the evidence of record.
 
-The controller separates adaptive development from protected final evaluation.
+ScientistTwo delivers the manuscript and benchmark measurements after meta-review
+and final reference and method checks. The separate pilot workflows retain their
+own protected final evaluations.
 An internal review decision is a workflow result, not external peer review or
 publication acceptance. Scripted review scores measure neither writing quality
 nor scientific merit.

@@ -1,9 +1,50 @@
 """ScientistTwo §4.2 I1: reproduce reported measurements after manuscript freeze."""
 
+import math
+import re
+
 from ..live.evaluation import metric_specs, observation_metrics
 from ..store import IntegrityError, canonical, digest
 
 POLICY = "frozen-manuscript-v1"
+
+
+def _historical_score_candidates(latex, ledger):
+    """Find additional replay candidates, never proof of a claim's meaning.
+
+    Include all ambiguous matches at the precision shown in the manuscript.
+    Publication targets, seed IDs, labels and TeX dimensions are not scores.
+    """
+    from ..integrations.paperorchestra.citations import without_comments
+    from ..integrations.paperorchestra.manuscript_binding import _body, _SYNTAX
+
+    start, end = _body(latex)
+    body = _SYNTAX.sub(" ", without_comments(latex[start:end])).replace(r"\%", "%")
+    tokens = set(re.findall(
+        r"(?<![\w.])[-+]?(?:\d+\.\d+|\.\d+|\d+)(?:[eE][-+]?\d+)?%?(?!\w)", body))
+    # Group by display precision so matching is independent of the number
+    # of repeated measurements or appearances in the submitted document.
+    displayed = {}
+    for token in tokens:
+        literal = token.rstrip("%").lower()
+        value = float(literal)
+        if not math.isfinite(value):
+            continue
+        scale = 100 if token.endswith("%") else 1
+        mantissa, _, exponent = literal.partition("e")
+        decimals = len(mantissa.partition(".")[2])
+        precision = decimals - (int(exponent) if exponent and len(exponent) <= 4 else 0)
+        precision = min(15, max(-15, precision))
+        displayed.setdefault((scale, precision), set()).add(round(value, precision))
+    for key, entry in ledger["entries"].items():
+        if entry.get("kind") not in ("measured", "derived"):
+            continue
+        values = [entry["value"], *(row["value"] for row in entry.get("per_seed", ()))]
+        if any(round(value * scale, precision) in numbers
+               for (scale, precision), numbers in displayed.items()
+               for value in values
+               if precision > 0 or float(value * scale).is_integer()):
+            yield key
 
 
 def reported_observations(store, integrity):
@@ -18,8 +59,8 @@ def reported_observations(store, integrity):
     targets.update(store.json(integrity["attribution"])["measured_controls"])
     for response in manuscript["concern_responses"]:
         targets.update(response["experiment_ids"])
-    table_ids = set(manuscript["table_ids"])
-    table_ids.update(ledger["figures"][fid]["table_id"] for fid in manuscript["figure_ids"])
+    table_ids = set(manuscript.get("table_ids", ()))
+    table_ids.update(ledger["figures"][fid]["table_id"] for fid in manuscript.get("figure_ids", ()))
     pending = []
     diagnostics = {entry["artifact_ref"]: key for key, entry in ledger["entries"].items()
                    if entry.get("kind") == "diagnostic"}
@@ -29,8 +70,8 @@ def reported_observations(store, integrity):
             pending.append(diagnostics[table["diagnostic_ref"]])
         else:
             pending.extend(table["evidence_ids"])
-    # PaperOrchestra binds numeric spans in prose independently of claims and
-    # table/figure selection. Resolve them from the exact reviewed source.
+    # Resolve the exact document before considering additional history.
+    from .manuscript import SUBMISSION_FORMAT
     from ..integrations.paperorchestra.manuscript_binding import verify_bound_manifest
 
     bundle = store.json(store.get("research_manuscript_bundle"))
@@ -40,10 +81,22 @@ def reported_observations(store, integrity):
             or manifest["files"]["main.tex"]["ref"] != bundle["latex_ref"]):
         raise IntegrityError("Score replay requires the exact reviewed manuscript")
     verify_bound_manifest(store, manifest)
-    bindings = store.json(manifest["writer"]["bindings_ref"])
-    pending.extend(span["evidence_id"] for span in bindings.get("numeric_values", ())
-                   if span["location"] != "method_metadata")
-    pending.extend(k for item in manuscript["claims"] for k in item["evidence_ids"])
+    if manifest["writer"].get("submission_format") == SUBMISSION_FORMAT:
+        # All supplied local measurements are in scope, even if rounded or
+        # shown only in plots. Do not replay unrelated search trials by default.
+        submission = store.json(integrity["reviewed_submission_ref"])
+        if (submission["evidence_ids"] != integrity["evidence_ids"]
+                or submission["ledger_ref"] != integrity["ledger_ref"]):
+            raise IntegrityError("Replay material differs from the reviewed evidence")
+        targets.update(integrity["evidence_ids"])
+        targets.update(row["id"] for row in store.json(store.get("paper/baseline"))["reproduced"].values())
+        pending.extend(_historical_score_candidates(store.read(bundle["latex_ref"]).decode(), ledger))
+    else:
+        # Preserve the exact replay policy of archived, indexed manuscripts.
+        bindings = store.json(manifest["writer"]["bindings_ref"])
+        pending.extend(span["evidence_id"] for span in bindings.get("numeric_values", ())
+                       if span["location"] != "method_metadata")
+        pending.extend(k for item in manuscript["claims"] for k in item["evidence_ids"])
     by_ref = {v["observation_ref"]: k for k, v in ledger["observations"].items()}
     visited = set()
     while pending:
@@ -60,8 +113,35 @@ def reported_observations(store, integrity):
     return sorted(targets.intersection(integrity["observed"]))
 
 
-def matches(config, original, replay):
-    """Check the frozen executable, protocol, aggregate and corresponding seed scores."""
+def _grid_matches(config, original, replay, protocol):
+    """Reject cancelling drift even if each seed aggregate appears reproducible."""
+    from ..live.benchmark_grid import require_paper_grid, verify_observation
+
+    grid = require_paper_grid(config, verify_files=False)
+    if grid is None:
+        return False
+    seeds = grid.phase_seeds(original.phase)
+    if protocol is not None:
+        if (digest(canonical(protocol)) != original.protocol_hash or protocol["phase"] != original.phase
+                or protocol.get("benchmark_grid") != grid.protocol(original.phase, original.benchmark_grid_sha256)):
+            return False
+        seeds = protocol["seeds"]
+    for result in (original, replay):
+        if any(not isinstance(row, dict) or set(row) != {"cell", "seed", "metrics"}
+               or not isinstance(row["metrics"], dict) for row in result.metric_rows):
+            return False
+        verify_observation(config, result, grid, seeds=seeds)
+    rules = metric_specs(config)
+    for before, after in zip(original.metric_rows, replay.metric_rows, strict=True):
+        if (before["cell"] != after["cell"] or before["seed"] != after["seed"]
+                or any(abs(before["metrics"][k] - after["metrics"][k]) > rule.tolerance
+                       for k, rule in rules.items())):
+            return False
+    return True
+
+
+def matches(config, original, replay, *, protocol=None):
+    """Check the executable, protocol and every declared aggregate, seed and cell score."""
     if (
         replay.id != "paper-recheck/" + digest(canonical(original))
         or original.status != "success" or replay.status != "success"
@@ -72,6 +152,13 @@ def matches(config, original, replay):
         or replay.protocol_hash != original.protocol_hash
     ):
         return False
+    if (original.benchmark_grid_sha256 or replay.benchmark_grid_sha256
+            or config.development.benchmark_grid):
+        try:
+            if not _grid_matches(config, original, replay, protocol):
+                return False
+        except (OSError, KeyError, ValueError, TypeError, OverflowError):
+            return False
     first, second = (observation_metrics(config, o) for o in (original, replay))
     for key, rule in metric_specs(config).items():
         a = original.metric_values.get(key, original.values)
@@ -104,7 +191,7 @@ def verify(store, config, integrity):
                 or proof.get("passed") is not True or original.id != name
                 or canonical(store.json(proof["original"])) != canonical(original)
                 or canonical(store.json(proof["repeat"])) != canonical(repeat)
-                or not matches(config, original, repeat)
+                or not matches(config, original, repeat, protocol=store.json(original.protocol_ref))
                 or executed_proposal(store, original) != executed_proposal(store, repeat)):
             raise IntegrityError("Score re-execution mismatch for " + name)
     return len(targets)

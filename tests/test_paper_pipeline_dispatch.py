@@ -89,7 +89,10 @@ def run_writer(tmp_path, monkeypatch, *, plans, includes, retry):
         assert len(writer.verify_writer_tool_routes(store)) == len(actions)
         audit = verify_paper(store, controller.config)[0]
         assert audit["verified_reviews"] == (2 if retry else 1)
-        assert audit["verified_score_replays"] > 0
+        assert audit["posthoc_score_verification"] == "not_run"
+        assert audit["verified_score_replays"] == 0
+        from scientisttwo.research.posthoc import verify_scores
+        assert verify_scores(controller)["verified_score_replays"] > 0
         assert not store.verify()
         count = len(actions)
         assert controller.run() == state and len(actions) == count

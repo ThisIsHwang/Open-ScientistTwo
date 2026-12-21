@@ -64,6 +64,8 @@ def preflight(spec):
     if not isinstance(spec, WorkspaceSpec):
         return native_preflight(spec)
     errors = []
+    if not spec.evaluator_dir or not spec.evaluator_command or not spec.grader_image:
+        errors.append("Native final grading requires a complete evaluator")
     if spec.implementation != workspace_identity():
         errors.append("Workspace evaluator integration changed; freeze a fresh task")
     for kind in ("public", "private", "candidate", "evaluator"):

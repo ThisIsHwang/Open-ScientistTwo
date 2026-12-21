@@ -27,10 +27,7 @@ def _fixture(tmp_path, monkeypatch, *, available=0, failure=None):
             return response(results=[] if sparse and not available else [OA])
         if host == "api.semanticscholar.org":
             return response(data=[] if sparse else [S2])
-        if host == "export.arxiv.org":
-            return HTTPResponse(200, b'<feed xmlns="http://www.w3.org/2005/Atom"/>')
-        assert host == "api.crossref.org"
-        return response(message={"items": []})
+        pytest.fail("Unexpected seed novelty index: " + host)
 
     controller.literature_transport = transport
     respond = controller.backend.responder
@@ -62,7 +59,7 @@ def test_sparse_lookup_accepts_a_new_query_only_after_two_references(tmp_path, m
         assert not store.get("novelty/seed/0/0/novelty")
         assert store.get("novelty/seed/0/1/novelty")
         assert store.get("research-admission/seed/0/1/regenerate")
-        assert len(set(requests)) == len(requests) == 6
+        assert len(set(requests)) == len(requests) == 4
         assert verify_paper(store, controller.config)
         with closing(audit._ReplayStore(tmp_path / "audit", store)) as replay:
             assert audit._literature(store, replay)
@@ -85,4 +82,4 @@ def test_unavailable_or_legacy_search_does_not_regenerate(tmp_path, monkeypatch,
             assert state["outcome"] == "paper_evidence_incomplete", state
             assert not store.get("paper/rejected/seed/0/0")
             assert roles == ["limitations", "verify_limitations", "initial_idea"]
-            assert len(requests) == 4
+            assert len(requests) == 2

@@ -176,8 +176,20 @@ def paper_config(tmp_path):
 
 
 def test_paper_run_and_resume_present_identical_nested_adapter_settings(tmp_path, monkeypatch):
-    config = paper_config(tmp_path)
-    config.development.settings = {"z": {"two": 2, "one": 1}, "a": ["z", "a"]}
+    from scientisttwo.benchmarks.files import file_hash
+    from scientisttwo.live.benchmark_grid import analysis_sha256
+    from scientisttwo.store import canonical
+    from test_benchmark_grid import grid_config
+
+    config = grid_config(tmp_path)
+    config.development.settings.update({"z": {"two": 2, "one": 1}, "a": ["z", "a"]})
+    # Pin the actual nested settings in the original benchmark's analysis declaration.
+    grid = config.development.benchmark_grid
+    benchmark = config.native.public_dir.parent / grid.directory / "benchmark.json"
+    declaration = json.loads(benchmark.read_bytes())
+    declaration["analysis_sha256"] = analysis_sha256(config.development)
+    benchmark.write_bytes(canonical(declaration))
+    grid.manifest_sha256 = config.workflow.paper.benchmark_grid_sha256 = file_hash(benchmark)
     manifest, output = tmp_path / "paper.json", tmp_path / "paper-run"
     manifest.write_text(config.model_dump_json())
     presented = []
