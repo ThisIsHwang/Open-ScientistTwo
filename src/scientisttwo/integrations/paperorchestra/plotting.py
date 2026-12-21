@@ -1,4 +1,8 @@
-"""PaperOrchestra plotting bridge. Only the isolated worker executes generated Python."""
+"""PaperOrchestra plotting bridge. Only the isolated worker executes generated Python.
+
+Figure prompt construction adapts PaperOrchestra utils/paper_banana_utils.py
+(Copyright 2026 Google LLC, Apache-2.0) to the controller's text and image transport.
+"""
 from __future__ import annotations
 
 import ast
@@ -94,6 +98,11 @@ def prompts(root):
     }
 
 
+# The pinned outline prompt specifies the same ratios for plots and diagrams.
+_ASPECT_RATIOS = ("1:1", "1:4", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4",
+                  "9:16", "16:9", "21:9")
+
+
 def plans_for(outline, *, required=True):
     # The outline prompt requests an array. The pinned PlottingAgent and
     # SectionWritingAgent both support a paper with no essential figures.
@@ -108,7 +117,7 @@ def plans_for(outline, *, required=True):
                 or plan["figure_id"].casefold() in identifiers
                 or plan.get("plot_type") not in ("diagram", "plot")
                 or plan.get("data_source") not in ("both", "idea.md", "experimental_log.md")
-                or not isinstance(plan.get("aspect_ratio", "16:9"), str)
+                or plan.get("aspect_ratio", "16:9") not in _ASPECT_RATIOS
                 or not all(isinstance(plan.get(k), str) and plan[k].strip()
                            for k in ("title", "objective"))):
             raise WriteupFailure("Invalid or duplicate PaperOrchestra figure plan")
@@ -165,6 +174,14 @@ def verify_revision_plan(report, worklog, feedback):
             or (replacement and worklog["plotting_plan"] != plan)
             or (changed and not replacement)):
         raise IntegrityError("Plotting plan differs from the Draft Enhancer handoff")
+
+
+def _caption(text):
+    text = text.strip()
+    for prefix in ("Caption:", "**Caption:**"):
+        if text.startswith(prefix):
+            return text.replace(prefix, "").strip()
+    return text
 
 
 class Plotting:
@@ -235,32 +252,63 @@ class Plotting:
         if task_name == "diagram":
             data = data[:200]
         items = {x["id"]: x for x in data}
-        key = "top10_" + task_name + "s"
-        ids = self.call("figure_retrieval", self.prompt(task_name, "RETRIEVER")
-                        + "\nTarget\n" + description + "\n" + raw_content
-                        + "\nCandidate pool\n" + json.dumps(data, ensure_ascii=False)
-                        + "\nReturn the ten best IDs in " + key, structured=True)[key]
-        if len(ids) > 10 or len(set(ids)) != len(ids) or not set(ids) <= items.keys():
+        if len(items) != len(data):
+            raise IntegrityError("Duplicate PaperBanana candidate ID")
+        # Match the pinned PaperBanana prompts. Never pass file paths or other
+        # private pool metadata to the model along with the reference content.
+        target, source = (("Visual Intent", "Raw Data") if task_name == "plot"
+                          else ("Caption", "Methodology section"))
+        kind = task_name.capitalize()
+        sections = [self.prompt(task_name, "RETRIEVER"),
+                    f"**Target Input**\n- {target}: {description}\n- {source}: {raw_content}\n\n**Candidate Pool**"]
+        for index, item in enumerate(data, 1):
+            intent = item.get("visual_intent", item.get("caption", ""))
+            sections.append(f"Candidate {kind} {index}:\n- {kind} ID: {item['id']}\n"
+                            f"- {target}: {intent}\n- {source}: {item.get('content', '')}\n")
+        sections.append("Now, based on the Target Input and the Candidate Pool, "
+                        "select the Top 10 most relevant examples.")
+        result = self.call("figure_retrieval", "\n".join(sections), structured=True)
+        ids = result.get("top10_" + task_name + "s") if isinstance(result, dict) else None
+        if (not isinstance(ids, list) or len(ids) > 10
+                or any(type(i) not in (str, int) for i in ids)
+                or len(set(ids)) != len(ids) or not set(ids) <= items.keys()):
             raise _OutputAbort("Unknown or duplicate PaperBanana example")
         self.record["references"] = ids
         return [items[i] for i in ids]
 
     def predict_figure_content(self, task_name, raw_content, description, examples, **kwargs):
+        source, target = (("Plot Raw Data", "Visual Intent of the Desired Plot") if task_name == "plot"
+                          else ("Methodology Section", "Diagram Caption"))
+        sections = [self.prompt(task_name, "PLANNER")]
         images = []
-        for item in examples:
+        for index, item in enumerate(examples, 1):
+            content = item["content"]
+            if isinstance(content, (list, dict)):
+                content = json.dumps(content)
+            intent = item.get("visual_intent", item.get("caption", ""))
+            sections.append(f"Example {index}:\n{source}: {content}\n{target}: {intent}\n"
+                            f"Reference {task_name.capitalize()}: ")
             base = self.references / "data" / "PaperBananaBench" / task_name
-            f = base / item["path_to_gt_image"]
-            if (not f.resolve().is_relative_to(base.resolve()) or f.is_symlink()
-                    or f.suffix.lower() not in {".png", ".jpg", ".jpeg"} or not f.is_file()
-                    or f.stat().st_size > diagram.MAX_IMAGE):
+            relative = Path(item["path_to_gt_image"])
+            f = base / relative
+            if (relative.is_absolute() or ".." in relative.parts
+                    or not f.resolve().is_relative_to(base.resolve()) or f.is_symlink()
+                    or f.suffix.lower() not in {".png", ".jpg", ".jpeg"}):
                 raise _Abort("Invalid reference image")
-            target = self.runtime.output / "media" / (file_digest(f) + f.suffix.lower())
-            self._stage_media(target, f.read_bytes())
-            images.append(target)
-        return self.call("figure_plan", self.prompt(task_name, "PLANNER") + "\nReference examples\n"
-                         + json.dumps(examples, ensure_ascii=False) + "\nTarget\n" + raw_content
-                         + "\n" + description + "\nUse only recorded evidence. Never invent values.",
-                         images=images)
+            if not f.exists():
+                # Upstream retains the textual example when its optional raster is absent.
+                continue
+            if not f.is_file() or f.stat().st_size > diagram.MAX_IMAGE:
+                raise _Abort("Invalid reference image")
+            path = self.runtime.output / "media" / (file_digest(f) + f.suffix.lower())
+            self._stage_media(path, f.read_bytes())
+            images.append(path)
+        sections.append(f"Now, based on the following {source.lower()} and {target.lower()}, "
+                        "provide a detailed description for the figure to be generated.\n"
+                        f"{source}: {raw_content}\n{target}: {description}\n"
+                        "Detailed description of the target figure to be generated"
+                        + (" (do not include figure titles)" if task_name == "diagram" else "") + ":")
+        return self.call("figure_plan", "\n".join(sections), images=images)
 
     def style_figure_content(self, task_name, raw_content, description, figure_desc, **kwargs):
         guide = ""
@@ -269,19 +317,23 @@ class Plotting:
             if f.is_file():
                 guide = f.read_text()
         self.record["style_guide_sha256"] = digest(guide.encode()) if guide else None
-        return self.call("figure_style", self.prompt(task_name, "STYLIST") + "\n" + guide
-                         + "\n" + description + "\n" + raw_content + "\n" + figure_desc)
+        source, target = (("Raw Data", "Visual Intent of the Desired Plot") if task_name == "plot"
+                          else ("Methodology Section", "Diagram Caption"))
+        return self.call("figure_style", self.prompt(task_name, "STYLIST")
+                         + f"\nDetailed Description: {figure_desc}\nStyle Guidelines: {guide}\n"
+                         f"{source}: {raw_content}\n{target}: {description}\nYour Output:")
 
     def generate_figure_visuals(self, task_name, figure_description, aspect_ratio, **kwargs):
         # The upstream visualizer passes aspect_ratio to the image service.
         # Matplotlib uses the styled plot description's layout instead.
         prompt = self.prompt(task_name, "VISUALIZER")
         if task_name == "plot":
-            prompt += ("\nUse Python Matplotlib to generate a statistical plot based on the "
-                       "following detailed description: " + figure_description +
-                       "\nReturn only Python code. No show, savefig, shell, network or file access.")
+            prompt += ("\nUse python matplotlib to generate a statistical plot based on the following "
+                       f"detailed description: {figure_description}\n Only provide the code without any explanations. Code:")
         else:
-            prompt += "\n" + figure_description + "\nAspect ratio " + aspect_ratio + ". Omit figure titles."
+            prompt += (f"\nRender an image based on the following detailed description: {figure_description}\n"
+                       " Note that do not include figure titles in the image. Diagram: "
+                       f"Aspect ratio {aspect_ratio}, 1k resolution.")
         info = {"kind": task_name, "description_sha256": digest(prompt.encode())}
         if task_name == "plot":
             code = self.call("plot_code", prompt)
@@ -330,12 +382,17 @@ class Plotting:
     def critique_and_revise_figure(self, task_name, raw_content, description,
                                    figure_desc, base64_image, **kwargs):
         try:
-            answer = self.call("figure_critic", self.prompt(task_name, "CRITIC") + "\n"
-                               + raw_content + "\n" + description + "\n" + figure_desc
-                               + ("\nThe plot failed. Revise the description." if not base64_image else "")
-                               + "\nReturn JSON with critic_suggestions and revised_description. "
-                               "Use 'No changes needed.' for approval.", structured=True,
-                               images=self.media(base64_image))
+            source, target = (("Raw Data", "Visual Intent") if task_name == "plot"
+                              else ("Methodology Section", "Figure Caption"))
+            prompt = self.prompt(task_name, "CRITIC") + f"\nTarget {task_name.capitalize()} for Critique:"
+            if not base64_image:
+                prompt += ("\n[SYSTEM NOTICE] The plot image could not be generated based on the "
+                           "current description (likely due to invalid code). Please check the "
+                           "description for errors (e.g., syntax issues, missing data) and provide "
+                           "a revised version.")
+            prompt += (f"\nDetailed Description: {figure_desc}\n{source}: {raw_content}\n"
+                       f"{target}: {description}\nYour Output:")
+            answer = self.call("figure_critic", prompt, structured=True, images=self.media(base64_image))
             suggestions = answer["critic_suggestions"].strip()
             revision = answer["revised_description"].strip()
             if not suggestions or not revision:
@@ -350,10 +407,25 @@ class Plotting:
                                 figure_desc, base64_image, **kwargs):
         if not base64_image:
             raise _Abort("The planned figure could not be rendered")
-        return self.call("figure_caption", "Write only a concise plain-text academic caption. "
-                         "No figure number or title. Verify against the evidence and actual image.\n"
-                         + raw_content + "\n" + description + "\n" + figure_desc,
-                         images=self.media(base64_image))
+        prompt = f"""
+    ## INPUT DATA
+    -   Task Type: {task_name}
+    -   Contextual Section: {raw_content}
+    -   Overall Figure Intent: {description}
+    -   Detailed Figure Description: {figure_desc}
+
+    Please provide the final caption for this figure based on the system instructions.
+    Requirements:
+    - The caption should be concise and informative, and can be directly used as a caption for academic papers.
+    - The caption MUST NOT contain a "Figure X:" or "Caption X:" prefix, as the latex template will add it automatically.
+    - The caption MUST NOT contain any markdown formatting (like bold, italics, etc), it should be plain text.
+
+    Respond with the plain text caption only.
+    """
+        caption = _caption(self.call("figure_caption", prompt, images=self.media(base64_image)))
+        if not caption:
+            raise _OutputAbort("Missing figure caption")
+        return caption
 
     def __call__(self, runtime, materials, writeup, outline):
         source = self.previous if self.previous is not None else json.loads(outline.read_bytes())
@@ -566,7 +638,7 @@ def _restore_plots(runtime, materials, writeup, outline, ref):
         # Historical sequential artifacts have no explicit caption index.
         caption = by_index.pop(item.get("caption_call", ordered["index"]), None)
         if (not caption or item["name"] != plan["figure_id"] + ".png" or item["figure_id"] != plan["figure_id"]
-                or item["caption"] != caption["raw_response"].strip()
+                or item["caption"] != _caption(caption["raw_response"])
                 or [m["sha256"] for m in caption["media"]] != [item["sha256"]]):
             raise IntegrityError("Figure differs from its captioned artifact")
         raw = (media / (item["sha256"] + ".png")).read_bytes()
