@@ -403,7 +403,7 @@ def _selection(store, config, adapter):
     compare = getattr(adapter, "compare", None)
     compare = (
         compare
-        if callable(compare)
+        if callable(compare) and not getattr(config.workflow, "paper", None)
         else lambda a, b: compare_observations(config.development, a, b)
     )
     chosen_observation = _observation(store, chosen["result"]["id"])

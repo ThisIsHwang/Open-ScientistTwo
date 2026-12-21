@@ -33,7 +33,10 @@ def metric_specs(config: DevelopmentSpec | LiveSpec) -> dict[str, MetricSpec]:
 def _number(value) -> float:
     if isinstance(value, bool) or not isinstance(value, Real):
         raise ValueError("Evaluator metrics must be numeric, not strings or booleans")
-    value = float(value)
+    try:
+        value = float(value)
+    except OverflowError as error:
+        raise ValueError("Evaluator metric exceeds numeric range") from error
     if not math.isfinite(value):
         raise ValueError("Evaluator returned a nonfinite metric")
     return value
