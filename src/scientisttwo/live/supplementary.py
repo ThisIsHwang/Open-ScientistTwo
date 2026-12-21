@@ -6,6 +6,7 @@ attempt the exact request, not evidence that the concern has been resolved.
 """
 
 from hashlib import sha256
+from itertools import batched
 import json
 from typing import Annotated, Literal
 
@@ -25,6 +26,7 @@ ConcernIdentifier = Annotated[
                            pattern=r"^(?:[A-Za-z0-9_-]+|[A-Za-z0-9][A-Za-z0-9_.-]{0,95})$")
 ]
 Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+MAX_DISPOSITION_IDS = 32
 
 
 class Concern(Record):
@@ -117,7 +119,7 @@ class ReviewerExperiment(MultiFileSupplementaryPlan):
 
 
 class ConcernDisposition(Record):
-    concern_ids: list[ConcernIdentifier] = Field(min_length=1, max_length=32)
+    concern_ids: list[ConcernIdentifier] = Field(min_length=1, max_length=MAX_DISPOSITION_IDS)
     reason: Nonempty
 
     @model_validator(mode="after")
@@ -415,10 +417,10 @@ def negotiate(
 
     unaddressed = [item.model_copy(deep=True) for item in request.unaddressed_concerns]
     missing = sorted(known - (planned | refused))
-    if missing:
+    for group in batched(missing, MAX_DISPOSITION_IDS):
         unaddressed.append(
             ConcernDisposition(
-                concern_ids=missing,
+                concern_ids=list(group),
                 reason="Agent omitted a plan or explicit disposition for these concerns",
             )
         )

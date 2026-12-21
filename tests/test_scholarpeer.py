@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from datetime import date
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -12,6 +13,7 @@ from typer.testing import CliRunner
 
 from scientisttwo.backends import FixtureBackend, structured_schema
 from scientisttwo.live.output_contracts import AgentOutputError
+from scientisttwo.research import stages
 from scientisttwo.research.literature import NetworkDisabledError, HTTPResponse
 from scientisttwo.research.scholarpeer.cli import app, execute
 from scientisttwo.research.scholarpeer.evaluation import (
@@ -31,7 +33,7 @@ from scientisttwo.research.scholarpeer.prompts import (
     parameters,
 )
 from scientisttwo.research.scholarpeer.search import ScholarSearch, arxiv_entries
-from scientisttwo.research.scholarpeer.workflow import SCHEMAS
+from scientisttwo.research.scholarpeer.workflow import SCHEMAS, run_review, verify_reviews
 from scientisttwo.store import IntegrityError, Store
 from test_scientisttwo_v1 import make, transport
 
@@ -181,6 +183,78 @@ def test_standalone_dry_run_without_authorization(tmp_path, monkeypatch):
 def _vertex_job():
     # The fixture transport returns Google grounded results.
     return TASK.validate_json(EXAMPLE.read_bytes()).model_copy(update={"search_provider": "vertex_google"})
+
+
+def _sparse_transport(url, **kwargs):
+    if "related+work+offset" in url:
+        # The same paper appears on every page. The second probe has ample results.
+        return HTTPResponse(200, json.dumps({"organic": [{
+            "title": "Earlier offset study", "snippet": "Similar method.",
+            "link": "https://aclanthology.org/2024.acl-main.1/",
+        }]}).encode())
+    return transport(url, **kwargs)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_single_result_is_disclosed_to_the_reviewer_and_replays(tmp_path, monkeypatch, legacy):
+    controller, store, roles = make(tmp_path)
+    controller.literature_transport = _sparse_transport
+    respond = controller.backend.responder
+    if legacy:
+        monkeypatch.setattr(stages, "run_review", partial(run_review, legacy_novelty=True))
+
+    def scripted(role, inputs):
+        output = respond(role, inputs)
+        if role == "peer_novelty_answer" and len(inputs["search_results"]) == 1:
+            assert "2-3" in inputs["published_prompt"]["user"]
+            assert ("Only one eligible" in inputs["response_contract"]) is not legacy
+            if legacy:
+                output.update(no_significant_prior_art=True, novelty="high",
+                              supporting_papers=[], answer="No comparable result.")
+        if role == "peer_review":
+            assert ("Only one eligible" in inputs["published_prompt"]["user"]) is not legacy
+        return output
+
+    controller.backend.responder = scripted
+    with closing(store):
+        state = controller.run()
+        assert state["outcome"] == "development_improvement", state
+        assert roles.count("peer_novelty_answer") == 2
+        assert verify_reviews(store, controller.config) == 1
+        trace = store.json(store.get("paper/current_peer"))
+        scarce, regular = trace["qa"][:2]
+        assert len(regular["supporting_papers"]) == 2 and "search_limitation" not in regular
+        if legacy:
+            assert "search_limitation" not in scarce and not scarce["supporting_papers"]
+        else:
+            assert scarce["novelty"] == "medium" and not scarce["no_significant_prior_art"]
+            source, = scarce["supporting_papers"]
+            assert source["source_id"] == source["id"] and source["title"] == "Earlier offset study"
+            assert "Only one eligible" in scarce["search_limitation"]
+
+
+@pytest.mark.parametrize("fault", ["fake", "duplicate", "omitted", "singleton_with_many"])
+def test_one_citation_exception_is_strictly_scoped(tmp_path, fault):
+    original, fixture, _ = make(tmp_path)
+    respond = original.backend.responder
+
+    def corrupt(role, inputs):
+        output = respond(role, inputs)
+        if role == "peer_novelty_answer":
+            papers = output["supporting_papers"]
+            if fault == "fake":
+                papers[0]["source_id"] = "not-retrieved"
+            elif fault == "duplicate":
+                papers.append(papers[0])
+            elif fault == "omitted":
+                papers.clear()
+            else:
+                del papers[1:]
+        return output
+
+    original.backend.responder = corrupt
+    with closing(fixture), closing(Store(tmp_path / "bad")) as store, pytest.raises(AgentOutputError):
+        execute(store, _vertex_job(), original.backend, allow_network=True, transport=_sparse_transport)
 
 
 def test_standalone_replay_and_per_claim_counts(tmp_path):
