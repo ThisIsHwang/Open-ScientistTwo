@@ -31,6 +31,7 @@ class MockCLI:
         self.events = [ERROR, COMPLETED]
         self.failures = 1
         self.code = 0
+        self.stderr = ""
         self.failed_output = None
         self.options = {}
         self.output = {"answer": "paid-once"}
@@ -52,7 +53,7 @@ class MockCLI:
                     for tool in ("read_file", "stage_artifact")
                 ]
             path.write_bytes(canonical(output))
-        return ProcessResult(self.code, "\n".join(map(json.dumps, events)), "", 0.05, **self.options)
+        return ProcessResult(self.code, "\n".join(map(json.dumps, events)), self.stderr, 0.05, **self.options)
 
 
 @pytest.fixture
@@ -414,3 +415,68 @@ def test_recovery_never_granted_to_other_transports(campaign):
     controller = ResearchController(c.store, c.config, SimpleNamespace(context=dict), synthetic,
                                     None, literature_transport=object())
     assert controller.paper_attempts is None
+
+
+def response_turn(campaign, stderr, *, error=None, answer=None):
+    cli = campaign.cli
+    cli.failed_output = json.dumps(answer or {"answer": "discarded"})
+    cli.events = [
+        {"type": "thread.started"}, {"type": "turn.started"},
+        error or {"type": "error", "message": "Reconnecting... 1/5"},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": cli.failed_output}},
+        COMPLETED,
+    ]
+    cli.stderr = stderr
+
+
+@pytest.mark.parametrize("stderr", ["logging started", "retry in 429 milliseconds", ""])
+def test_completed_reconnect_never_reuses_a_discarded_answer(campaign, stderr):
+    c = campaign
+    error = {"type": "error", "message": "Reconnecting... 1/5"}
+    if not stderr:
+        error["item"] = None
+    response_turn(c, stderr, error=error)
+    assert c.run().answer == "paid-once"
+    assert len(c.cli.calls) == 2 and len(set(c.cli.calls)) == 1
+    assert c.run().answer == "paid-once" and len(c.cli.calls) == 2
+    first, last = c.budget.summary()
+    assert [first["tokens"], last["tokens"]] == [12, 12]
+    identifier = c.store.json(first["result_ref"])["dispatch_id"]
+    folder = c.store.root / "model-ledger/claims" / identifier
+    d = json.loads((folder / "dispatch.json").read_bytes())
+    info = d["cli_diagnostics"]
+    assert info["paper_transient"]["notice_count"] == info["failed_event_counts"]["reconnect"] == 1
+    assert info["discarded_response"]["matches_message"]
+    assert json.loads((folder / "response.json").read_bytes())["response"] is None
+    assert "Reconnecting" not in json.dumps(d)
+    live_pilot.paper_dispatches(c.store, c.config, completed=True)
+    info["failed_event_counts"]["reconnect"] += 1
+    with pytest.raises(IntegrityError, match="completed transport notice"):
+        codex_retry._retryable(d, json.loads((folder / "response.json").read_bytes())["process"],
+                               {"role": "verify_limitations", "inputs": {}})
+
+
+@pytest.mark.parametrize("stderr,reason", [
+    ("login required", "stderr_denial"), ("logging started HTTP 429", "stderr_denial"),
+    ("Access rejected", "stderr_denial"), ("logging in", "stderr_denial"), ("logging started, refused", "stderr_denial"),
+    ("", "response_schema"),
+])
+def test_failed_turn_explains_why_it_was_not_retried(campaign, stderr, reason):
+    c = campaign
+    secret = "PRIVATE-EVENT"
+    response_turn(c, stderr + " " + secret, answer={"wrong": secret})
+    with pytest.raises(BackendError, match=reason) as error:
+        c.run()
+    assert "capture" not in str(error.value)
+    assert len(c.cli.calls) == 1
+    folder, = (c.store.root / "model-ledger/claims").iterdir()
+    dispatch = (folder / "dispatch.json").read_text()
+    assert json.loads(dispatch)["cli_diagnostics"]["transient_blocked"] == reason
+    assert secret not in dispatch + (folder / "response.json").read_text() + str(error.value)
+
+
+def test_transport_notice_does_not_waive_required_workspace_receipts(campaign):
+    response_turn(campaign, "logging started")
+    with pytest.raises(BackendError, match="stderr_denial"):
+        campaign.run(role="paper_alignment")
+    assert len(campaign.cli.calls) == 1

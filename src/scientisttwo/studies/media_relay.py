@@ -742,15 +742,39 @@ class LocalService:
                         except (OSError, ValueError, TypeError):
                             event_error = "Missing or invalid ScientistTwo tool receipt"
                     if event_error:
-                        if (self.paper_harness and not self.synthetic and not runner_error and event_error == FAILED_EVENT
-                                and usage_status == "known" and not output_path.is_symlink()
-                                and result["limit_exceeded"] is None):
+                        if self.paper_harness and not self.synthetic and event_error == FAILED_EVENT:
                             from ..research.codex_retry import transient_event
-                            marker = transient_event(raw, result["stderr"], tools=use_tools, output=output,
-                                                     directory=directory, schema=request["schema"],
-                                                     execution=execution, delivered=delivered)
+
+                            cli_diagnostics["failed_event_counts"] = timeout_error_counts(raw.stdout)
+                            message = cli_diagnostics["agent_messages"]
+                            data = output.strip().encode() if output else b""
+                            matches = bool(data and message["count"] == 1 and
+                                           message["records"][0].get("sha256") == sha(data))
+                            cli_diagnostics["discarded_response"] = {
+                                "present": output is not None, "bytes": len(data),
+                                "sha256": sha(data) if data else None, "matches_message": matches,
+                            }
+                            marker = None
+                            if runner_error:
+                                blocked = "experiment_runner_failure"
+                            elif usage_status != "known":
+                                blocked = "usage_unverified"
+                            elif output_path.is_symlink() or result["limit_exceeded"] is not None:
+                                blocked = "unsafe_response_file"
+                            else:
+                                marker, blocked = transient_event(
+                                    raw, result["stderr"], tools=use_tools, output=output,
+                                    directory=directory, schema=request["schema"], execution=execution,
+                                    delivered=delivered, response_only=matches and not (
+                                        use_tools or use_diagram or execution or wave is not None),
+                                )
                             if marker:
                                 cli_diagnostics["paper_transient"] = marker
+                            else:
+                                cli_diagnostics["transient_blocked"] = blocked
+                                result["stderr"] = json.dumps({
+                                    **strict_json_loads(result["stderr"]), "transient_blocked": blocked,
+                                }, sort_keys=True)
                         result.update(code=125, limit_exceeded=event_error)
                         output = None
                 if usage_status == "unknown" and "paper_timeout" not in cli_diagnostics:
@@ -761,7 +785,8 @@ class LocalService:
         if completed >= min(request["deadline"] + runner_wait, campaign_end):
             result.update(code=124, timed_out=True)
             if cli_diagnostics:
-                cli_diagnostics.pop("paper_transient", None)
+                if cli_diagnostics.pop("paper_transient", None):
+                    cli_diagnostics["transient_blocked"] = "deadline"
         response = response_envelope(request, result, output)
         if len(canonical(response)) > RESPONSE_LIMIT:
             result.update(code=125, stdout="", limit_exceeded=RESPONSE_OVERFLOW)

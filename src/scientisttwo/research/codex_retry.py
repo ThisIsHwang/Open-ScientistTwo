@@ -19,7 +19,7 @@ MAX_RETRIES = 3
 # The ordinary classifier intentionally emits only broad categories. Explicit
 # refusals must win even when a network error appears in the same event stream.
 _DENIED = re.compile(
-    r"authenticat|authori[sz]ation|unauthori[sz]ed|forbidden|permission|access.denied|sign.in|log.in|"
+    r"authenticat|authori[sz]ation|unauthori[sz]ed|forbidden|permission|access.(?:denied|rejected)|sign.in|log.in|\b(?:login|signin)\b|"
     r"api.key|quota|usage.limit|rate.limit|billing|credits?|capacity.limit|limit.reached|"
     r"policy|safety|refus|content.filter|moderat|guardrail|disallowed|not.allowed|"
     r"validat|invalid|schema|sandbox|tool.denied|configuration|unsupported|"
@@ -44,45 +44,73 @@ def enabled(store, config):
     )
 
 
-def transient_event(raw, diagnostic, *, tools, output, directory, schema, execution=False, delivered=None):
-    """Classify before redaction. Never persist free text from a failed CLI.
+def _transport_stderr(stderr):
+    """Remove only non-status log metadata for a confirmed reconnect notice."""
+    text = "\n".join(_LOG_PREFIX.sub("", line) for line in stderr.splitlines())
+    text = re.sub(r"\blogging\b(?![ _-]+in\b)", "", text, flags=re.I)
+    return re.sub(r"\bretry in [0-9]+ (?:ms|milliseconds?)\b", "", text, flags=re.I)
 
-    A successful CLI with a top-level error can still report one completed
-    turn. Discard its answer. Inspect even events *after* the first error for
-    forbidden activity, since the normal relay rejects the stream immediately.
-    """
+
+def transient_event(raw, diagnostic, *, tools, output, directory, schema, execution=False,
+                    delivered=None, response_only=False):
+    """Classify before redaction. Return a marker or a fixed, non-sensitive stop reason."""
     diagnostic = strict_json_loads(diagnostic)
-    if (not set(diagnostic["diagnostic_categories"]) <= {"network", "unknown"}
-            or _DENIED.search(raw.stderr)):
-        return None
+    if not set(diagnostic["diagnostic_categories"]) <= {"network", "unknown"}:
+        return None, "classified_failure"
     clean = []
+    notices = response_only and not tools and not execution and not diagnostic["event_error_codes"]
+    errors, null_item = 0, False
     for line in jsonl_lines(raw.stdout):
         event = strict_json_loads(line)
         kind, item = event["type"], event.get("item", {})
         if kind == "error" or (isinstance(item, dict) and item.get("type") == "error"):
             if _DENIED.search(str(event)):
-                return None
+                return None, "error_event_denial"
         if kind == "error":
+            errors += 1
             if "item" in event:
-                return None
+                if item is not None:
+                    return None, "unexpected_error_item"
+                null_item = True
+            if (set(event) - {"type", "message", "item"} or not isinstance(event.get("message"), str)
+                    or not _NOTICE.fullmatch(event["message"])):
+                notices = False
             continue
         clean.append(line)
+    if not errors:
+        return None, "no_recoverable_event"
+    stderr_match = _DENIED.search(raw.stderr)
+    narrow = bool(stderr_match or null_item)
+    if narrow and (not notices or _DENIED.search(_transport_stderr(raw.stderr))):
+        return None, "stderr_denial" if stderr_match else "unexpected_error_item"
     safe, problem = relay.safe_events("\n".join(clean), paper_tools_enabled=tools, execution=execution)
     if problem or relay.usage_tokens(safe) is None:
-        return None
-    # An error event must not hide a malformed structured answer or a forged
-    # tool submission. No answer from a failed stream is ever delivered.
+        return None, "unsafe_event_stream"
+    if narrow:
+        # Never widen eligibility for tools, parallel workers, partial turns or
+        # additional events. A failed result is always discarded in full.
+        events = [strict_json_loads(line) for line in jsonl_lines(safe)]
+        if ([item["type"] for item in events] !=
+                ["thread.started", "turn.started", "item.completed", "turn.completed"]
+                or events[2]["item"]["type"] != "agent_message" or not output or not output.strip()):
+            return None, "unverified_response_turn"
     if output and output.strip():
-        try:
-            if tools:
-                from .paper_tools import resolve
+        if tools:
+            from .paper_tools import resolve
+            try:
                 output, _ = resolve(directory, output, safe, execution=execution, delivered=delivered)
+            except (OSError, ValueError, TypeError, KeyError):
+                return None, "tool_receipt"
+        try:
             StructuredOutputCodec(schema).decode_json(output)
-        except (OSError, ValueError, TypeError):
-            return None
+        except (ValueError, TypeError, KeyError):
+            return None, "response_schema"
     usage = next(event["usage"] for event in map(strict_json_loads, jsonl_lines(safe))
                  if event["type"] == "turn.completed")
-    return {"kind": "completed_cli_error", "usage": usage}
+    marker = {"kind": "completed_cli_error", "usage": usage}
+    if narrow:
+        marker["notice_count"] = errors
+    return marker, None
 
 
 def _require(condition, message):
@@ -266,7 +294,7 @@ def _timeout(dispatch, process, output, request=None):
     return True
 
 
-def _retryable(dispatch, process):
+def _retryable(dispatch, process, request):
     info = dispatch.get("cli_diagnostics") or {}
     marker = info.get("paper_transient")
     if not marker:
@@ -274,8 +302,36 @@ def _retryable(dispatch, process):
     raw, log = info["original_process"], info["jsonl"]
     usage = marker["usage"]
     diagnostic = strict_json_loads(process["stderr"])
+    if "notice_count" in marker:
+        from . import diagram, paper_tools
+
+        count = marker["notice_count"]
+        counts = info.get("failed_event_counts", {})
+        records = info["agent_messages"]
+        response = info.get("discarded_response", {})
+        _require(
+            type(count) is int and count > 0 and not diagnostic["event_error_codes"]
+            and not paper_tools.enabled(request["role"], request["inputs"])
+            and not diagram.enabled(request["role"], request["inputs"])
+            and "concurrent_figures" not in dispatch
+            and not {"paper_execution", "experiment_wait_seconds", "paper_diagram",
+                     "paper_harness", "structured_response_overflow"}.intersection(info)
+            and log["event_counts"] == {"thread.started": 1, "turn.started": 1, "error": count,
+                                        "item.completed": 1, "turn.completed": 1}
+            and log["item_counts"] == {"agent_message": 1} and log["record_count"] == count + 4
+            and records["count"] == 1 and records["records"][0]["status"] == "valid_json"
+            and response.get("matches_message") is True and response.get("present") is True
+            and response.get("sha256") == records["records"][0]["sha256"]
+            and type(response.get("bytes")) is int and 0 < response["bytes"] <= relay.OUTPUT_LIMIT
+            and counts.keys() == relay.timeout_error_counts("").keys()
+            and all(type(n) is int and n >= 0 for n in counts.values())
+            and counts["unknown"] == 0 and sum(counts.values()) == count,
+            "invalid completed transport notice",
+        )
     _require(
         marker["kind"] == "completed_cli_error" and raw["code"] == 0
+        and "transient_blocked" not in info and not log["malformed_count"]
+        and log["record_count"] == log["parsed_count"]
         and not any(raw[k] or process[k] for k in ("timed_out", "stdout_truncated", "stderr_truncated"))
         and not raw["limit_exceeded"] and process["limit_exceeded"] == relay.FAILED_EVENT
         and process["code"] == 125 and not process["stdout"]
@@ -340,7 +396,8 @@ def _proof(policy, operation, request, claim, dispatch, response):
         "timeout": timeout,
         "allow_timeout_retries": dispatch["allow_timeout_retries"],
         "observed_tokens": tokens,
-        "retryable": (dispatch["allow_timeout_retries"] if timeout else known and _retryable(dispatch, process)),
+        "retryable": (dispatch["allow_timeout_retries"] if timeout else
+                      known and output is None and _retryable(dispatch, process, request)),
     }
 
 

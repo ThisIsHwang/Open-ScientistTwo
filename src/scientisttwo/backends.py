@@ -290,6 +290,13 @@ def _codex_process_failure(response):
         causes.append("Completed token usage is unknown. Automatic dispatch halted")
     elif reason == relay.FAILED_EVENT:
         causes.append("Codex reported a failed event")
+        blocker = report.get("transient_blocked")
+        if isinstance(blocker, str) and blocker in {
+            "experiment_runner_failure", "unsafe_response_file", "classified_failure",
+            "stderr_denial", "error_event_denial", "unexpected_error_item", "unsafe_event_stream",
+            "no_recoverable_event", "tool_receipt", "response_schema", "unverified_response_turn",
+        }:
+            causes.append("Automatic retry blocked by " + blocker)
     elif reason and not overflow:
         causes.append("Codex process or response validation failed")
     if not causes:

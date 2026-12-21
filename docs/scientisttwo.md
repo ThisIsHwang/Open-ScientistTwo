@@ -102,6 +102,11 @@ A response-only turn with no generated content or tool use can qualify when
 all notices match recognized reconnect, idle timeout or closed stream events.
 An arbitrary unknown error, a truncated stream, missing cancellation evidence,
 a refusal, a quota or permission error or forbidden tool use blocks recovery.
+A failed event with an accounted completion records the event counts,
+a digest of any discarded response and whether it matches the final message.
+The relay records a fixed reason in `transient_blocked` if it rejects a retry.
+Only verified response-only transport notices can resolve an ambiguous
+logging or delay message. The controller discards the failed answer.
 
 Attempts use `model/<request>/0` through `model/<request>/3` in
 `live_operations`. Each has a separate claim, dispatch and response in
