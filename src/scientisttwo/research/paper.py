@@ -23,7 +23,7 @@ from .literature import LiteratureConfig, retrieve_literature
 from .paper_tools import public_source_documents
 from .vertex import SEARCH as VERTEX_SEARCH
 from .policy import PAPER_PROFILE
-from .score_claims import ScoreLocations, review_index
+from .score_claims import OtherLocations, ScoreLocations, review_index, review_error
 
 
 class UnsupportedContribution(Exception):
@@ -53,8 +53,9 @@ class AlignmentFinding(Finding):
         "experimental score in the final source, including baselines, ablations, supplements, history and "
         "repeated occurrences, to the correct observation and field. Verify meaning, not just numeric equality."
     )
-    other_numbers: list[int] = Field(
+    other_numbers: list[OtherLocations] = Field(
         description="Remaining IDs, such as protocol constants, external results and derived comparisons. "
+        "Group only numbers with the same explanation. Identify the selected method's local result. "
         "Classify every ID exactly once. Unsupported local scores require correction."
     )
 
@@ -259,6 +260,8 @@ def final_writer_revision(draft, ledger, latex, report, compiled_keys, issues):
 
     citations = report["citations"]
     feedback = {"alignment": report["alignment"], "citations": citations}
+    if report.get("score_review_error"):
+        feedback["score_review_error"] = report["score_review_error"]
     if citations["corrections"]:
         repair = _citation_feedback(ledger, citations, _unknown_keys(latex, ledger, compiled_keys), issues)
         feedback.update({key: repair[key] for key in ("unknown_keys", "compiler_issues", "retrieved_alternatives")})
@@ -805,9 +808,10 @@ class PaperStages:
                 "pdf_ref": rendered["pdf_ref"],
                 "mechanical_status": checks["status"],
             }
+            report["score_review_error"] = review_error(self.store, report)
             ref = self.store.put_json(report, "paper-integrity")
             self.store.set("paper/integrity/" + stage, ref)
-            if (finding_cleared(report["alignment"]) and not citations["corrections"]
+            if (finding_cleared(report["alignment"]) and not report["score_review_error"] and not citations["corrections"]
                     and checks["status"] == "pass" and report["specification"] and rendered["pdf_ref"]):
                 self.store.set("paper/current_integrity", ref)
                 return draft

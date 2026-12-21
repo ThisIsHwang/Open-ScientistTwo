@@ -57,7 +57,7 @@ def reported_observations(store, integrity):
     ledger = store.json(integrity["ledger_ref"])
     manuscript = store.json(integrity["manuscript_ref"])
     targets = {integrity["candidate_id"]}
-    targets.update(group["observation_id"] for group in integrity.get("alignment", {}).get("score_claims", []))
+    targets.update(score_claims.subjects(integrity.get("alignment", {})))
     targets.update(store.json(integrity["attribution"])["measured_controls"])
     for response in manuscript["concern_responses"]:
         targets.update(response["experiment_ids"])
@@ -92,7 +92,8 @@ def reported_observations(store, integrity):
             raise IntegrityError("Replay material differs from the reviewed evidence")
         targets.update(integrity["evidence_ids"])
         targets.update(row["id"] for row in store.json(store.get("paper/baseline"))["reproduced"].values())
-        pending.extend(_historical_score_candidates(store.read(bundle["latex_ref"]).decode(), ledger))
+        if "score_claims" not in integrity.get("alignment", {}):
+            pending.extend(_historical_score_candidates(store.read(bundle["latex_ref"]).decode(), ledger))
     else:
         # Preserve the exact replay policy of archived, indexed manuscripts.
         bindings = store.json(manifest["writer"]["bindings_ref"])
@@ -258,6 +259,8 @@ def run(controller, frozen):
         targets = reported_observations(store, integrity)
         if integrity["candidate_id"] not in targets:
             raise IntegrityError("Missing selected full measurement")
+        if problem := score_claims.review_error(store, integrity):
+            raise IntegrityError(problem)
         observations = [_observation(store, name) for name in targets]
         checks = controller.paper_reexecute("paper/frozen", observations)
         measurements = measurement_checks(store, integrity, checks)

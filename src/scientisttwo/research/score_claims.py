@@ -2,6 +2,7 @@
 
 import math
 import re
+from typing import Literal
 
 from pydantic import Field
 
@@ -17,6 +18,15 @@ class ScoreLocations(Record):
     field: str = Field(description="aggregate, seed:<zero-based per-seed index>, or row:<zero-based metric_rows index>")
     percent: bool = Field(description="True if the displayed value is 100 times the recorded metric")
     positions: list[int] = Field(min_length=1, description="All numeric occurrence IDs for this score and unit")
+
+
+class OtherLocations(Record):
+    kind: Literal["protocol", "identifier", "external", "derived", "layout", "count"]
+    reason: str = Field(min_length=1, description="Why these occurrences are not direct local scores")
+    positions: list[int] = Field(min_length=1)
+    observation_ids: list[str] = Field(
+        description="For a local derived statistic, all input observations to replay. Otherwise empty."
+    )
 
 
 _NUMBER = re.compile(r"(?<![\w.])[-+]?(?:\d+\.\d+|\.\d+|\d+)(?:[eE][-+]?\d+)?(?:\\%)?(?!\w)")
@@ -64,6 +74,13 @@ def _matches(literal, value, percent):
             and abs(shown - expected) <= 0.5 * 10 ** max(-300, min(300, -precision)) + math.ulp(expected))
 
 
+def subjects(alignment):
+    identifiers = {group["observation_id"] for group in alignment.get("score_claims", [])}
+    for item in alignment.get("other_numbers", []):
+        identifiers.update(item["observation_ids"])
+    return identifiers
+
+
 def bind(store, integrity, measurements):
     """Use the reviewed subject and unit. Never infer identity from equal values."""
     from .manuscript import _measurement_id
@@ -78,8 +95,16 @@ def bind(store, integrity, measurements):
             raise IntegrityError("Duplicate or invalid score occurrence")
         assigned[i] = {**spans[i], **proof}
 
-    for i in alignment["other_numbers"]:
-        assign(i, {"kind": "other"})
+    if not alignment["score_claims"]:
+        raise IntegrityError("No local score identified in the reviewed source")
+    for group in alignment["other_numbers"]:
+        inputs = group["observation_ids"]
+        if (group["kind"] == "derived") != bool(inputs) or not group["reason"].strip():
+            raise IntegrityError("Missing or misplaced evidence for a non-score occurrence")
+        if any(name not in integrity["observed"] for name in inputs):
+            raise IntegrityError("Unknown input to a derived measurement")
+        for i in group["positions"]:
+            assign(i, {"kind": group["kind"], "reason": group["reason"], "observation_ids": inputs})
     for group in alignment["score_claims"]:
         subject = group["observation_id"]
         key = _measurement_id(subject, group["metric"])
@@ -92,6 +117,20 @@ def bind(store, integrity, measurements):
                        "percent": group["percent"], "check_ref": measurements[key]["check_ref"]})
             if not _matches(spans[i]["literal"], value, group["percent"]):
                 raise IntegrityError("Reported score differs from its observation " + subject)
+    if integrity.get("candidate_id") and integrity["candidate_id"] not in subjects(alignment):
+        raise IntegrityError("No local score tied to the selected method")
     if len(assigned) != len(spans):
         raise IntegrityError("Unclassified number in reviewed manuscript")
     return [assigned[i] for i in range(len(spans))]
+
+
+def review_error(store, review):
+    """Check the retained alignment evidence before spending any replay slots."""
+    ledger = store.json(review["ledger_ref"])
+    measurements = {k: {"check_ref": None} for k, entry in ledger["entries"].items()
+                    if entry["kind"] == "measured" and entry["observation_id"] in review["observed"]}
+    try:
+        bind(store, review, measurements)
+    except IntegrityError as exc:
+        return str(exc)
+    return None

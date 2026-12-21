@@ -869,10 +869,16 @@ def _verify_final_handoff(store, key, reviewed_ref):
     sent = alignment["inputs"]
     current, _ = _agent(store, integrity["alignment_key"])
     source = sent["authoritative_manuscript"]
+    from ..score_claims import review_error, review_index
+    score_issue = None
+    if "score_claims" in judgment:
+        score_issue = review_error(store, prior)
+        if prior["score_review_error"] != score_issue or sent.get("score_numbers") != review_index(latex):
+            raise IntegrityError("Prior numerical alignment differs from the submitted source")
     if (any(prior[k] != value for k, value in submission.items())
             or prior["alignment_key"] != FINAL_REVIEW + "/alignment"
             or prior["citations"] != citations or prior["alignment"] != judgment
-            or (not citations["corrections"] and finding_cleared(judgment))
+            or (not citations["corrections"] and finding_cleared(judgment) and not score_issue)
             or reference["role"] != "paper_references" or inputs["latex"] != latex
             or any(inputs[k] != v for k, v in packet.items())
             or sorted(finding["checked_keys"]) != packet["cited_keys"]

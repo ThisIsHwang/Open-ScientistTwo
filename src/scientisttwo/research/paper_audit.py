@@ -717,7 +717,9 @@ def _verify_alignment_inputs(store, config, reviewed, sent, protocol):
             "alignment evidence differs from the committed observations")
     manuscript = sent["authoritative_manuscript"]
     if "research/score_claims.py" in config.implementation:
-        from .score_claims import review_index
+        from .score_claims import review_error, review_index
+        require(reviewed.get("score_review_error") is None and not review_error(store, reviewed),
+                "alignment lost its reported measurements")
         require(sent.get("score_numbers") == review_index(manuscript["latex"]), "alignment score index changed")
     require(sent["implementation"] == implementation
             and sent.get("public_sources", {}) == paper_tools.public_source_documents(task)

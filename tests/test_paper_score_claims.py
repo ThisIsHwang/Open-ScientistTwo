@@ -28,7 +28,8 @@ def submission(tmp_path):
         ]
         audit = {"ledger_ref": store.put_json({"entries": entries}), "observed": observed,
                  "latex_ref": store.put(latex.encode(), "tex"),
-                 "alignment": {"score_claims": claims, "other_numbers": [4]}}
+                 "alignment": {"score_claims": claims, "other_numbers": [
+                     {"kind": "identifier", "reason": "section", "observation_ids": [], "positions": [4]}]}}
         yield store, audit, checks
 
 
@@ -39,7 +40,7 @@ def test_rounded_equal_numbers_are_bound_by_reviewed_subject_and_original_positi
     first, second, seed, cell, other = bind(store, audit, checks)
     assert first["check_ref"] == "proof/baseline" and second["check_ref"] == "proof/control"
     assert seed["check_ref"] == cell["check_ref"] == "proof/supplement"
-    assert other["kind"] == "other"
+    assert other["kind"] == "identifier"
     for row in (first, second, seed, cell):
         assert latex[row["start"]:row["end"]] == row["literal"]
 
@@ -52,4 +53,12 @@ def test_unbound_or_misreported_control_prevents_positive_replay(submission, edi
     store, audit, checks = submission
     audit["alignment"]["score_claims"][1].update(edit)
     with pytest.raises(IntegrityError):
+        bind(store, audit, checks)
+
+
+def test_all_numbers_cannot_be_excluded_from_replay(submission):
+    store, audit, checks = submission
+    audit["alignment"]["score_claims"] = []
+    audit["alignment"]["other_numbers"][0]["positions"] = list(range(5))
+    with pytest.raises(IntegrityError, match="No local score"):
         bind(store, audit, checks)

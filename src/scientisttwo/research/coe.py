@@ -58,6 +58,8 @@ def assess(store, verified_replays):
         elif citations.get("cited_count") and citations["cited_count"] == len(citations["verified"]):
             outcomes["reference_verification"] = _finding(citations.get("review"))
         outcomes["method_code_alignment"] = _finding(review.get("alignment"))
+        if review.get("score_review_error"):
+            outcomes["method_code_alignment"] = "fail"
         if (state == "pass" and verified_replays and score and store.get("paper/posthoc-complete") == score
                 and reports[-1] == current == result.get("integrity_ref") == store.json(score)["integrity_ref"]
                 and review["bundle_ref"] == result["bundle_ref"] == store.get("research_final_bundle")

@@ -159,3 +159,28 @@ def test_only_retained_correction_decides_the_posthoc_verdict(study):
     assert audit["result_stands"] and store.get("live_state") == state
     store.set("paper/integrity/" + FINAL_CORRECTION, None)
     assert not assess(store, audit["verified_score_replays"])["result_stands"]
+
+
+def test_source_classification_error_reaches_existing_writer_correction(study):
+    controller, store, roles = study
+    scripted = controller.backend.responder
+
+    def missing(role, inputs):
+        output = scripted(role, inputs)
+        if role == "paper_alignment" and roles.count(role) == 1:
+            output["score_claims"] = []
+        return output
+
+    controller.backend.responder = missing
+    state = controller.run()
+    assert state["outcome"] == "development_improvement", state
+    assert roles.count("paper_alignment") == 2 and not store.get("paper/score_replay")
+    first = store.json(store.get("paper/integrity/" + FINAL_REVIEW))
+    assert "No local score" in first["score_review_error"]
+    assert verify_scores(controller)["result_stands"] is True
+    receipt = store.json(store.get("paper/score_replay"))
+    assert any(c["kind"] == "measured" for c in receipt["claim_checks"])
+    receipt["claim_checks"].pop()
+    store.set("paper/score_replay", store.put_json(receipt))
+    with pytest.raises(IntegrityError, match="lost its manuscript evidence"):
+        verify_paper(store, controller.config)

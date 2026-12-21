@@ -81,6 +81,36 @@ def transport(url, **kwargs):
     return HTTPResponse(200, FEED)
 
 
+def fixture_alignment(inputs):
+    """Identify measured cells in the synthetic writer's declared table format."""
+    from scientisttwo.research.score_claims import occurrences
+
+    latex = inputs["authoritative_manuscript"]["latex"]
+    best = inputs["implementation"]["trial_id"]
+    claims, misc = [], []
+    for i, span in enumerate(occurrences(latex)):
+        prefix = latex[latex.rfind("\n", 0, span["start"]) + 1:span["start"]]
+        subject, field = None, "aggregate"
+        if prefix.startswith("Selected full measurement &"):
+            subject = best
+        elif prefix.startswith("Reproduced subset baseline &"):
+            subject = "baseline/subset"
+        elif prefix.startswith("Reproduced full baseline &"):
+            subject = "baseline/full"
+        elif row := re.match(r"\\nolinkurl\{([^}]+)\} & mse & (.*)$", prefix):
+            if not row[2]:
+                subject = row[1]
+            elif row[2].endswith(": "):
+                subject, field = row[1], "seed:" + str(row[2].count(": ") - 1)
+        if subject:
+            claims.append(dict(observation_id=subject, metric="mse", field=field, percent=False, positions=[i]))
+        elif prefix.startswith("Published target &"):
+            misc.append(dict(positions=[i], observation_ids=[], kind="external", reason="Published comparison"))
+        else:
+            misc.append(dict(positions=[i], observation_ids=[], kind="identifier", reason="Trial or seed ID"))
+    return dict(score_claims=claims, other_numbers=misc)
+
+
 def make(
     tmp_path,
     *,
@@ -195,7 +225,7 @@ def make(
         if role in ("paper_rules", "paper_alignment"):
             result = {"supported": True, "reason": "Synthetic check", "corrections": []}
             if role == "paper_alignment":
-                result.update(score_claims=[], other_numbers=[r[0] for r in inputs["score_numbers"]])
+                result.update(fixture_alignment(inputs))
             if "ablation" in inputs:
                 if reject_controls:
                     result.update(supported=False, reason="Synthetic task violation")

@@ -340,8 +340,11 @@ a link to the replay proof. The check respects display precision and verifies
 raw metric values with the task tolerances. Missing and duplicate positions
 invalidate the receipt. The classification of scientific claims still depends
 on the reviewer. The scanner cannot interpret arbitrary TeX macros or pixels.
-The replay also covers supplied measurements and conservatively includes
-historical observations matching displayed numbers.
+The reviewer gives a reason for each group of other numbers and identifies
+the inputs to local derived statistics. The existing Writer correction can
+address a missing subject or a score mismatch before replay. Supplied results
+and identified historical observations are in scope. Only archived manuscripts
+without this index use the conservative numeric search through history.
 
 `coe_report_refs` preserves the review before any Writer correction and
 the follow-up report when a correction occurred. `result_stands` requires a
