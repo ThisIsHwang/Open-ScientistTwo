@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from scientisttwo.integrations.paperorchestra.pdf_tools import ContainerPdfTools, PdfToolsError
-from scientisttwo.integrations.paperorchestra.pdf_worker import run as worker_run
+from scientisttwo.integrations.paperorchestra.pdf_worker import _unicode_input, run as worker_run
 from scientisttwo.process import ProcessResult
 
 
@@ -78,6 +78,8 @@ def project(tmp_path):
 
 
 def test_compile_text_and_render_have_pinned_isolation_and_receipts(tmp_path):
+    from scientisttwo.live.adapters import implementation_identity
+
     fake = FakeContainer()
     adapter = ContainerPdfTools(IMAGE, context="colima-scientisttwo", executor=fake)
     root = project(tmp_path)
@@ -90,6 +92,8 @@ def test_compile_text_and_render_have_pinned_isolation_and_receipts(tmp_path):
     assert [path.name for path in rendered] == ["page-01.png", "page-02.png"]
     assert adapter.synthetic is False and adapter.isolation == "container"
     assert len(adapter.receipts) == 3
+    digest = implementation_identity()["integrations/paperorchestra/pdf_worker.py"]
+    assert all(receipt["worker_sha256"] == digest for receipt in adapter.receipts)
     assert all(item["status"] == "success" for item in adapter.receipts)
     assert "private.json" not in adapter.receipts[0]["inputs"]
     assert all(call[0][:3] == ["docker", "--context", "colima-scientisttwo"] for call in fake.calls)
@@ -248,5 +252,67 @@ def test_worker_fixed_commands_disable_shell_escape_and_preserve_inputs(tmp_path
     result = worker_run(job, inputs, outputs, work, execute=execute)
     assert result["status"] == "success"
     assert len(calls) == 4 and calls[1] == ["bibtex", "main"]
+    assert all(argv[-1] == "main.tex" for argv in calls if argv[0] == "pdflatex")
     assert (inputs / "main.tex").read_bytes() == tex
     assert json.loads((outputs / "result.json").read_text())["outputs"]["paper.pdf"] == metadata(b"%PDF-synthetic")
+
+
+def test_unicode_glyphs_apply_on_every_tex_pass_without_changing_the_project(tmp_path):
+    from scientisttwo.research.manuscript import _bib_key, _bibliography
+
+    inputs, outputs, work = [tmp_path / name for name in ("inputs", "outputs", "work")]
+    inputs.mkdir()
+    outputs.mkdir()
+    key = _bib_key("test")
+    source = {"title": "A‐B and x ∤ y", "authors": ["Соколов, Ёж", "Łukasz Núñez"]}
+    bib = _bibliography({"test": source}, ["test"]).encode()
+    tex = (r"\cite{" + key + r"}\bibliography{references}").encode()
+    files = {"main.tex": tex, "references.bib": bib}
+    for name, contents in files.items():
+        (inputs / name).write_bytes(contents)
+    job = {"schema_version": "paperorchestra-pdf-job-v1", "operation": "compile",
+           "tex_name": "main.tex", "timeout_seconds": 10, "max_pages": 24,
+           "max_output_bytes": 100000, "inputs": {k: metadata(v) for k, v in files.items()}}
+
+    def execute(argv, **kwargs):
+        assert all((work / name).read_bytes() == contents for name, contents in files.items())
+        assert kwargs["env"]["shell_escape"] == "0"
+        if argv[0] == "pdflatex":
+            assert "-no-shell-escape" in argv
+            (work / "main.aux").write_text(r"\bibdata{references}" + "\n" + r"\citation{" + key + "}")
+            (work / "main.pdf").write_bytes(b"%PDF-synthetic")
+        else:
+            assert argv == ["bibtex", "main"]
+            (work / "main.bbl").write_text(r"\bibitem{" + key + "}")
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    report = worker_run(job, inputs, outputs, work, execute=execute)
+    argv = [step["argv"] for step in report["commands"]]
+    assert argv[0] == argv[2] == argv[3]
+    arg = argv[0][-1]
+    assert arg.isascii() and arg.endswith(r"\input{main.tex}")
+    assert r"\ensuremath{\not\mid}" in arg
+    for char in "СоклвЁж‐∤":
+        code = f"{ord(char):04X}"
+        assert arg.count(r"\DeclareUnicodeCharacter{" + code + "}") == 1
+        assert arg.count("/ActualText <FEFF" + code + ">") == 1
+    for slot in (83, 111, 107, 108, 118, 19, 25):
+        assert rf"\stCyr\char{slot}\relax" in arg
+    evidence = report["bibliography"]
+    assert evidence["citation"] == evidence["bibitem"] == [key]
+    assert evidence["databases"] == {"references.bib": metadata(bib)["sha256"]}
+    assert all((inputs / name).read_bytes() == contents for name, contents in files.items())
+
+
+def test_unicode_driver_is_bounded_and_ignores_untrusted_text(tmp_path):
+    tex = tmp_path / "main.tex"
+    tex.write_text("漢字 and José")
+    (tmp_path / "image.png").write_bytes("С".encode())
+    assert _unicode_input(Path("main.tex"), tmp_path, ["main.tex", "image.png"]) == "main.tex"
+    tex.write_text(" " * 65535 + "Я" * 10000 + r"\unknowncommand{payload}")
+    arg = _unicode_input(Path("main.tex"), tmp_path, ["main.tex"])
+    assert arg.count(r"\DeclareUnicodeCharacter{042F}") == 1
+    assert r"\stCyr\char23\relax" in arg
+    assert "payload" not in arg and "unknowncommand" not in arg
+    with pytest.raises(ValueError, match="Unsafe TeX input filename"):
+        _unicode_input(Path(r"x}\input{other.tex"), tmp_path, ["main.tex"])
