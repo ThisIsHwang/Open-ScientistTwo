@@ -302,6 +302,29 @@ def _parse_refinement(text: str):
     return result
 
 
+def _parse_enhancement(text: str) -> str:
+    """Bind the ScientistTwo revision to exactly what the isolated editor previewed."""
+    from ...research.paper_tools import extract_latex
+
+    source = extract_latex(text)
+    blocks = re.fullmatch(
+        r"\s*```json\s*(.*?)\s*```\s*```latex\s*(.*?)\s*```\s*", text, re.DOTALL,
+    )
+    if not blocks or text.count("```") != 4:
+        raise ValueError("Expected one fenced JSON worklog and one fenced LaTeX manuscript")
+    worklog = json.loads(blocks[1])
+    if not isinstance(worklog, (dict, list)):
+        raise ValueError("Expected a JSON object or array for the enhancement worklog")
+    json.dumps(worklog, allow_nan=False)
+    begin, end = source.find(r"\begin{document}"), source.find(r"\end{document}")
+    if begin < 0 or end <= begin:
+        raise ValueError("Expected a complete LaTeX document")
+    result = _parse_refinement(text)
+    if json.loads(result) != {"json": worklog, "latex": source}:
+        raise ValueError("Parsed enhancement differs from the editor handoff")
+    return result
+
+
 @dataclass
 class _Part:
     text: str | None = None
@@ -378,7 +401,7 @@ class _Runtime:
             media.append(self.media(path, mime))
         parser = result_parsing_func or _parse_json
         kind = "latex" if parser is _parse_latex else (
-            "json_latex" if parser is _parse_refinement else "json")
+            "json_latex" if parser in (_parse_refinement, _parse_enhancement) else "json")
         if getattr(parser, "__name__", "") == "<lambda>":
             kind = "text" if self.phase.startswith("figure_") or self.phase in {"plot_code", "diagram_render"} else "latex"
         role = self.phase
@@ -600,7 +623,7 @@ def _enhance_submission(runtime, materials, writeup, raw_tex, plotting):
     response = runtime.call(
         prompt=prefix + source + "\n\nINSTRUCTION: Supply the full revised source and a worklog.",
         revision_source={"offset": len(prefix), "length": len(source), "sha256": _sha(source.encode())},
-        result_parsing_func=_parse_refinement,
+        result_parsing_func=_parse_enhancement,
     )
     revised = json.loads(response["parsed_response"])
     tex = revised["latex"]
@@ -750,7 +773,7 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
         staged_template, template_proof = compatible_template((writeup / "template.tex").read_bytes())
         (writeup / "template.tex").write_bytes(staged_template)
         template_proof.update(source_path="templates/iclr2025/template.tex",
-                              staged_path="latex_writeup/template.tex")
+                              staged_path=(writeup / "template.tex").relative_to(output).as_posix())
         _write_json(output / "template-compatibility.json", template_proof)
         report["template_compatibility"] = template_proof
         report["adaptations"].append(

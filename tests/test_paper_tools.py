@@ -402,7 +402,7 @@ def test_draft_edit_preserves_raw_upstream_response(tmp_path, phase):
 
 @pytest.mark.parametrize("join", ["\n", "\n```\n```latex\n"])
 def test_draft_preview_and_runtime_reject_multiple_manuscripts(tmp_path, join):
-    from scientisttwo.integrations.paperorchestra.runtime import _parse_refinement
+    from scientisttwo.integrations.paperorchestra.runtime import _parse_enhancement
 
     tex = r"\begin{document}FIRST\end{document}"
     inputs = {"upstream_role": "content_refinement", "paper_draft_enhancement": True,
@@ -417,7 +417,7 @@ def test_draft_preview_and_runtime_reject_multiple_manuscripts(tmp_path, join):
         workspace.call("stage_artifact", {"output": raw})
     assert not (tmp_path / "staged.json").exists()
     with pytest.raises(ValueError, match="Multiple LaTeX"):
-        _parse_refinement(raw)
+        _parse_enhancement(raw)
     with pytest.raises(ValueError, match="Ambiguous legacy"):
         tools._documents(dict(inputs, prompt=inputs["prompt"] + "\n--- CURRENT LATEX SOURCE ---"))
 
@@ -469,3 +469,23 @@ def test_paper_alignment_shares_only_declared_public_helper_code(tmp_path, monke
         assert not tools.public_source_documents(previous)
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("log", ["{", "null", "42", '{"value": NaN}', '{}\n```\n```json\n{}'])
+def test_enhancer_does_not_accept_malformed_or_ambiguous_worklogs(log):
+    from scientisttwo.integrations.paperorchestra.runtime import _parse_enhancement
+
+    tex = r"\begin{document}Revised\end{document}"
+    with pytest.raises(ValueError):
+        _parse_enhancement(f"```json\n{log}\n```\n```latex\n{tex}\n```")
+
+
+def test_pinned_parser_recovery_is_scoped_to_official_content_refinement():
+    import json
+
+    from scientisttwo.integrations.paperorchestra.runtime import _parse_enhancement, _parse_refinement
+
+    raw = "```json\n{\n```\n```latex\npart\n```"
+    assert json.loads(_parse_refinement(raw))["json"] == {"error": "Invalid JSON format returned"}
+    with pytest.raises(ValueError, match="complete LaTeX"):
+        _parse_enhancement(raw.replace("{", "{}"))
