@@ -54,6 +54,33 @@ from .paper import (PAPER_PROMPTS, EvidenceUnavailable, MetaVerdict, Unsupported
                     published_comparison)
 
 
+# Table 1 uses different references and promotion decisions in §3.2. Keep
+# these roles distinct even when a shared output type is sufficient.
+SEARCH_CRITICS = {"subset": "subset_critic", "full": "full_set_critic"}
+SEARCH_ENGINEERS = {"subset": "subset_engineer", "full": "full_set_engineer"}
+_SEARCH_VERDICT = (
+    " Evaluate the current stage_contract and comparison. Good requires valid execution, "
+    "consistent improvement and compliance with all hard constraints. Consider available "
+    "seeds, benchmarks and metrics. Explain regressions, uncertainty or tradeoffs. Distinguish "
+    "proposed explanations from demonstrated mechanisms. Do not require future experiments "
+    "for current promotion. When can_engineer is true, choose Engineer for a promising "
+    "hypothesis with fixable code or hyperparameters and give a specific repair strategy. "
+    "Choose Bad for substantially inferior results or if neither option applies."
+)
+_SEARCH_REPAIR = (
+    " Use this phase's critic strategy and execution diagnostics to refine the current "
+    "hypothesis and implementation together. State the precise revised, testable hypothesis "
+    "in revised_hypothesis, including the effect expected from the changed code or "
+    "hyperparameters. Stay within this idea's mechanism, approved edit scope and evaluation "
+    "protocol. Do not claim unmeasured results."
+)
+_FULL_SEARCH_REPAIR = (
+    "Revise the evaluated full-set implementation against the published SOTA target. "
+    "Return an anchored patch to this exact full-set parent. Preserve the full benchmark "
+    "and its guardrails." + _SEARCH_REPAIR
+)
+
+
 PROMPTS = {
     "experiment_executor": (
         "Call run_experiment with no arguments exactly once. Inspect returned measurements "
@@ -68,6 +95,19 @@ PROMPTS = {
     "engineer": "Repair the supplied candidate using actual execution diagnostics. Preserve the hypothesis and evaluation protocol.",
     "evolve": "Propose a hypothesis and explicit changed_files plan for the controller-selected parent, using BOTH successful and failed attempts. The exact parent source is supplied separately from historical excerpts. Code will be edited in a separate invocation. source_ids name documents; evidence_ids name offered non-final experiments. Do not mix namespaces.",
     "refine": "Plan a revised hypothesis and explicit changed_files for the exact incumbent parent addressing the supplied evidence and feedback. Code edits occur separately; preserve undeclared parent behavior and evaluation protocol.",
+    "subset_critic": (
+        "Compare the subset experiment with the reproduced subset baseline. Good admits "
+        "the screened hypothesis to full-set evaluation only." + _SEARCH_VERDICT
+    ),
+    "full_set_critic": (
+        "Compare the full benchmark with the published original SOTA result. A paired local "
+        "reference, if supplied, checks relative guardrails only. Good qualifies this idea "
+        "for selection among full-set successes." + _SEARCH_VERDICT
+    ),
+    "subset_engineer": (
+        "Improve the screened implementation against the reproduced subset baseline. "
+        "Keep the subset protocol fixed for the next subset trial." + _SEARCH_REPAIR
+    ),
     "full_set_engineer": (
         "Address the ablation or meta-review critique by revising the incumbent hypothesis and "
         "its implementation together. Submit a testable idea, a change_plan declaring exactly "
@@ -196,14 +236,19 @@ class ResearchController(ResearchStages):
             }
         else:
             original_inputs["reference_contract"] = scope.prompt()
+        # §3.2 allows a single repair per Engineer decision. The workspace can
+        # restage within that turn. A completed, rejected repair cannot start
+        # another turn without a new experiment and critique.
+        search_repair = self.paper_mode and schema in {EngineeredCandidate, EngineeredPatch}
+        corrections = 0 if search_repair else self.config.agent_output_retries
         rejected, rejection = None, None
-        for correction in range(self.config.agent_output_retries + 1):
+        for correction in range(corrections + 1):
             call_key = key if correction == 0 else f"{key}/output-correction/{correction}"
             current_inputs = deepcopy(original_inputs)
             if correction:
                 current_inputs["output_correction"] = {
                     "attempt": correction,
-                    "maximum_corrections": self.config.agent_output_retries,
+                    "maximum_corrections": corrections,
                     "rejected_output": rejected,
                     "errors": [rejection],
                     "instruction": "Return a complete corrected artifact following the supplied contracts and validation feedback. Preserve the scientific intent; do not invent observations, widen edit scope or claim an unexecuted experiment.",
@@ -218,12 +263,16 @@ class ResearchController(ResearchStages):
                 "invocation_key": key, "response_key": call_key,
                 "request_ref": self.store.get("request/" + call_key),
                 "response_ref": row[0], "reference_contract": original_inputs["reference_contract"],
-                "correction": correction, "maximum_corrections": self.config.agent_output_retries,
+                "correction": correction, "maximum_corrections": corrections,
                 "scope": "Reference/seed contracts and declared action/source constraints; not scientific sufficiency or semantic method-code equivalence",
             }
             try:
                 if applies(schema):
                     validate_output(parsed, scope)
+                if search_repair and not paper_tools.revises_hypothesis(
+                    inputs, parsed.revised_hypothesis
+                ):
+                    raise AgentOutputError("Revise the hypothesis alongside the repaired code")
                 if validator is not None:
                     validator(parsed)
             except AgentOutputError as error:
@@ -232,7 +281,7 @@ class ResearchController(ResearchStages):
                                self.store.put_json(proof, "agent-output-validation"))
                 self.store.event("agent-output/" + call_key + "/rejected",
                                  self.store.get("live_state", {"stage": "created"})["stage"], str(error))
-                if correction == self.config.agent_output_retries:
+                if correction == corrections:
                     raise AgentOutputError(f"{role}: {error}; output-correction allowance exhausted") from error
                 rejected, rejection = parsed.model_dump(mode="json"), str(error)
             else:
@@ -249,32 +298,18 @@ class ResearchController(ResearchStages):
             raise IntegrityError("No agent invocation after final candidate freeze or research completion")
         raw_inputs = {"instruction": PROMPTS[role], **inputs}
         if self.paper_mode and role in {
-            "implement", "engineer", "full_set_engineer", "result_comparison", "critic", "ablation_coder",
+            "implement", "result_comparison", "ablation_coder",
+            *SEARCH_CRITICS.values(), *SEARCH_ENGINEERS.values(),
         }:
             raw_inputs["problem"] = self.experiment_problem()
-            if role == "engineer":
-                raw_inputs["instruction"] = (
-                    "Use the critic's strategy and execution diagnostics to refine the current "
-                    "hypothesis and its implementation together. State the precise revised, "
-                    "testable hypothesis in revised_hypothesis, including the effect expected "
-                    "from the changed code or hyperparameters. Stay within this idea's mechanism, "
-                    "approved edit scope and evaluation protocol. Do not claim unmeasured results."
-                )
-            if role == "critic":
-                raw_inputs["instruction"] = (
-                    "Evaluate the current stage_contract and comparison. Good requires valid "
-                    "execution, a consistent improvement and compliance with all hard constraints. "
-                    "Consider available seeds, benchmarks and metrics. Explain any regressions, "
-                    "uncertainty or tradeoffs. Distinguish proposed explanations from demonstrated "
-                    "mechanisms. Do not require future experiments for current promotion. "
-                    "When can_engineer is true, choose Engineer for a promising hypothesis with "
-                    "fixable code or hyperparameters and give a specific repair strategy. "
-                    "Choose Bad for substantially inferior results or if neither option applies."
-                )
+            # §3.4 and §3.6 reuse the full engineer with a different assignment:
+            # a new hypothesis and plan against an incumbent, not a search repair.
+            if role == "full_set_engineer" and schema is EngineeredPatch:
+                raw_inputs["instruction"] = _FULL_SEARCH_REPAIR
         if self.paper_mode and paper_tools.enabled(role, inputs):
             if not self.backend.synthetic and not getattr(self.backend, "paper_harness", False):
                 raise BackendError("Live ScientistTwo coding requires the isolated Codex tool harness")
-            if role in {"baseline_coder", "baseline_engineer", "implement", "engineer"} and "parent" not in inputs:
+            if role in {"baseline_coder", "baseline_engineer", "implement", "subset_engineer"} and "parent" not in inputs:
                 # Snapshot overlays often contain no files at all. Expose the exact
                 # editable source, never the private evaluator or held-out inputs.
                 proposal = inputs.get("candidate") or inputs.get("baseline") or inputs.get("reference")
@@ -572,8 +607,12 @@ class ResearchController(ResearchStages):
 
     def implement_change(self, key, role, idea, parent_trial, change_plan, **feedback):
         parent, ref, options, context = self.parent_input(parent_trial)
-        paper_repair = self.paper_mode and role == "engineer"
-        full_set = self.paper_mode and role == "full_set_engineer"
+        full_set = self.paper_mode and role == "full_set_engineer" and idea is None
+        paper_repair = self.paper_mode and role in SEARCH_ENGINEERS.values() and not full_set
+        repair = paper_repair or role == "engineer"
+        # A seed has no evolution plan. Its full repair is still an anchored
+        # edit of the just-evaluated source, bounded by the task's edit mask.
+        seed_repair = paper_repair and change_plan is None
 
         def apply(response):
             if full_set:
@@ -585,18 +624,28 @@ class ResearchController(ResearchStages):
                 plan = change_plan
                 patch = response.patch() if paper_repair else response
             try:
-                paths = plan.changed_files
-                if role == "engineer":
-                    edited = sorted({edit.path for edit in patch.edits})
-                    if not set(edited) <= set(paths):
+                if repair:
+                    paths = sorted({edit.path for edit in patch.edits})
+                    if seed_repair:
+                        if not set(paths) <= set(context["editable_paths"]):
+                            raise ParentEditError("Seed repair exceeds the task's editable files")
+                        # Record the actual edit set. The independent authority is
+                        # parent.editable_paths, not a fabricated evolution plan.
+                        plan = ParentChangePlan(
+                            changed_files=paths, reason="Full-set seed repair within task scope."
+                        )
+                    elif not set(paths) <= set(plan.changed_files):
                         raise ParentEditError("Repair exceeds the prior declared file scope")
-                    paths = edited
+                else:
+                    paths = plan.changed_files
                 candidate, proof = apply_parent_patch(self.store, parent, ref, patch,
                                                      declared_paths=paths, **options)
                 if full_set or paper_repair or role in {"implement", "ablation_coder", "rebuttal_coder"}:
                     proof["executable_change_check"] = validate_executable_parent_change(
                         self.store, ref, proof["candidate_source_ref"]
                     )
+                if seed_repair:
+                    self.validate_seed_implementation(candidate)
                 return candidate, proof, plan, patch
             except ParentEditError as error:
                 raise AgentOutputError(str(error)) from error
@@ -607,9 +656,10 @@ class ResearchController(ResearchStages):
         else:
             schema = EngineeredPatch if paper_repair else ParentPatch
             inputs.update(
-                idea=idea.model_dump(), change_plan=change_plan.model_dump(),
-                scope_rule="Repair may edit a subset of the planned files"
-                if role == "engineer" else "Edit exactly the planned files",
+                idea=idea.model_dump(), change_plan=change_plan.model_dump() if change_plan else None,
+                scope_rule=("Repair only files in parent.editable_paths. Preserve the command and frozen base."
+                            if seed_repair else "Repair may edit a subset of the planned files"
+                            if repair else "Edit exactly the planned files"),
             )
         response = self.ask(key, role, inputs, schema, validator=apply)
         candidate, proof, plan, patch = apply(response)
@@ -715,7 +765,7 @@ class ResearchController(ResearchStages):
                         return None
                 decision = self.ask(
                     step + "/critic",
-                    "critic",
+                    SEARCH_CRITICS[phase] if self.paper_mode else "critic",
                     {
                         "idea": idea.model_dump(),
                         "candidate": candidate.model_dump(),
@@ -745,16 +795,17 @@ class ResearchController(ResearchStages):
                 repair_inputs = {
                     "feedback": self.feedback(result), "critique": decision.model_dump(),
                 }
-                if implementation_parent is not None:
+                engineer = SEARCH_ENGINEERS[phase] if self.paper_mode else "engineer"
+                if implementation_parent is not None or (self.paper_mode and phase == "full"):
                     repair = self.implement_change(
-                        step + "/repair", "engineer", idea, trial, change_plan, **repair_inputs
+                        step + "/repair", engineer, idea, trial, change_plan, **repair_inputs
                     )
                     if self.paper_mode:
                         candidate, idea = repair
                     else:
                         candidate = repair
                 else:
-                    repair = self.ask(step + "/repair", "engineer", {
+                    repair = self.ask(step + "/repair", engineer, {
                         "idea": idea.model_dump(), "candidate": candidate.model_dump(),
                         **repair_inputs,
                         "contract": self.adapter.context(),
@@ -1598,6 +1649,7 @@ class ResearchController(ResearchStages):
                     "rebuttal_coverage": "cumulative_by_concern",
                     "ablation_reference": "selected_full_observation",
                     "engineering": "hypothesis_and_code",
+                    "search_roles": "phase_specific",
                     "full_set_handoff": "scaling_only",
                     **({"promotion_reference": "subset_local_full_published"}
                        if self.config.workflow.version == 2 else {}),

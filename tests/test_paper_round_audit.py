@@ -6,7 +6,7 @@ import pytest
 
 from scientisttwo.research.paper_audit import verify_paper
 from scientisttwo.store import IntegrityError
-from test_research_workflow import with_offset
+from test_research_workflow import MARKER
 from test_scientisttwo_v1 import make
 
 
@@ -15,13 +15,24 @@ def instant_transport(monkeypatch):
     monkeypatch.setattr("scientisttwo.research.literature.time.sleep", lambda _delay: None)
 
 
+def _repair(inputs, hypothesis):
+    parent = inputs["parent"]
+    return {
+        "parent_source_ref": parent["parent_source_ref"],
+        "description": "Tune offset",
+        "edits": [{"path": "custom.py", "before": MARKER + "0.5",
+                   "after": MARKER + "0.4", "reason": "Tune offset"}],
+        "revised_hypothesis": hypothesis,
+    }
+
+
 def test_fourth_success_on_seed_skips_planned_evolution_and_checks_membership(tmp_path):
     controller, store, _ = make(tmp_path)
     scripted = controller.backend.responder
 
     def respond(role, inputs):
         value = scripted(role, inputs)
-        if role == "critic" and inputs["evidence"]["observation"]["id"] == "search/0/0/full/0":
+        if role == "full_set_critic" and inputs["evidence"]["observation"]["id"] == "search/0/0/full/0":
             value["decision"] = "Bad"
         if role == "paper_attribution":
             value.update(decision="Reject", supporting_control_ids=[])
@@ -63,13 +74,12 @@ def test_repaired_full_success_preserves_hypothesis_until_full_critique(tmp_path
     scripted = controller.backend.responder
 
     def respond(role, inputs):
-        if role == "engineer":
-            return {**with_offset(inputs["candidate"], 0.4).model_dump(),
-                    "revised_hypothesis": "Reduce offset to 0.4 to lower error"}
+        if role == "full_set_engineer":
+            return _repair(inputs, "Reduce offset to 0.4 to lower error")
         value = scripted(role, inputs)
         if role == "paper_rules" and inputs["result"]["id"] == "search/0/0/full/0":
             value["supported"] = False
-        if role == "critic" and inputs["evidence"]["observation"]["id"] == "search/0/1/full/0":
+        if role == "full_set_critic" and inputs["evidence"]["observation"]["id"] == "search/0/1/full/0":
             value["decision"] = "Engineer"
         if role == "paper_attribution":
             value.update(decision="Reject", supporting_control_ids=[])
@@ -130,11 +140,10 @@ def test_distinct_inputs_count_once_each_despite_converging_after_engineering(tm
     scripted = controller.backend.responder
 
     def respond(role, inputs):
-        if role == "engineer":
-            return {**with_offset(inputs["candidate"], 0.4).model_dump(),
-                    "revised_hypothesis": "Shared repaired offset hypothesis"}
+        if role == "full_set_engineer":
+            return _repair(inputs, "Shared repaired offset hypothesis")
         value = scripted(role, inputs)
-        if role == "critic" and inputs["evidence"]["observation"]["id"] in (
+        if role == "full_set_critic" and inputs["evidence"]["observation"]["id"] in (
                 "search/0/0/full/0", "search/0/1/full/0"):
             value["decision"] = "Engineer"
         if role == "paper_attribution":

@@ -136,7 +136,7 @@ def test_modified_derived_number_fails_trusted_rederivation(store):
         verify_evidence_ledger(store, updated)
 
 
-def parent_comparison_ledger(store, change=None):
+def parent_comparison_ledger(store, change=None, role="critic"):
     def bound(name, values, phase, seeds):
         value = observation(store, name, values, phase=phase, seeds=seeds)
         candidate = Candidate.model_validate(store.json(value.code_ref))
@@ -155,7 +155,7 @@ def parent_comparison_ledger(store, change=None):
     if change == "wrong_reference":
         context["reference"]["id"] = parent.id
         context["reference"]["observation_ref"] = store.put_json(parent)
-    request = {"role": "critic", "inputs": {"parent_comparison": context}}
+    request = {"role": role, "inputs": {"parent_comparison": context}}
     key = "child/subset/critic"
     store.set("request/" + key, store.put_json(request))
     store.cache("live-agent/" + key, request, {"fixture": "Synthetic critic completion"})
@@ -166,8 +166,9 @@ def parent_comparison_ledger(store, change=None):
     return build_evidence_ledger(store, [parent, subset_parent, child])
 
 
-def test_parent_relative_drop_uses_the_verified_subset_reference_not_full_parent_or_claimed_delta(store):
-    ledger = parent_comparison_ledger(store)
+@pytest.mark.parametrize("role", ["critic", "subset_critic"])
+def test_parent_relative_drop_uses_the_verified_subset_reference_not_full_parent_or_claimed_delta(store, role):
+    ledger = parent_comparison_ledger(store, role=role)
     updated, proof = comparisons.register_writer_comparisons(store, ledger, {})
     values = arithmetic(updated)
     assert len(values) == 2

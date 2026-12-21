@@ -16,7 +16,9 @@ from scientisttwo.live.parent_edits import ParentPatch
 from scientisttwo.live.runtime import Budget
 from scientisttwo.process import ProcessResult
 from scientisttwo.research import paper_tools as tools
-from scientisttwo.research.contracts import FullSetEngineering, PaperScalingHandoff
+from scientisttwo.research.contracts import (
+    EngineeredCandidate, EngineeredPatch, FullSetEngineering, PaperScalingHandoff,
+)
 from scientisttwo.research.live_pilot import DirectPilotExecutor, _validated_dispatches
 from scientisttwo.research.policy import PAPER_PROFILE
 from scientisttwo.research.paper_audit import _verify_tool_calls
@@ -40,6 +42,7 @@ def candidate(x):
         "baseline_engineer",
         "implement",
         "engineer",
+        "subset_engineer",
         "full_set_coder",
         "full_set_engineer",
         "ablation_coder",
@@ -59,6 +62,8 @@ def test_specialist_routing(role):
         "initial_idea",
         "evolve",
         "critic",
+        "subset_critic",
+        "full_set_critic",
         "result_comparison",
         "ablation_planner",
         "rebuttal_planner",
@@ -83,7 +88,27 @@ def test_general_roles_stay_response_only(role):
         )
 
 
-def test_real_mcp_server_and_local_dispatch(tmp_path):
+@pytest.mark.parametrize("role", ["implement", "subset_engineer", "full_set_engineer"])
+def test_real_mcp_server_and_local_dispatch(tmp_path, role):
+    schema, inputs, artifact = Candidate, {"baseline": candidate(1)}, candidate(2)
+    if role == "subset_engineer":
+        schema, inputs = EngineeredCandidate, {"candidate": candidate(1)}
+    elif role == "full_set_engineer":
+        schema = EngineeredPatch
+        parent_ref = "artifacts/" + "a" * 64 + ".json"
+        inputs = {
+            "parent": {**candidate(1), "editable_paths": ["train.py"], "new_files": [],
+                       "parent_source_ref": parent_ref},
+            "change_plan": None,
+        }
+        artifact = {
+            "parent_source_ref": parent_ref, "description": "Tune offset",
+            "edits": [{"path": "train.py", "before": "x = 1", "after": "x = 2", "reason": "Tune"}],
+        }
+    if role != "implement":
+        inputs["idea"] = {"hypothesis": "A unit offset reduces error"}
+        artifact["revised_hypothesis"] = "Doubling the offset reduces error further"
+
     def executor(argv, timeout, *, stdin, max_output_bytes):
         assert 'model_reasoning_effort="max"' in argv
         assert argv[argv.index("--sandbox") + 1] == "read-only"
@@ -103,7 +128,7 @@ def test_real_mcp_server_and_local_dispatch(tmp_path):
         calls = [("initialize", {"protocolVersion": "2025-06-18"}), ("tools/list", {})]
         work = [
             ("read_file", {"path": "train.py"}),
-            ("stage_artifact", candidate(2)),
+            ("stage_artifact", artifact),
             ("show_diff", {"path": "train.py"}),
         ]
         calls += [("tools/call", {"name": name, "arguments": args}) for name, args in work]
@@ -122,7 +147,7 @@ def test_real_mcp_server_and_local_dispatch(tmp_path):
         results = [json.loads(line)["result"] for line in replies.stdout.splitlines()]
         assert results[0]["serverInfo"]["name"] == "scientisttwo"
         assert results[1]["tools"][3]["inputSchema"] == structured_schema(
-            Candidate.model_json_schema()
+            schema.model_json_schema()
         )
         values = [json.loads(r["content"][0]["text"]) for r in results[2:]]
         assert values[0]["text"] == "x = 1\n" and values[1]["python_parsed"] == ["train.py"]
@@ -173,9 +198,9 @@ def test_real_mcp_server_and_local_dispatch(tmp_path):
         tmp_path, config.model, allow_live=True, executor=direct, paper_harness=True, timeout=20
     )
     fault = ""
-    request = {"role": "implement", "inputs": {"baseline": candidate(1)}}
-    result = backend.invoke("implement", request["inputs"], Candidate)
-    assert result.payload == candidate(2)
+    request = {"role": role, "inputs": inputs}
+    result = backend.invoke(role, inputs, schema)
+    assert result.payload == artifact
     assert "omitted" not in json.dumps(backend.events)
     folder = next(direct.service.claims.iterdir())
     records = [
@@ -220,15 +245,16 @@ def test_real_mcp_server_and_local_dispatch(tmp_path):
         _validated_dispatches([records], direct.policy, paper_harness=True)
     for fault in ["corrupt", "wrong-server", "bypass"]:
         with pytest.raises(BackendError, match="tool"):
-            backend.invoke("implement", {"baseline": candidate(1)}, Candidate)
+            backend.invoke(role, inputs, schema)
     assert direct.accounting()["known_observed_tokens"] == 4 * 34
     config.implementation["research/paper_tools.py"] = "0" * 64
     with pytest.raises(IntegrityError, match="frozen implementation"):
-        backend.invoke("implement", {"baseline": candidate(1)}, Candidate)
+        backend.invoke(role, inputs, schema)
     assert direct.accounting()["claimed_calls"] == 4
 
 
-def test_virtual_patch_checks_and_isolation(tmp_path):
+@pytest.mark.parametrize("schema", [ParentPatch, EngineeredPatch])
+def test_virtual_patch_checks_and_isolation(tmp_path, schema):
     parent = {
         **candidate(1),
         "editable_paths": ["train.py"],
@@ -238,12 +264,13 @@ def test_virtual_patch_checks_and_isolation(tmp_path):
     parent["files"][0]["content"] = "x = 1\n# aaa\n"
     inputs = {
         "parent": parent,
-        "change_plan": {"changed_files": ["train.py"]},
+        "change_plan": None if schema is EngineeredPatch else {"changed_files": ["train.py"]},
+        "idea": {"hypothesis": "The initial idea"},
         "task": {"name": "task"},
     }
     (tmp_path / "workspace.json").write_bytes(
         tools.encode(
-            {"inputs": inputs, "schema": structured_schema(ParentPatch.model_json_schema())}
+            {"inputs": inputs, "schema": structured_schema(schema.model_json_schema())}
         )
     )
     workspace = tools.Workspace(tmp_path)
@@ -252,6 +279,8 @@ def test_virtual_patch_checks_and_isolation(tmp_path):
         "description": "change",
         "edits": [{"path": "train.py", "before": "x = 1", "after": "x = 2", "reason": "change"}],
     }
+    if schema is EngineeredPatch:
+        patch["revised_hypothesis"] = "Doubling x should reduce full-set error"
     with pytest.raises(KeyError):
         workspace.call("read_file", {"path": "../../private"})
     workspace.call("read_file", {"path": "@task"})
@@ -267,6 +296,10 @@ def test_virtual_patch_checks_and_isolation(tmp_path):
         bad["edits"][0].update(invalid)
         with pytest.raises(exception):
             workspace.stage(bad)
+        assert not (tmp_path / "staged.json").exists()
+    if schema is EngineeredPatch:
+        with pytest.raises(ValueError, match="Revise the hypothesis"):
+            workspace.stage({**patch, "revised_hypothesis": "The   initial idea "})
         assert not (tmp_path / "staged.json").exists()
     assert workspace.stage(patch)["changed"] == ["train.py"]
     assert workspace.call("read_file", {"path": "@staged/train.py"})["text"].startswith("x = 2")

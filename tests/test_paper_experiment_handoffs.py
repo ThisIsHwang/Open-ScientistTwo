@@ -82,7 +82,8 @@ def test_screening_handoff_evolution_and_full_set_refinement(paper):
             "selection_review",
             "ablation_planner",
             "paper_attribution",
-            "critic",
+            "subset_critic",
+            "full_set_critic",
         }:
             assert inputs["problem"] == request_problem
         if role == "full_set_coder":
@@ -234,7 +235,7 @@ def test_full_repairs_can_edit_only_evolved_and_adapted_files(paper, tmp_path, m
     seen = []
 
     def scripted(role, inputs):
-        if role == "engineer":
+        if role == "full_set_engineer":
             parent = inputs["parent"]
             assert inputs["change_plan"]["changed_files"] == ["custom.py", "train.py"]
             files = {item["path"]: item["content"] for item in parent["files"]}
@@ -271,7 +272,7 @@ def test_full_repairs_can_edit_only_evolved_and_adapted_files(paper, tmp_path, m
                     "description": "Full-set adaptation",
                 },
             }
-        if role == "critic" and inputs["evidence"]["observation"]["id"] in {
+        if role == "full_set_critic" and inputs["evidence"]["observation"]["id"] in {
             prefix + "/full/0", prefix + "/full/1",
         }:
             value.update(decision="Engineer", reason="Tune the full-set implementation")
@@ -411,13 +412,14 @@ def test_combined_ablation_reviews_reject_only_the_affected_control(paper):
 
 
 def test_engineer_updates_hypothesis_with_code_through_both_phases_and_evolution(paper):
-    from test_research_workflow import with_offset
+    from test_research_workflow import MARKER, with_offset
 
     controller, store, _ = paper
     respond = controller.backend.responder
     repairs = {
         "search/0/0/subset/0": 0.4,
         "search/0/0/full/0": 0.375,
+        "search/1/1/subset/0": 0.2,
         "search/1/1/full/0": 0.125,
     }
     seed_subset = "Predict lower error at offset 0.4"
@@ -426,22 +428,28 @@ def test_engineer_updates_hypothesis_with_code_through_both_phases_and_evolution
     seen = []
 
     def adjust(role, inputs):
-        if role == "engineer":
+        if role in {"subset_engineer", "full_set_engineer"}:
             key = inputs["feedback"]["observation"]["id"]
+            if "/full/" in key:
+                assert role == "full_set_engineer" and "parent" in inputs
+                assert "published SOTA" in inputs["instruction"] and "ablation" not in inputs["instruction"]
+            else:
+                assert role == "subset_engineer" and "subset baseline" in inputs["instruction"]
             offset = repairs[key]
             assert inputs["critique"]["reason"] == f"Try offset {offset}"
             if key == "search/0/0/full/0":
                 assert inputs["idea"]["hypothesis"] == seed_subset
             if "parent" in inputs:
                 parent = inputs["parent"]
-                text = next(f["content"] for f in parent["files"] if f["path"] == "custom.py")
+                source = next(f["content"] for f in parent["files"] if f["path"] == "custom.py")
+                before = next(line for line in source.splitlines() if line.startswith(MARKER))
                 value = {
                     "parent_source_ref": parent["parent_source_ref"],
                     "edits": [
                         {
                             "path": "custom.py",
-                            "before": text,
-                            "after": text.replace("OFFSET = 0.25", "OFFSET = 0.125"),
+                            "before": before,
+                            "after": f"{MARKER}{offset}",
                             "reason": "Tune offset",
                         },
                     ],
@@ -452,12 +460,21 @@ def test_engineer_updates_hypothesis_with_code_through_both_phases_and_evolution
             seen.append(key)
             return {**value, "revised_hypothesis": f"Predict lower error at offset {offset}"}
         value = respond(role, inputs)
-        if role == "critic":
+        if role in {"subset_critic", "full_set_critic"}:
             key = inputs["evidence"]["observation"]["id"]
+            if "/full/" in key:
+                assert role == "full_set_critic" and "published original SOTA" in inputs["instruction"]
+            else:
+                assert role == "subset_critic" and "reproduced subset baseline" in inputs["instruction"]
             if key in repairs:
                 value.update(decision="Engineer", reason=f"Try offset {repairs[key]}")
+            elif key.endswith("/1") and key[:-1] + "0" in repairs:
+                offset = repairs[key[:-1] + "0"]
+                assert inputs["idea"]["hypothesis"] == f"Predict lower error at offset {offset}"
+                assert any(f"OFFSET = {offset}" in f["content"] for f in inputs["candidate"]["files"])
         if role == "full_set_coder" and inputs["subset_result"]["id"] == "search/0/0/subset/1":
             assert inputs["idea"]["hypothesis"] == seed_subset
+            assert any("OFFSET = 0.4" in f["content"] for f in inputs["parent"]["files"])
         if role == "evolve":
             assert any(t["idea"]["hypothesis"] == seed_full for t in inputs["attempts"])
         if role == "selection_review":
@@ -478,10 +495,16 @@ def test_engineer_updates_hypothesis_with_code_through_both_phases_and_evolution
     assert controller.trials[2]["parents"] == ["search/0/0/subset/0", "search/0/0/subset/1"]
     assert controller.best["idea"]["hypothesis"] == evolved_full
     assert verify_paper(store, controller.config)[0]["full_good"] == 4
-    assert any(
-        check["parent_edit"] == "search/1/1/full/0/repair"
-        for check in audit_parent_edits(store, controller.adapter)
-    )
+    patched = {
+        check["parent_edit"] for check in audit_parent_edits(store, controller.adapter)
+        if check["parent_edit"].endswith("/repair")
+    }
+    assert patched == {key + "/repair" for key in repairs if key != "search/0/0/subset/0"}
+    extra = "live-agent/search/0/0/subset/0/repair/output-correction/1"
+    store.cache(extra, {}, {})
+    with pytest.raises(IntegrityError, match="one repair per Engineer"):
+        verify_paper(store, controller.config)
+    store.db.execute("DELETE FROM calls WHERE key=?", (extra,))
     key = "search/0/0/subset/1"
     trial = store.cached("live-trial/" + key, {"key": key})
     trial["idea"]["hypothesis"] = "Stale hypothesis"
@@ -490,3 +513,57 @@ def test_engineer_updates_hypothesis_with_code_through_both_phases_and_evolution
     )
     with pytest.raises(IntegrityError, match="engineering handoff changed"):
         verify_paper(store, controller.config)
+
+
+def test_rejected_search_repair_gets_no_extra_turn_for_the_same_critique(paper):
+    from test_research_workflow import with_offset
+
+    controller, store, _ = paper
+    controller.config.agent_output_retries = 1
+    respond = controller.backend.responder
+    seen = []
+
+    def invalid(role, inputs):
+        if role == "subset_critic":
+            return {"decision": "Engineer", "reason": "Tune offset"}
+        if role == "subset_engineer":
+            seen.append(inputs["feedback"]["observation"]["id"])
+            return {**with_offset(inputs["candidate"], 0.4).model_dump(),
+                    "revised_hypothesis": inputs["idea"]["hypothesis"]}
+        return respond(role, inputs)
+
+    controller.backend.responder = invalid
+    state = controller.run()
+    assert state["outcome"] == "invalid_agent_output" and "Revise the hypothesis" in state["reason"]
+    assert seen == ["search/0/0/subset/0"]
+    key = "search/0/0/subset/0/repair"
+    assert store.json(store.get("agent-output/" + key))["maximum_corrections"] == 0
+    assert not store.get("request/" + key + "/output-correction/1")
+    assert not store.get("request/search/0/0/subset/1/critic")
+
+
+def test_general_search_retains_generic_critic_and_engineer(tmp_path):
+    from test_research_workflow import campaign, with_offset
+
+    controller, store, _, agents, _ = campaign(tmp_path)
+    respond = agents.responder
+    seen = []
+
+    def repair(role, inputs):
+        if role == "critic":
+            seen.append((role, inputs["stage_contract"]["current_phase"]))
+            if len(seen) == 1:
+                return {"decision": "Engineer", "reason": "Tune offset"}
+        if role == "engineer":
+            seen.append((role, inputs["feedback"]["observation"]["phase"]))
+            return with_offset(inputs["candidate"], 0.4).model_dump()
+        return respond(role, inputs)
+
+    agents.responder = repair
+    try:
+        assert controller.run()["outcome"] == "development_improvement"
+        assert seen[:4] == [
+            ("critic", "subset"), ("engineer", "subset"), ("critic", "subset"), ("critic", "full")
+        ]
+    finally:
+        store.close()

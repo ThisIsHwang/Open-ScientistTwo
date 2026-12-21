@@ -122,6 +122,8 @@ def make(
 
     def scripted(role, inputs):
         roles.append(role)
+        if role in {"subset_critic", "full_set_critic"}:
+            return fallback("critic", inputs)
         if role in ("initial_idea", "additional_idea"):
             seed = fallback(role, inputs)
             seed["hypothesis"] = f"Synthetic offset mechanism {inputs['index']}"

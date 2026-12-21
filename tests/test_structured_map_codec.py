@@ -21,7 +21,7 @@ from scientisttwo.models import CriticDecision, Record, Refinement
 from scientisttwo.research.contracts import (
     AblationDesigns, BaselinePlan, ControlReview, FullSetHandoff, MethodDisposition,
     SelectionReview, SupplementaryDesigns, PaperSupplementaryDesigns, PaperSupplementaryBatch, RepeatHandoff,
-    FullSetEngineering, PaperScalingHandoff, ResultComparison, SeedProposal,
+    EngineeredCandidate, EngineeredPatch, FullSetEngineering, PaperScalingHandoff, ResultComparison, SeedProposal,
 )
 from scientisttwo.research.agent_execution import ExecutionReceipt
 from scientisttwo.research.controller import PROMPTS
@@ -54,7 +54,9 @@ ROLE_SCHEMAS = {
     "novelty_checker": [NoveltyAssessment, SeedNoveltyAssessment], "baseline_plan": [BaselinePlan],
     "baseline_coder": [Candidate], "baseline_engineer": [Candidate],
     "full_set_coder": [FullSetHandoff, PaperScalingHandoff], "selection_review": [SelectionReview],
-    "full_set_engineer": [FullSetEngineering], "result_comparison": [ResultComparison],
+    "subset_critic": [CriticDecision], "full_set_critic": [CriticDecision],
+    "subset_engineer": [EngineeredCandidate, EngineeredPatch],
+    "full_set_engineer": [EngineeredPatch, FullSetEngineering], "result_comparison": [ResultComparison],
     "ablation_planner": [AblationDesigns], "ablation_coder": [ParentPatch],
     "control_reviewer": [ControlReview], "method_disposition": [MethodDisposition],
     "initial_drafter": [ManuscriptRecord], "writing_critic": [WritingCriticReview],

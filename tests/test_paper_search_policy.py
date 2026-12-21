@@ -241,12 +241,12 @@ def test_engineering_exhaustion_is_bad_and_evolver_gets_bounded_logs(tmp_path, m
         return {**feedback(result), "execution_logs": ["x" * 5000 + result.id]}
 
     def scripted(role, inputs):
-        if role == "engineer":
-            offset = 0.4 if roles.count("critic") == 1 else 0.3
+        if role == "subset_engineer":
+            offset = 0.4 if roles.count("subset_critic") == 1 else 0.3
             return {**with_offset(inputs["candidate"], offset).model_dump(),
                     "revised_hypothesis": f"Reduce offset to {offset} to lower error"}
         result = respond(role, inputs)
-        if role == "critic" and roles.count("critic") <= 3:
+        if role == "subset_critic" and roles.count("subset_critic") <= 3:
             return {"decision": "Engineer", "reason": "Synthetic repair"}
         if role == "evolve":
             assert [v["decision"]["decision"] for v in inputs["attempts"][:3]] == [
@@ -278,7 +278,7 @@ def test_scaling_patch_cannot_touch_files_outside_declared_scaling_paths(tmp_pat
 
     def scripted(role, inputs):
         result = respond(role, inputs)
-        if role == "critic" and roles.count("critic") == 1:
+        if role == "subset_critic" and roles.count("subset_critic") == 1:
             result["decision"] = "Good"
         if role == "full_set_coder":
             assert inputs["scaling_paths"] == []
@@ -381,5 +381,55 @@ def test_verifier_sees_original_and_all_prior_assessments_until_round_limit(tmp_
     try:
         assert controller.run()["outcome"] == "insufficient_limitations"
         assert roles.count("limitations") == roles.count("verify_limitations") == 16
+        assert not {"initial_idea", "additional_idea", "baseline_coder"} & set(roles)
+        assert not any(row["kind"] == "experiment" for row in controller.budget.summary())
+    finally:
+        store.close()
+
+
+def test_failed_paper_baseline_stops_before_any_repair_or_search(tmp_path, monkeypatch):
+    from test_research_baseline_repairs import FailingReferenceTransport, change_reference
+
+    monkeypatch.setattr("scientisttwo.research.literature.time.sleep", lambda _: None)
+    controller, store, roles = make(tmp_path)
+    controller.runner.raw_executor.scientific = FailingReferenceTransport()
+    respond = controller.backend.responder
+
+    def broken_baseline(role, inputs):
+        value = respond(role, inputs)
+        if role == "baseline_coder":
+            return change_reference(value, broken=True).model_dump()
+        if role == "baseline_engineer":
+            return change_reference(value, broken=False).model_dump()
+        return value
+
+    controller.backend.responder = broken_baseline
+    try:
+        state = controller.run()
+        assert state["outcome"] == "baseline_failed"
+        assert not {"baseline_engineer", "implement", "subset_critic", "full_set_coder"} & set(roles)
+        failed = store.json(store.get("baseline-attempt/baseline/subset"))
+        assert failed["status"] == "execution_failed" and failed["value"] is None
+        operations = controller.budget.summary()
+        assert [r["key"] for r in operations if r["kind"] == "experiment"] == [
+            "experiment/baseline/subset"
+        ]
+        assert controller.run() == state
+        assert controller.budget.summary() == operations
+    finally:
+        store.close()
+
+
+def test_paper_manifest_does_not_allow_extended_search_or_meta_budgets(tmp_path):
+    controller, store, _ = make(tmp_path)
+    try:
+        frozen = controller.config.model_dump()
+        assert frozen["engineering_retries"] == 2 and frozen["meta_refinements"] == 1
+        for field, value in (
+            ("engineering_retries", 1), ("engineering_retries", 20),
+            ("meta_refinements", 0), ("meta_refinements", 2), ("mode", "research_until_accept"),
+        ):
+            with pytest.raises(ValidationError):
+                LiveSpec.model_validate({**frozen, field: value})
     finally:
         store.close()

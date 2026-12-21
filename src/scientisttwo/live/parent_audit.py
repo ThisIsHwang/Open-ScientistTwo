@@ -114,16 +114,25 @@ def _accepted_patch(store, key, row, proof):
         raise IntegrityError("Parent-edit response reference differs from its committed completion")
     response = AgentResult.model_validate(raw_response)
     request = store.json(proof["request_ref"])
-    if request.get("role") == "full_set_engineer":
+    role = request.get("role")
+    revision = role == "full_set_engineer" and key.endswith("/full_set_engineer")
+    phase_repair = not revision and role in {"subset_engineer", "full_set_engineer"}
+    if revision:
         from ..research.contracts import FullSetEngineering
         change = FullSetEngineering.model_validate(response.payload)
         if (request.get("schema") != FullSetEngineering.model_json_schema()
                 or canonical(change.change_plan) != canonical(proof["change_plan"])):
             raise IntegrityError("Full-set edit differs from its submitted plan or schema")
         patch = change.patch
-    elif (request.get("role") == "engineer"
-            and request.get("schema", {}).get("title") == "EngineeredPatch"):
+    elif phase_repair or (role == "engineer" and request.get("schema", {}).get("title") == "EngineeredPatch"):
         from ..research.contracts import EngineeredPatch
+        if phase_repair:
+            phase = "subset" if role == "subset_engineer" else "full"
+            inputs = request["inputs"]
+            if (key != proof["parent_trial_id"] + "/repair"
+                    or inputs["feedback"]["observation"]["phase"] != phase
+                    or request["schema"] != EngineeredPatch.model_json_schema()):
+                raise IntegrityError("Search engineer does not match its phase or patch contract")
         patch = EngineeredPatch.model_validate(response.payload).patch()
     else:
         patch = ParentPatch.model_validate(response.payload)
@@ -132,14 +141,19 @@ def _accepted_patch(store, key, row, proof):
     if (store.get("request/" + proof["response_key"]) != proof["request_ref"]
             or agent_row["input_hash"] != digest(canonical(request))):
         raise IntegrityError("Parent-edit response is bound to a different agent request")
-    if request.get("role") not in {"implement", "engineer", "full_set_engineer", "ablation_coder", "rebuttal_coder"}:
+    if request.get("role") not in {"implement", "engineer", "subset_engineer", "full_set_engineer", "ablation_coder", "rebuttal_coder"}:
         raise IntegrityError("Parent-edit patch came from an unsupported agent role")
     if row["input_hash"] != digest(canonical({"parent_ref": proof["parent_source_ref"],
                                               "patch": patch.model_dump()})):
         raise IntegrityError("Parent-edit completion inputs differ from its parent and patch")
     if request["inputs"]["parent"]["parent_source_ref"] != proof["parent_source_ref"]:
         raise IntegrityError("Parent-edit request supplied a different parent source")
-    if (request["role"] != "full_set_engineer"
+    if phase_repair and inputs["change_plan"] is None:
+        paths = sorted({edit.path for edit in patch.edits})
+        if (phase != "full" or proof["change_plan"]["changed_files"] != paths
+                or not set(paths) <= set(inputs["parent"]["editable_paths"])):
+            raise IntegrityError("Full-set seed patch exceeds its task scope")
+    elif (not revision
             and canonical(request["inputs"]["change_plan"]) != canonical(proof["change_plan"])):
         raise IntegrityError("Parent-edit proof changed the independently declared change plan")
     return patch, request
@@ -223,7 +237,7 @@ def audit_parent_edits(store, adapter):
         options = {"materialize": materialize, "editable_paths": paths}
         plan = ParentChangePlan.model_validate(proof["change_plan"])
         declared = plan.changed_files
-        if request["role"] == "engineer":
+        if request["role"] == "engineer" or request["schema"].get("title") == "EngineeredPatch":
             declared = sorted({edit.path for edit in patch.edits})
             if not set(declared) <= set(plan.changed_files):
                 raise IntegrityError("Parent-edit repair exceeds the independently planned file scope")
@@ -237,7 +251,7 @@ def audit_parent_edits(store, adapter):
                     raise IntegrityError("Agent parent context differs from exact frozen parent source")
                 reproduced, replay = apply_parent_patch(scratch, parent, proof["parent_source_ref"],
                     patch, declared_paths=declared, **options)
-                if request["role"] == "full_set_engineer":
+                if request["role"] in {"subset_engineer", "full_set_engineer"}:
                     replay["executable_change_check"] = validate_executable_parent_change(
                         scratch, proof["parent_source_ref"], replay["candidate_source_ref"]
                     )

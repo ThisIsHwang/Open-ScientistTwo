@@ -105,7 +105,7 @@ def register_writer_comparisons(store, ledger, baselines):
         if ref is None:
             continue
         request = store.json(ref)
-        if request.get("role") != "critic":
+        if request.get("role") not in {"critic", "subset_critic", "full_set_critic"}:
             continue
         context = request.get("inputs", {}).get("parent_comparison")
         if not isinstance(context, dict) or context.get("status") != "available":

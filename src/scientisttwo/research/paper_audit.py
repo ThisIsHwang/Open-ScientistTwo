@@ -12,7 +12,7 @@ from pydantic import Field, StrictBool
 
 from ..live.evaluation import metric_specs, observation_metrics
 from ..live.models import LiveSpec
-from ..models import Record
+from ..models import CriticDecision, Record
 from ..store import IntegrityError, Store, canonical, digest
 from . import diagram, paper_tools
 from .manuscript import PUBLISHED_TARGET, verify_evidence_ledger
@@ -290,7 +290,7 @@ def _verified_seed_order(store, config):
     return sorted(accepted.values(), key=lambda item: (-item[1], item[0]))
 
 
-def _verify_repair(store, previous, current, *, repair_paths=None):
+def _verify_repair(store, previous, current, *, repair_paths=None, phase_specific=False):
     """Bind the critic strategy, revised hypothesis and executable to the same repair."""
     from .audit import _agent
     from .contracts import EngineeredCandidate, EngineeredPatch, engineered_idea, recorded_hypothesis
@@ -298,6 +298,18 @@ def _verify_repair(store, previous, current, *, repair_paths=None):
     key = previous["id"] + "/repair"
     request, response = _agent(store, key)
     inputs = request["inputs"]
+    phase = previous["result"]["phase"]
+    expected_role = "engineer"
+    if phase_specific:
+        expected_role = "subset_engineer" if phase == "subset" else "full_set_engineer"
+        patched = phase == "full" or repair_paths is not None
+        schema = EngineeredPatch if patched else EngineeredCandidate
+        require(
+            request["schema"] == schema.model_json_schema() and ("parent" in inputs) == patched
+            and current["result"]["phase"] == phase
+            and paper_tools.revises_hypothesis(inputs, response.get("revised_hypothesis")),
+            "engineering repair phase, schema or revised hypothesis changed: " + key,
+        )
     if repair_paths is not None:
         require("parent" in inputs and inputs["change_plan"]["changed_files"] == repair_paths,
                 "engineering repair scope changed: " + key)
@@ -306,12 +318,23 @@ def _verify_repair(store, previous, current, *, repair_paths=None):
         proof = store.cached("parent-edit/" + key, {
             "parent_ref": repair.parent_source_ref, "patch": repair.patch().model_dump(),
         })
-        require(proof and proof["parent_trial_id"] == previous["id"], "wrong repair parent")
-        require(
-            proof["change_plan"] == inputs["change_plan"]
-            and {edit.path for edit in repair.edits} <= set(inputs["change_plan"]["changed_files"]),
-            "engineering repair exceeds the approved file scope: " + key,
-        )
+        require(proof and proof["parent_trial_id"] == previous["id"]
+                and inputs["parent"]["trial_id"] == previous["id"]
+                and store.json(proof["parent_candidate_ref"]) == previous["candidate"],
+                "wrong repair parent")
+        paths = {edit.path for edit in repair.edits}
+        if phase_specific and repair_paths is None:
+            require(
+                inputs["change_plan"] is None and paths <= set(inputs["parent"]["editable_paths"])
+                and proof["change_plan"]["changed_files"] == sorted(paths),
+                "full-set seed repair exceeds the approved file scope: " + key,
+            )
+        else:
+            require(
+                proof["change_plan"] == inputs["change_plan"]
+                and paths <= set(inputs["change_plan"]["changed_files"]),
+                "engineering repair exceeds the approved file scope: " + key,
+            )
         candidate = store.json(proof["candidate_ref"])
     else:
         repair = EngineeredCandidate.model_validate(response)
@@ -319,7 +342,7 @@ def _verify_repair(store, previous, current, *, repair_paths=None):
         candidate = repair.candidate().model_dump()
     expected = engineered_idea(recorded_hypothesis(previous["idea"]), repair.revised_hypothesis)
     require(
-        request["role"] == "engineer"
+        request["role"] == expected_role
         and inputs["idea"] == previous["idea"]
         and inputs["feedback"]["observation"] == previous["result"]
         and inputs["critique"] == previous["decision"]
@@ -377,6 +400,7 @@ def _verify_search(store, config):
     sign = 1 if problem.direction == "maximize" else -1
     from .stages import legacy_proposal_identity, proposal_identity
     history, successes = [], []
+    expected_repairs = set()
     winners = set()
     protocol = store.json(store.get("paper/protocol"))
     distinct = protocol.get("idea_pool") == "distinct_hypotheses"
@@ -391,6 +415,9 @@ def _verify_search(store, config):
     if config.workflow.version == 2:
         require(distinct, "missing idea set policy")
     engineered = protocol.get("engineering") == "hypothesis_and_code"
+    phase_specific = protocol.get("search_roles") == "phase_specific"
+    require("search_roles" not in protocol or (phase_specific and engineered),
+            "unknown phase-specific search contract")
     if config.workflow.novelty_attempts is None:
         require(protocol.get("novelty_stage") == "seed_only" and protocol.get("seed_query") == "proposal",
                 "missing seed collection protocol")
@@ -405,7 +432,8 @@ def _verify_search(store, config):
         if engineered and history:
             previous = store.cached("live-trial/" + history[-1], {"key": history[-1]})
             if previous["decision"]["decision"] == "Engineer":
-                _verify_repair(store, previous, saved, repair_paths=repair_paths)
+                _verify_repair(store, previous, saved, repair_paths=repair_paths,
+                               phase_specific=phase_specific)
         result = _observation(store, key)
         require(
             result.id == key
@@ -459,8 +487,18 @@ def _verify_search(store, config):
             expected = "Bad"
         if expected == "Engineer" and not can_engineer:
             expected = "Bad"
+        expected_role = "critic"
+        if phase_specific:
+            expected_role = "subset_critic" if phase == "subset" else "full_set_critic"
+            require(request["schema"] == CriticDecision.model_json_schema()
+                    and inputs["stage_contract"]["current_phase"] == phase
+                    and inputs["candidate"] == saved["candidate"],
+                    "critic differs from its phase, implementation or decision contract: " + key)
+            if expected == "Engineer":
+                require(critique == saved["decision"], "engineering strategy changed: " + key)
+                expected_repairs.add("live-agent/" + key + "/repair")
         require(
-            request["role"] == "critic"
+            request["role"] == expected_role
             and decision == expected
             and (not engineered or inputs["idea"] == saved["idea"])
             and inputs["can_engineer"] is can_engineer
@@ -594,6 +632,12 @@ def _verify_search(store, config):
         if len(winners) == config.success_target:
             break
     require(not plans, "unexpected search round after termination")
+    if phase_specific:
+        # Successful agent responses are distinct from transport retries of the
+        # same request. Reject orphaned repairs and extra output-correction turns.
+        repairs = store.db.execute("SELECT key FROM calls WHERE key GLOB 'live-agent/search/*/repair*'")
+        require({row[0] for row in repairs} == expected_repairs,
+                "expected one repair per Engineer decision")
     for prefix in ("live-trial/", "development/"):
         keys = store.db.execute("SELECT key FROM calls WHERE key LIKE ?", (prefix + "search/%",))
         require(

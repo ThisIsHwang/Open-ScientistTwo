@@ -32,6 +32,7 @@ CODING = frozenset(
         "baseline_engineer",
         "implement",
         "engineer",
+        "subset_engineer",
         "full_set_coder",
         "full_set_engineer",
         "ablation_coder",
@@ -72,6 +73,12 @@ def enabled(role, inputs):
     )
 
 
+def revises_hypothesis(inputs, proposed):
+    """Check that the repair states a revision. The critic judges scientific merit."""
+    current = inputs["idea"]["hypothesis"]
+    return isinstance(proposed, str) and bool(proposed.strip()) and proposed.split() != current.split()
+
+
 def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
@@ -106,6 +113,8 @@ def catalog(schema):
                        else "patch and change_plan to null. Keep the screened hypothesis unchanged.")
     elif "patch" in fields:
         submission += " Submit idea, change_plan and the matching parent patch together."
+    elif "revised_hypothesis" in fields:
+        submission += " Submit a revised hypothesis together with the repaired implementation."
     elif "supported" in fields:
         submission += " This is a read-only audit. Submit only the verdict and requested findings."
     elif "output" in fields:
@@ -316,6 +325,10 @@ class Workspace:
         raw = encode(artifact)
         if len(raw) > MAX_ARTIFACT:
             raise ValueError("Structured output exceeds the relay limit")
+        if "revised_hypothesis" in artifact and not revises_hypothesis(
+            self.inputs, artifact["revised_hypothesis"]
+        ):
+            raise ValueError("Revise the hypothesis alongside the repaired code")
         if ("scaling_paths" in self.inputs and "action" in artifact
                 and "patch" in artifact and "revised_idea" not in artifact):
             if artifact["action"] == "ScalingPatch":

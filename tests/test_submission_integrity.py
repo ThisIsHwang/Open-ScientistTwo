@@ -58,7 +58,8 @@ def test_seed_and_evolved_ideas_share_the_executed_subset_parent(tmp_path):
                 evolved.append(inputs["parent"]["parent_source_ref"])
             if role == "implement" and "parent" in inputs:
                 assert inputs["parent"]["parent_source_ref"] == evolved[-1]
-            if role == "critic" and inputs["stage_contract"]["current_phase"] == "full":
+            if role == "full_set_critic":
+                assert inputs["stage_contract"]["current_phase"] == "full"
                 assert inputs["stage_contract"]["reference_role"] == "published_full_set"
                 assert inputs["stage_contract"]["reference_observation_id"] is None
                 assert "reproduced_delta" not in inputs["comparison"]
