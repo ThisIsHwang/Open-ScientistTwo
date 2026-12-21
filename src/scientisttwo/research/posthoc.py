@@ -5,7 +5,7 @@ from ..live.adapters import implementation_identity, load_development
 from ..live.models import LiveSpec
 from ..live.runtime import Budget, DevelopmentRunner, LiveBudgetExhausted
 from ..store import IntegrityError, canonical
-from . import score_replay
+from . import coe, score_replay
 from .paper import PaperStages
 from .policy import PAPER_PROFILE
 
@@ -49,7 +49,8 @@ def verify_scores(controller):
         raise
     store.set("paper/posthoc-complete", ref)
     store.set("paper/posthoc-status", "pass")
-    return {"status": "pass", "verified_score_replays": len(checks), "score_replay_ref": ref}
+    return {"status": "pass", "verified_score_replays": len(checks), "score_replay_ref": ref,
+            **coe.assess(store, len(checks))}
 
 
 def run_posthoc(store):

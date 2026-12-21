@@ -2,7 +2,8 @@
 
 import pytest
 
-from scientisttwo.research.paper import EvidenceUnavailable
+from scientisttwo.research.coe import DIMENSIONS, assess, result_stands
+from scientisttwo.research.paper import EvidenceUnavailable, FINAL_REVIEW
 from scientisttwo.research.posthoc import verify_scores
 from scientisttwo.research.paper_audit import verify_paper
 from scientisttwo.research.score_replay import reported_observations
@@ -36,12 +37,17 @@ def test_final_score_replay_follows_meta_covers_reported_dependencies_and_resume
     state = controller.run()
     assert state["outcome"] == "development_improvement", state
     assert not replays and not store.get("live_frozen") and not store.get("live_final")
-    assert verify_paper(store, controller.config)[0]["posthoc_score_verification"] == "not_run"
+    audit = verify_paper(store, controller.config)[0]
+    assert audit["posthoc_score_verification"] == "not_run"
+    assert not audit["result_stands"]
+    assert audit["coe_checks"]["score_verification"] == "unverified"
     store.set("paper/posthoc-status", "pass")
     with pytest.raises(IntegrityError, match="Missing post-hoc"):
         verify_paper(store, controller.config)
     store.set("paper/posthoc-status", "not_run")
-    verify_scores(controller)
+    verified = verify_scores(controller)
+    assert verified["result_stands"] is True and verified["coe_checks"] == dict.fromkeys(DIMENSIONS, "pass")
+    assert verified["coe_report_refs"] == [store.get("paper/integrity/" + FINAL_REVIEW)]
     proof = store.json(store.get("paper/current_integrity"))
     ref = store.get("paper/score_replay")
     receipt = store.json(ref)
@@ -49,7 +55,8 @@ def test_final_score_replay_follows_meta_covers_reported_dependencies_and_resume
     best = proof["candidate_id"]
     assert {best, "method/0/ablation/0/0/control", "method/0/rebuttal/0/0/control"} <= checks.keys()
     assert len(checks) == len(set(replays)) == len(replays)
-    assert verify_paper(store, controller.config)[0]["verified_score_replays"] == len(checks)
+    audit = verify_paper(store, controller.config)[0]
+    assert audit["verified_score_replays"] == len(checks) and audit["result_stands"] is True
     assert controller.run() == state
     store.set("paper/posthoc-complete", None)
     with pytest.raises(IntegrityError, match="Missing post-hoc"):
@@ -100,6 +107,8 @@ def test_score_drift_prevents_verified_publication_even_if_aggregate_is_unchange
     assert store.get("paper/result") and not store.get("live_final")
     assert store.get("live_state") == state
     assert store.get("paper/posthoc-status") == "failed"
+    assert assess(store, 0)["result_stands"] is False
+    assert assess(store, 0)["coe_checks"]["score_verification"] == "fail"
     assert not store.get("paper/score_replay")
 
 
@@ -117,3 +126,36 @@ def test_score_audit_covers_supplied_results_without_an_indexer_role(study):
     store.set("paper/score_replay", store.put_json(receipt))
     with pytest.raises(IntegrityError, match="Score replay differs"):
         verify_paper(store, controller.config)
+
+
+def test_posthoc_verdict_requires_explicit_pass_in_all_four_dimensions():
+    import itertools
+
+    for statuses in itertools.product(("pass", "fail", "unverified", None), repeat=4):
+        outcomes = {k: v for k, v in zip(DIMENSIONS, statuses, strict=True) if v}
+        assert result_stands(outcomes) is (statuses == ("pass",) * 4)
+
+
+def test_only_retained_correction_decides_the_posthoc_verdict(study):
+    controller, store, roles = study
+    from scientisttwo.research.paper import FINAL_CORRECTION
+
+    original = controller.backend.responder
+
+    def correction(role, inputs):
+        response = original(role, inputs)
+        if role == "paper_alignment" and roles.count(role) == 1:
+            response.update(supported=False, corrections=["Clarify how the control was run."])
+        return response
+
+    controller.backend.responder = correction
+    state = controller.run()
+    assert state["status"] == "complete"
+    audit = verify_scores(controller)
+    reports = [store.get("paper/integrity/" + stage) for stage in (FINAL_REVIEW, FINAL_CORRECTION)]
+    assert audit["coe_report_refs"] == reports
+    assert store.json(reports[0])["alignment"]["supported"] is False
+    assert store.json(reports[1])["alignment"]["supported"] is True
+    assert audit["result_stands"] and store.get("live_state") == state
+    store.set("paper/integrity/" + FINAL_CORRECTION, None)
+    assert not assess(store, audit["verified_score_replays"])["result_stands"]

@@ -137,6 +137,12 @@ def write_report(store, config, synthetic):
             "stanford": store.get("paper/stanford"),
             "scope": "Simulation with Codex max. Scientific judgments require independent validation.",
         }
+        if protocol.get("posthoc_score_verification") == "separate":
+            from ..research import coe, score_replay
+            count = 0
+            if verification == "pass":
+                count = score_replay.verify(store, config, paper_record("current_integrity"))
+            summary["scientisttwo"].update(coe.assess(store, count))
     ref = store.put_json(summary, "live-summary")
     store.set("live_summary_ref", ref)
     (store.root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -190,6 +196,11 @@ def write_report(store, config, synthetic):
     if store.get("paper/result"):
         lines += ["", "## Post-hoc score verification", "",
                   summary["scientisttwo"]["posthoc_score_verification"]]
+        if "coe_checks" in summary["scientisttwo"]:
+            verdict = summary["scientisttwo"]
+            lines += ["", "## Post-hoc integrity checks", ""]
+            lines += [f"- {name} — {status}" for name, status in verdict["coe_checks"].items()]
+            lines += ["", "Result stands — " + str(verdict["result_stands"]).lower()]
     for label, result in (store.get("live_final") or {}).items():
         lines.append(
             f"- {label}: {result['status']}; score {result.get('score')}. [Native report](final/{label}/report.md)."

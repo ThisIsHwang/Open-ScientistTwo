@@ -1243,6 +1243,8 @@ def verify_paper(store, config):
                     "Missing post-hoc score verification")
             report["verified_score_replays"] = 0
         report["posthoc_score_verification"] = status
+        from .coe import assess
+        report.update(assess(store, report["verified_score_replays"]))
     elif protocol.get("score_replay") == score_replay.POLICY:
         report["verified_score_replays"] = score_replay.verify(store, config, integrity)
     elif store.get("paper/score_replay") or "score_replay" in protocol:
