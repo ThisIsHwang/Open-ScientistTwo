@@ -172,11 +172,12 @@ class ResearchController(ResearchStages):
             {"id": "task", "title": config.native.task_id, "text": self._task_source_text()},
             *[s.model_dump() for s in config.sources],
         ]
-
         if self.paper_mode:
-            problem = config.workflow.paper
-            self.sources.append({"id": "original-paper", "title": problem.title,
-                                 "url": problem.url, "text": problem.problem})
+            # A custom task context need not describe the publication or metric.
+            # Expose its frozen target alongside the text, without review material.
+            problem = self.experiment_problem()
+            self.sources.append({"id": "original-paper", "text": problem.pop("problem"), **problem})
+        self._initial_sources = deepcopy(self.sources)
 
     def _task_source_text(self):
         context = self.adapter.context()
@@ -332,8 +333,8 @@ class ResearchController(ResearchStages):
         if request_guard is not None:
             request_guard(raw_request)
         raw_ref = self.store.put_json(raw_request, "agent-raw-request")
-        if self.paper_attempts and self.store.get("raw_request/" + key) not in (None, raw_ref):
-            raise IntegrityError("Local Codex raw request changed on resume")
+        if self.store.get("raw_request/" + key) not in (None, raw_ref):
+            raise IntegrityError("Checkpoint raw request changed on resume: " + key)
         self.store.set("raw_request/" + key, raw_ref)
         inputs, changes = present_inputs(
             role,
@@ -348,8 +349,8 @@ class ResearchController(ResearchStages):
         )
         request = {**raw_request, "inputs": inputs}
         request_ref = self.store.put_json(request, "agent-request")
-        if self.paper_attempts and self.store.get("request/" + key) not in (None, request_ref):
-            raise IntegrityError("Local Codex request changed on resume")
+        if self.store.get("request/" + key) not in (None, request_ref):
+            raise IntegrityError("Checkpoint request changed on resume: " + key)
         self.store.set("request/" + key, request_ref)
         proof = {
             "raw_request_ref": raw_ref,
@@ -453,7 +454,9 @@ class ResearchController(ResearchStages):
         raise BackendError("Model retry limit exhausted: " + key)
 
     def comparison(self, result, reference):
-        if self.research_enabled and callable(getattr(self.adapter, "compare", None)):
+        # Paper comparisons always follow the frozen direction and guardrails.
+        # Adapters calculate the scores. Only pilot protocols own custom gates.
+        if self.research_enabled and not self.paper_mode and callable(getattr(self.adapter, "compare", None)):
             return self.adapter.compare(result, reference)
         return compare_observations(self.config.development, result, reference)
 
@@ -466,8 +469,10 @@ class ResearchController(ResearchStages):
             "decision": decision.model_dump(),
             "parents": list(parents),
         }
+        saved = self.store.cache("live-trial/" + key, {"key": key}, trial)
+        if canonical(saved) != canonical(trial):
+            raise IntegrityError("Trial differs from its committed checkpoint: " + key)
         self.trials.append(trial)
-        self.store.cache("live-trial/" + key, {"key": key}, trial)
         self.store.event("decision/" + key, self.store.get("live_state")["stage"], decision.reason)
         return trial
 
@@ -602,6 +607,10 @@ class ResearchController(ResearchStages):
 
     @staticmethod
     def validate_change_plan(change, parent):
+        if isinstance(change, PaperMethodChange) and (
+            not proposal_identity(change.idea.hypothesis) or not proposal_identity(change.idea.title)
+        ):
+            raise AgentOutputError("Supply a nonempty title and hypothesis for the proposed change")
         if not set(change.change_plan.changed_files) <= set(parent["editable_paths"]):
             raise AgentOutputError("Method change plan exceeds the supplied parent's editable files")
 
@@ -711,6 +720,9 @@ class ResearchController(ResearchStages):
             if phase == "full" and self.research_enabled:
                 if trial is None:
                     raise IntegrityError("Full-stage handoff requires a committed screened trial")
+                if self.paper_mode:
+                    # Subset repairs may have consumed the original estimate.
+                    self.admit_block(key + "/full-handoff/admission", model_calls=3, experiments=1)
                 candidate, revised_idea, handoff_plan = self.research_handoff(key + "/full-handoff", trial)
                 if self.paper_mode:
                     # Preserve the source-edit lineage and also record the
@@ -792,6 +804,9 @@ class ResearchController(ResearchStages):
                     break
                 if decision.decision != "Engineer" or attempt == self.config.engineering_retries:
                     return None
+                if self.paper_mode:
+                    # Charge no new repair without room for its execution, rules and critic.
+                    self.admit_block(step + "/repair-admission", model_calls=3, experiments=1)
                 repair_inputs = {
                     "feedback": self.feedback(result), "critique": decision.model_dump(),
                 }
@@ -1687,6 +1702,8 @@ class ResearchController(ResearchStages):
                 if compiler._image(self.config.workflow.compiler_image) != self.config.workflow.compiler_image:
                     raise ValueError("Required compiler image identity differs from its frozen digest")
             # A source-tree adapter can bind its store-local immutable base during preflight.
+            # Re-enter retrieved papers only when their stage is replayed.
+            self.sources = deepcopy(self._initial_sources)
             self.sources[0]["text"] = self._task_source_text()
             if self.paper_mode and self.store.get("paper/result"):
                 return self.finish("development_improvement", "Completed full benchmark and manuscript")
@@ -1758,8 +1775,13 @@ class ResearchController(ResearchStages):
                 "Reproduce the reference on subset and full data" if need_full
                 else "Reproduce the reference on the subset. Use the publication for full-set promotion.",
             )
+            phases = ("subset", "full") if need_full else ("subset",)
+            if self.paper_mode:
+                # One coding assignment, then one execution and rules check per reference.
+                self.admit_block("baseline/reproduction", model_calls=1 + len(phases),
+                                 experiments=len(phases))
             base = self.research_baseline() if self.research_enabled else self.adapter.baseline()
-            for phase in (("subset", "full") if need_full else ("subset",)):
+            for phase in phases:
                 if self.research_enabled:
                     base, self.baselines[phase] = self.research_baseline_result(base, phase)
                 else:

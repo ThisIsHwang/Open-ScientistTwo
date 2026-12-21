@@ -108,6 +108,12 @@ class PaperLimitationAssessment(LimitationAssessment):
     # Appendix A.2 limits extraction rounds, not cumulative findings.
     limitations: list[str] = Field(min_length=1)
 
+    @model_validator(mode="after")
+    def nonblank_findings(self):
+        if any(not finding.strip() for finding in self.limitations):
+            raise ValueError("A paper limitation cannot be blank")
+        return self
+
 
 class ControlPlan(Record):
     purpose: str

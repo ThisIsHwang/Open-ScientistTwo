@@ -55,6 +55,8 @@ class PaperProblem(Record):
 
     @model_validator(mode="after")
     def validate_task(self):
+        if any(not value.strip() for value in (self.title, self.problem, self.table, self.metric)):
+            raise ValueError("A paper requires a nonblank title, problem, table and primary metric")
         if date.fromisoformat(self.review_cutoff) > datetime.now(timezone.utc).date():
             raise ValueError("The review cutoff cannot be in the future")
         if self.benchmark_id and self.benchmark_id.startswith("h100-"):

@@ -10,15 +10,15 @@ from typing import Literal
 
 from pydantic import Field, StrictBool
 
-from ..live.evaluation import metric_specs, observation_metrics
-from ..live.models import LiveSpec
+from ..live.evaluation import compare_observations, metric_specs, observation_metrics
+from ..live.models import Candidate, LiveSpec
 from ..models import CriticDecision, Record
 from ..store import IntegrityError, Store, canonical, digest
 from . import diagram, paper_tools
 from .manuscript import PUBLISHED_TARGET, verify_evidence_ledger
 from .paper import (
     TableReading, ablation_reference, approved_screen, executed_proposal, finding_cleared,
-    reference_packet,
+    published_comparison, reference_packet,
 )
 from .policy import PAPER_PROFILE, benchmark_titles
 from .scholarpeer.prompts import BUNDLE_SHA256
@@ -392,6 +392,59 @@ def _verify_scaling_handoff(store, prefix, screened, request, change):
         )
 
 
+def _search_screen(store, observation, candidate, purpose):
+    """Bind both approved and rejected executions to the actual rule checker."""
+    from .audit import _agent
+
+    key = observation.id
+    request, answer = _agent(store, key + "/rules")
+    inputs = request["inputs"]
+    record = store.get("paper/rules/" + key)
+    require(record and request["role"] == "paper_rules" and inputs["purpose"] == purpose
+            and canonical(inputs["candidate"]) == canonical(candidate)
+            and canonical(candidate) == canonical(executed_proposal(store, observation))
+            and canonical(inputs["result"]) == canonical(observation)
+            and store.json(record)["decision"] == answer,
+            "specification check differs from the executed " + purpose + ": " + key)
+    return approved_screen(store, observation)
+
+
+def _search_references(store, config, grid):
+    """Reconcile the same baseline even when no candidate reaches selection."""
+    from .audit import _agent, _observation
+
+    reference = store.get("paper/baseline")
+    require(reference, "missing baseline")
+    record = store.json(reference)
+    require(record["published"] == config.workflow.paper.model_dump(), "altered published reference")
+    measured = record["reproduced"]
+    relative = any(rule.max_degradation is not None for rule in metric_specs(config).values())
+    require(set(measured) == ({"subset", "full"} if relative else {"subset"}),
+            "wrong set of measured baseline phases")
+    request, response = _agent(store, "baseline/reconstruct")
+    require(request["role"] == "baseline_coder"
+            and request["inputs"]["plan"]["mode"] == config.workflow.baseline_mode,
+            "wrong baseline coding assignment")
+    candidate = Candidate.model_validate(response)
+    references = {}
+    for phase, raw in measured.items():
+        key = "baseline/" + phase
+        obs = _observation(store, key)
+        require(obs.id == key and obs.phase == phase and obs.status == "success"
+                and canonical(obs) == canonical(raw), "altered measured reference: " + key)
+        require(_search_screen(store, obs, candidate, "reproduction"),
+                "unapproved measured reference: " + key)
+        try:
+            observation_metrics(config, obs)
+            if grid is not None:
+                from ..live.benchmark_grid import verify_observation
+                verify_observation(config, obs, grid)
+        except ValueError as error:
+            raise IntegrityError("Invalid measured reference: " + key) from error
+        references[phase] = obs
+    return references
+
+
 def _verify_search(store, config):
     """Replay the phase transitions and derive search successes from committed trials."""
     from .audit import _agent, _observation
@@ -401,6 +454,7 @@ def _verify_search(store, config):
     from .stages import legacy_proposal_identity, proposal_identity
     history, successes = [], []
     expected_repairs = set()
+    expected_calls = set()
     winners = set()
     protocol = store.json(store.get("paper/protocol"))
     distinct = protocol.get("idea_pool") == "distinct_hypotheses"
@@ -410,10 +464,15 @@ def _verify_search(store, config):
     identity = proposal_identity if by_candidate else legacy_proposal_identity
     reference_policy = protocol.get("promotion_reference")
     require(reference_policy in (None, "subset_local_full_published"), "unknown promotion reference")
-    if reference_policy:
-        measured = store.json(store.get("paper/baseline"))["reproduced"]
     if config.workflow.version == 2:
         require(distinct, "missing idea set policy")
+        require(reference_policy, "missing promotion reference")
+    grid = None
+    if reference_policy:
+        if protocol.get("evaluation") == "original_benchmark_grid":
+            from ..live.benchmark_grid import require_paper_grid, verify_observation
+            grid = require_paper_grid(config, verify_files=False)
+        references = _search_references(store, config, grid)
     engineered = protocol.get("engineering") == "hypothesis_and_code"
     phase_specific = protocol.get("search_roles") == "phase_specific"
     require("search_roles" not in protocol or (phase_specific and engineered),
@@ -445,30 +504,38 @@ def _verify_search(store, config):
         history.append(key)
         known.add(identity(saved["idea"]["hypothesis"]))
         decision = saved["decision"]["decision"]
-        if result.status == "success" and not approved_screen(store, result):
-            require(
-                store.get("paper/rules/" + key) and decision == "Bad", "unscreened trial " + key
-            )
-            return decision
+        if result.status == "success":
+            expected_calls.add(key + "/rules")
+            screen = (_search_screen(store, result, saved["candidate"], "search")
+                      if reference_policy else approved_screen(store, result))
+            if not screen:
+                require(store.get("paper/rules/" + key) and decision == "Bad",
+                        "unscreened trial " + key)
+                return decision
         offered.append(key)
+        expected_calls.add(key + "/critic")
         request, critique = _agent(store, key + "/critic")
         inputs = request["inputs"]
         if reference_policy:
             stage = inputs["stage_contract"]
-            if protocol.get("evaluation") == "original_benchmark_grid":
-                from ..live.benchmark_grid import require_paper_grid, verify_observation
-                grid = require_paper_grid(config, verify_files=False)
+            if grid is not None:
                 require(stage.get("benchmark_grid_sha256") == problem.benchmark_grid_sha256
                         and stage["declared_stage_seeds"] == list(grid.phase_seeds(phase)),
                         "benchmark protocol was not supplied to the critic")
                 if result.status == "success":
                     verify_observation(config, result, grid)
-            local = measured.get(phase)
+            local = references.get(phase)
+            comparison = compare_observations(config, result, local) if local is not None else None
+            comparison = published_comparison(
+                config, result, comparison, synthetic=protocol.get("synthetic") is True
+            )
+            require(canonical(inputs.get("comparison")) == canonical(comparison),
+                    "critic comparison differs from the measured evidence: " + key)
             guard = stage.get("guardrail_reference")
             if phase == "subset":
                 require(local and stage["reference_role"] == "baseline"
-                        and stage["reference_observation_id"] == local["id"]
-                        and stage["reference_protocol"]["hash"] == local["protocol_hash"]
+                        and stage["reference_observation_id"] == local.id
+                        and stage["reference_protocol"]["hash"] == local.protocol_hash
                         and guard is None, "wrong subset reference: " + key)
             else:
                 require(stage["reference_role"] == "published_full_set"
@@ -478,8 +545,8 @@ def _verify_search(store, config):
                             "table": problem.table, "paired": False,
                         }, "wrong publication reference: " + key)
                 require((guard is None and local is None) or (
-                    guard and local and guard["observation_id"] == local["id"]
-                    and guard["protocol"]["hash"] == local["protocol_hash"]
+                    guard and local and guard["observation_id"] == local.id
+                    and guard["protocol"]["hash"] == local.protocol_hash
                     and "matched_guardrail_protocol" in stage["required_current_evidence"]
                 ), "wrong relative guardrail reference: " + key)
         expected = critique["decision"]
@@ -497,6 +564,9 @@ def _verify_search(store, config):
             if expected == "Engineer":
                 require(critique == saved["decision"], "engineering strategy changed: " + key)
                 expected_repairs.add("live-agent/" + key + "/repair")
+                expected_calls.add(key + "/repair")
+            elif expected == critique["decision"]:
+                require(critique == saved["decision"], "critic feedback changed: " + key)
         require(
             request["role"] == expected_role
             and decision == expected
@@ -545,6 +615,7 @@ def _verify_search(store, config):
             require(type(count) is int and count >= 0, "invalid evolution replacement count")
             for attempt in range(count + 1):
                 name = f"evolve/{k}" + (f"/replacement/{attempt}" if attempt else "")
+                expected_calls.add(name)
                 evolution, evolved = _agent(store, name)
                 inputs = evolution["inputs"]
                 require(
@@ -553,10 +624,22 @@ def _verify_search(store, config):
                     and [d["trial_id"] for d in inputs["diagnostics"]] == offered,
                     "evolution history changed",
                 )
+                if phase_specific:
+                    for trace in inputs["attempts"]:
+                        key = trace["id"]
+                        saved = store.cached("live-trial/" + key, {"key": key})
+                        summary = trace["candidate"]
+                        require(
+                            {**trace, "candidate": saved["candidate"]} == saved
+                            and summary.get("proposal_sha256") == digest(canonical(saved["candidate"]))
+                            and store.json(summary["proposal_artifact_ref"]) == saved["candidate"],
+                            "evolution trace changed: " + key,
+                        )
                 if distinct:
                     hypothesis = evolved["idea"]["hypothesis"]
                     require(
-                        inputs.get("duplicate_hypothesis") == previous
+                        identity(hypothesis) and identity(evolved["idea"]["title"])
+                        and inputs.get("duplicate_hypothesis") == previous
                         and (identity(hypothesis) in known) == (attempt < count),
                         "invalid evolution duplicate or replacement",
                     )
@@ -568,7 +651,9 @@ def _verify_search(store, config):
             prefix = f"search/{k}/{j}"
             repair_paths = None
             if ranked:
+                expected_calls.add(prefix + "/implement")
                 request, _ = _agent(store, prefix + "/implement")
+                require(request["role"] == "implement", "wrong subset coder: " + prefix)
                 idea = request["inputs"]["idea"]
                 if proposal["kind"] == "seed":
                     require(
@@ -594,6 +679,7 @@ def _verify_search(store, config):
             if not evaluate(prefix, "subset", proposal["title"], repair_paths=repair_paths):
                 continue
             handoff = prefix + "/full-handoff"
+            expected_calls.add(handoff)
             request, change = _agent(store, handoff)
             require(
                 request["role"] == "full_set_coder"
@@ -646,6 +732,7 @@ def _verify_search(store, config):
         )
     require(store.get("paper/successes") == successes, "invalid full-set successes")
     if successes:
+        expected_calls.add("selection/review")
         request, selection = _agent(store, "selection/review")
         require(
             request["role"] == "selection_review"
@@ -654,6 +741,29 @@ def _verify_search(store, config):
             and selection["selected_id"] in successes,
             "selector did not receive all full-set successes",
         )
+        if phase_specific:
+            from .contracts import SelectionReview
+            require(request["inputs"]["candidates"] == [
+                store.cached("live-trial/" + key, {"key": key}) for key in successes
+            ] and store.get("selection_review")
+                and SelectionReview.model_validate(selection).model_dump()
+                == store.json(store.get("selection_review")),
+                "selector candidates or decision changed")
+    if phase_specific:
+        # A planned second idea is skipped as soon as a seed meets S. Never
+        # accept a stray coder or critic call just because no trial was saved.
+        calls = store.db.execute(
+            "SELECT key FROM calls WHERE key GLOB 'live-agent/search/*' "
+            "OR key GLOB 'live-agent/evolve/*' OR key GLOB 'live-agent/selection/*'"
+        )
+        actual = {row[0].removeprefix("live-agent/") for row in calls}
+        for name in list(expected_calls):
+            accepted = store.get("accepted-agent-output/" + name)
+            if accepted:
+                correction = store.json(accepted)["correction"]
+                require(0 <= correction <= config.agent_output_retries, "unexpected output correction")
+                expected_calls.update(f"{name}/output-correction/{i}" for i in range(1, correction + 1))
+        require(actual == expected_calls, "unexpected or missing search agent invocation")
     return successes, len(winners)
 
 

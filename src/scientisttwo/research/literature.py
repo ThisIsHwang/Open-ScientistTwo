@@ -124,6 +124,8 @@ class NoveltyAssessment(Record):
 class SeedNoveltyAssessment(NoveltyAssessment):
     """Only the paper seed loop can act on a request to regenerate."""
 
+    score: float = Field(ge=0, le=10, strict=True)
+    confidence: float = Field(ge=0, le=1, strict=True)
     seed_decision: Literal["Accept", "Regenerate"]
     feedback: str = Field(min_length=1)
 

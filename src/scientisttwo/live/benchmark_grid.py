@@ -90,11 +90,17 @@ class BenchmarkGrid(Record):
         cells = self.selected(phase)
         if len(cells) != len(scores):
             raise ValueError("Incomplete set of benchmark scores")
+        # Validate each cell before averaging. A boolean, an extra metric or
+        # a missing secondary value must not disappear in the aggregate.
+        scores = [normalize_scores(development, score) for score in scores]
         weights = [cell.weight for cell in cells]
-        return normalize_scores(development, {
-            name: fmean((score[name] for score in scores), weights=weights)
-            for name in metric_specs(development)
-        })
+        try:
+            return normalize_scores(development, {
+                name: fmean((score[name] for score in scores), weights=weights)
+                for name in metric_specs(development)
+            })
+        except OverflowError as error:
+            raise ValueError("Benchmark cell aggregation overflowed") from error
 
     def public_grid(self):
         """Task details used by both the coding agents and the manuscript writer."""
