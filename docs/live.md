@@ -83,6 +83,14 @@ requires review. The watcher preserves the original evidence and limits.
 Create `runs/live-quadratic/.no-auto-resume` to prevent further restarts.
 Keep the watcher process running for the duration of the pilot.
 
+Direct local paper campaigns already handle [temporary controller service
+failures](scientisttwo.md#local-controller-recovery) within the live CLI.
+An optional watcher can cover an exit of the CLI process itself. For these
+campaigns, pass `--paper --allow-live --allow-literature-network`. The
+watcher only considers a campaign last recorded as running with its lock
+released. It stops on cancellation, a blocked state, exhausted controller
+restarts or a failed relaunch.
+
 Older campaigns need the exact implementation that created their manifest.
 For an older Codex pilot that omits effort, use its original CLI with
 `live-pilot resume` and pass the absolute path to this project's

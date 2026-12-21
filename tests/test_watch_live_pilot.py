@@ -120,7 +120,11 @@ def test_native_paper_watcher_requires_opt_in_and_resolved_search(watcher, pilot
     pilot.set("live_pilot_launch_ref", None)
     pilot.set("paper/protocol", pilot.put_json({"fixture": True}))
     assert watcher.inspect(pilot.root).action == "hold"
-    assert watcher.inspect(pilot.root, paper=True).action == "resume"
+    assert watcher.inspect(pilot.root, paper=True).action == "hold"
+    pilot.set("live_state", {"status": "blocked", "reason": "connection reset"})
+    assert watcher.inspect(pilot.root, paper=True).action == "hold"
+    pilot.set("live_state", {"status": "running", "stage": "draft"})
+    assert watcher.inspect(pilot.root, paper=True).reason == "missing_live_spec"
     pilot.set("research/literature/request/example", {"started": "fixture"})
     assert watcher.inspect(pilot.root, paper=True).reason == "literature_request_uncommitted"
     pilot.set("live_state", {"status": "complete", "outcome": "no_successful_idea"})

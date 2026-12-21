@@ -12,7 +12,12 @@ import subprocess
 import sys
 import time
 
-from scientisttwo.research.live_pilot import _validated_dispatches
+from scientisttwo.live.models import LiveSpec
+from scientisttwo.research import codex_retry, controller_resume
+from scientisttwo.research.live_pilot import (
+    LocalPaperPolicy, _validated_dispatches, _verify_prepared_sources, paper_dispatches,
+)
+from scientisttwo.store import Store
 from scientisttwo.studies import media_relay as relay
 
 
@@ -22,6 +27,13 @@ class Decision:
     reason: str
     calls: int = 0
     operations: int = 0
+
+
+class Checkpoint(Store):
+    """Read the locked database snapshot without initializing a new campaign."""
+
+    def __init__(self, root, db):
+        self.root, self.db = root, db
 
 
 def receipts(root):
@@ -69,9 +81,30 @@ def diagnose(root, db, *, paper=False):
     if active:
         reason = "model_outcome_uncommitted" if active[0] == "model" else "uncommitted_operation"
         return Decision("hold", reason)
-    if db.execute("SELECT 1 FROM live_operations WHERE kind='model' AND status!='success'").fetchone():
-        return Decision("hold", "failed_model_call")
     status = state.get("status")
+    direct = False
+    if paper:
+        # The live controller decides which service exceptions are recoverable.
+        # Never reclassify its blocked result, cancellation or exhausted retries.
+        if status != "running":
+            return Decision("hold", "paper_controller_stopped")
+        if controller_resume.resume_count(db) >= controller_resume.MAX_RESUMES:
+            return Decision("hold", "paper_controller_restart_limit")
+        if not (spec := saved("live_spec_ref")):
+            return Decision("hold", "missing_live_spec")
+        store = Checkpoint(root, db)
+        config = LiveSpec.model_validate_json(store.read(spec))
+        direct = codex_retry.enabled(store, config)
+        if direct:
+            allow_timeouts = store.get("paper/cli_timeout_recovery", True) is True
+            if not controller_resume.settled(store, allow_timeout_retries=allow_timeouts):
+                return Decision("hold", "unsettled_paper_checkpoint")
+            _verify_prepared_sources(store, config)
+            paper_dispatches(store, config, allow_timeout_retries=allow_timeouts)
+    if not direct and db.execute(
+        "SELECT 1 FROM live_operations WHERE kind='model' AND status!='success'"
+    ).fetchone():
+        return Decision("hold", "failed_model_call")
     if status == "blocked":
         outcome = state.get("outcome")
         if outcome in ("invalid_agent_output", "manuscript_revision_limit", "baseline_alignment_failed",
@@ -87,10 +120,10 @@ def diagnose(root, db, *, paper=False):
     else:
         return Decision("hold", "unrecognized_state")
 
-    policy = relay.RelayPolicy.from_mapping(relay.read_json(root / "model-ledger/policy.json", 4096))
+    policy_type = LocalPaperPolicy if paper else relay.RelayPolicy
+    policy = policy_type.from_mapping(relay.read_json(root / "model-ledger/policy.json", 4096))
     if policy.expires_at != deadline or policy.model != backend.get("model"):
         return Decision("hold", "policy_mismatch")
-    totals = _validated_dispatches(receipts(root), policy, paper_harness=paper)
     calls, tokens = db.execute(
         "SELECT count(*), coalesce(sum(tokens),0) FROM live_operations WHERE kind='model'"
     ).fetchone()
@@ -102,8 +135,10 @@ def diagnose(root, db, *, paper=False):
             return Decision("hold","seed_policy_mismatch")
         calls -= history["replayed_calls"]
         tokens -= history["recorded_tokens"]
-    if calls != totals["calls"] or tokens != totals["tokens"]:
-        return Decision("hold", "usage_mismatch", calls)
+    if not direct:
+        totals = _validated_dispatches(receipts(root), policy, paper_harness=paper)
+        if calls != totals["calls"] or tokens != totals["tokens"]:
+            return Decision("hold", "usage_mismatch", calls)
     if calls >= policy.max_calls:
         return Decision("hold", "call_budget_reached", calls)
     if policy.token_stop_threshold is not None and tokens >= policy.token_stop_threshold:
@@ -112,19 +147,30 @@ def diagnose(root, db, *, paper=False):
     return Decision("resume", cause, calls, operations)
 
 
-def inspect(root, *, paper=False):
-    if (root / ".no-auto-resume").exists():
+def inspect(root, *, paper=False, reserve=None):
+    stop = root / ".no-auto-resume"
+    if stop.exists() or stop.is_symlink():
         return Decision("hold", "operator_stop")
+    write = paper and reserve is not None
     try:
         with (root / ".campaign.lock").open("rb") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(lock, (fcntl.LOCK_EX if write else fcntl.LOCK_SH) | fcntl.LOCK_NB)
             except BlockingIOError:
                 return Decision("active", "controller_holds_lock")
-            uri = (root / "campaign.sqlite").as_uri() + "?mode=ro"
+            uri = (root / "campaign.sqlite").as_uri() + ("?mode=rw" if write else "?mode=ro")
             with closing(sqlite3.connect(uri, uri=True)) as db:
-                db.execute("BEGIN")
-                return diagnose(root, db, paper=paper)
+                db.row_factory = sqlite3.Row
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                decision = diagnose(root, db, paper=paper)
+                if write and decision.action == "resume" and reserve == decision:
+                    if stop.exists() or stop.is_symlink():
+                        return Decision("hold", "operator_stop")
+                    store = Checkpoint(root, db)
+                    if time.time() >= store.get("live_deadline"):
+                        return Decision("hold", "deadline_reached")
+                    controller_resume.record(store, "process exit")
+                return decision
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, RuntimeError) as error:
         # Stored payloads and exception messages can contain private research inputs.
         return Decision("hold", "checkpoint_unverified_" + type(error).__name__)
@@ -157,7 +203,7 @@ def supervise(root, command, *, delay=5, paper=False):
             return 2
         # Let a manual restart acquire the lock first. The runner checks it again.
         time.sleep(delay * 2 ** (attempts - 1))
-        if current() != decision:
+        if (inspect(root, paper=True, reserve=decision) if paper else current()) != decision:
             continue
         report(decision, attempt=attempts)
         try:
@@ -167,6 +213,8 @@ def supervise(root, command, *, delay=5, paper=False):
             return 2
         report(Decision("exited", "runner_signal" if result.returncode < 0 else "runner_exit"),
                returncode=result.returncode)
+        if paper and result.returncode:
+            return 2
 
 
 def main():

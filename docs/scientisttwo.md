@@ -123,6 +123,30 @@ The accounting report lists `unknown_calls`. The campaign summary lists
 `usage_complete: false` and leave `total_tokens` null while any usage is
 unknown. Actual charges can exceed the observed-token threshold.
 
+### Local controller recovery
+
+Direct local paper runs with Codex can also recover **between operations**.
+While the CLI is running, a temporary OS error such as a connection reset
+can trigger up to three controller restarts over the life of the campaign.
+The CLI retains its lock and waits one, two and four seconds before the
+respective restarts. Each restart rechecks the frozen sources, evidence and
+dispatch ledger. The same campaign directory, deadline and spending limits
+apply. The controller reuses committed results. If interrupted between a
+verified retryable failure and its next reservation, the model retry loop
+retains only its original remaining attempts.
+
+The journal records these restarts under `live/auto-resume/` in the
+`events` table. Unknown usage, unresolved calls, pending literature
+requests and running jobs prevent recovery. Authentication failures,
+refusals, invalid data and user cancellation do not trigger it. To prevent
+controller restarts, create `.no-auto-resume` in the campaign directory.
+The separate timeout setting above controls retries within a model request.
+
+If the CLI process itself exits, in-process recovery ends. Use
+[`live resume`](#inspect-resume-and-audit) after checking the saved state.
+The optional [watcher](live.md#automatic-recovery) runs in a separate process
+and shares the same three controller restarts.
+
 ### Launch a study
 
 Explicitly authorize live model use and literature access when launching.

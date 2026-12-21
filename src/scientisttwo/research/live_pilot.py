@@ -25,7 +25,7 @@ from ..store import IntegrityError, canonical, digest, file_digest
 from ..studies import media_relay as relay
 from .literature import LiteratureConfig, SourceRecord
 from .policy import LOCAL_PAPER_MAX_TOKENS, PAPER_PROFILE, ResearchPolicy
-from . import codex_retry, paper_tools
+from . import codex_retry, controller_resume, paper_tools
 from ..providers.config import ModelProvider
 
 
@@ -485,6 +485,13 @@ class DirectPilotExecutor:
         return summary
 
 
+def _verify_prepared_sources(store, config):
+    if config.implementation != implementation_identity() or store.verify():
+        raise IntegrityError("Live research source or registered evidence changed")
+    if store.get("live_spec_ref") and store.json(store.get("live_spec_ref")) != config.model_dump(mode="json"):
+        raise IntegrityError("Live research specification changed")
+
+
 def run_prepared_live(store, config, adapter, runner, *, allow_live=False, executable="codex",
                       process_executor=run_process, allow_network_literature=False,
                       allow_timeout_retries=False):
@@ -503,10 +510,7 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
         raise ValueError("Live research requires an explicit positive token_stop_threshold and model_retries=0")
     if config.model.startswith(("scripted", "fixture")):
         raise ValueError("Live research requires an explicit non-fixture model identifier")
-    if config.implementation != implementation_identity() or store.verify():
-        raise IntegrityError("Live research source or registered evidence changed")
-    if store.get("live_spec_ref") and store.json(store.get("live_spec_ref")) != config.model_dump(mode="json"):
-        raise IntegrityError("Live research specification changed")
+    _verify_prepared_sources(store, config)
     if config.provider.kind != "codex" and any(store.get(key) for key in (
         "inherited_model_accounting_ref", "contract_repair_manifest_ref", "study_plan_ref",
         "study_compute_budget", "native_binding_recovery_manifest_ref",
@@ -542,21 +546,47 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
     if store.get("contract_repair_manifest_ref"):
         from .contract_repair import ContractRepairBudget
         runner.budget = ContractRepairBudget(runner.budget)
-    runner.budget.remaining()  # Commit the one campaign deadline before dispatch.
-    executor = DirectPilotExecutor(store.root / "model-ledger", config, store.get("live_deadline"),
-                                   executable=executable, executor=process_executor, allow_live=True,
-                                   accounting_store=store, allow_timeout_retries=allow_timeout_retries)
-    backend = CodexBackend(store.root / "agent", config.model, allow_live=True,
-                           timeout=config.call_seconds, executor=executor,
-                           paper_harness=config.workflow.profile == PAPER_PROFILE)
     from .controller import ResearchController
-    controller = ResearchController(store, config, adapter, backend, runner, budget=runner.budget,
-                                    allow_network_literature=allow_network_literature)
-    try:
-        return controller.run()
-    finally:
-        summary = executor.accounting()
-        store.set("live_pilot_model_accounting", store.put_json(summary, "live-pilot-model-accounting"))
+
+    def verify_restart():
+        _verify_prepared_sources(store, config)
+        paper_dispatches(store, config, allow_timeout_retries=allow_timeout_retries)
+
+    prior_executable = None
+    while True:
+        runner.budget.remaining()  # Commit the one campaign deadline before dispatch.
+        executor = DirectPilotExecutor(store.root / "model-ledger", config, store.get("live_deadline"),
+                                       executable=executable, executor=process_executor, allow_live=True,
+                                       accounting_store=store, allow_timeout_retries=allow_timeout_retries)
+        if prior_executable and executor.service.executable_sha256 != prior_executable:
+            raise IntegrityError("Local Codex executable changed during controller recovery")
+        backend = CodexBackend(store.root / "agent", config.model, allow_live=True,
+                               timeout=config.call_seconds, executor=executor,
+                               paper_harness=config.workflow.profile == PAPER_PROFILE)
+        controller = ResearchController(store, config, adapter, backend, runner, budget=runner.budget,
+                                        allow_network_literature=allow_network_literature)
+        failure = None
+        try:
+            state = controller.run()
+            code = getattr(controller, "interruption_code", None)
+        except OSError as error:
+            # A failure outside run's normal blocked-state handling still needs
+            # a complete accounting report. Preserve it if replay isn't safe.
+            code = controller_resume.interruption_code(error)
+            if not code or store.get("live_state", {}).get("status") not in (None, "running"):
+                raise
+            failure = error
+        finally:
+            summary = executor.accounting()
+            store.set("live_pilot_model_accounting", store.put_json(summary, "live-pilot-model-accounting"))
+        if (code and executor.paper_attempts and codex_retry.enabled(store, config)
+                and controller_resume.admit(store, config, summary, code, verify=verify_restart,
+                                            allow_timeout_retries=allow_timeout_retries)):
+            prior_executable = executor.service.executable_sha256
+            continue
+        if failure is not None:
+            raise failure
+        return state
 
 
 def _run_prepared(store, config, adapter, runner, *, allow_live, executable, process_executor):
