@@ -1,5 +1,6 @@
 """Offline outline discovery, S2 matching and the upstream citation prompt."""
 
+from collections import Counter
 from contextlib import closing
 import json
 from threading import Barrier, Lock, get_ident
@@ -79,7 +80,7 @@ def test_parallel_openalex_then_serial_s2_resume_and_replay(controller, tmp_path
             with lock:
                 completed.append(url)
             return response(results=[])
-        assert get_ident() == owner and len(completed) == 13
+        assert get_ident() == owner and len(completed) == 13 * 3
         assert url.startswith(endpoints.SEMANTIC_SCHOLAR)
         checked.append(params["query"][0])
         return response(data=[record(len(checked))])
@@ -87,11 +88,19 @@ def test_parallel_openalex_then_serial_s2_resume_and_replay(controller, tmp_path
     controller.literature_transport = send
     queries = list(writer._queries(tasks, outline_policy=True))
     # Simulate interruption between candidate collection and verification.
-    writer._prefetch_candidates(controller, queries, CUTOFF)
-    assert len(set(started)) == len(started) == 13 and not checked
+    pooled = writer._prefetch_candidates(controller, queries, CUTOFF)
+    assert len(set(started)) == 13 and set(Counter(started).values()) == {3} and not checked
+    assert Counter(task for task, _ in pooled) == Counter(queries)
+    # Use independent committed request receipts to verify original worker
+    # completion order, including two tasks sharing the same candidate page.
+    receipts = [controller.store.json(row[0]) for row in controller.store.db.execute(
+        "SELECT output_ref FROM calls WHERE key LIKE 'research/literature/request/%' ORDER BY rowid")]
+    assert all(r["attempts"] == 3 and len(r["empty_candidate_pages"]) == 2 for r in receipts)
+    completion = [parse_qs(urlsplit(r["url"]).query)["search"][0] for r in receipts]
+    ordered = sorted(queries, key=lambda task: completion.index(" ".join(task[1].split()[:6])))
     plan = writer.discover(controller, tasks, CUTOFF)
-    assert checked == [query for _, query, _ in queries]
-    assert len(started) == 13 and controller.store.get("research/literature/request_count") == 27
+    assert checked == [query for _, query, _ in ordered]
+    assert len(started) == 39 and controller.store.get("research/literature/request_count") == 53
     controller.literature_transport = lambda *_a, **_k: pytest.fail("unexpected network access")
     assert writer.discover(controller, tasks, CUTOFF) == plan
     with closing(_ReplayStore(tmp_path / "audit", controller.store)) as replay:
@@ -152,10 +161,12 @@ def test_all_outline_tasks_exceed_legacy_bounds_without_repeating_searches(contr
     assert len(plan["papers"]) == 9 * 15 + 1
     assert plan["selected_by_section"] == {"targeted": 1, "introduction": 135, "related_work": 0}
     assert plan["papers"]["doi:10.1234/999"]["query"] == "Exact title"
-    assert len(seen) == 20  # ten public queries, one request per index
-    assert controller.store.get("research/literature/request_count") == 20
+    # Ten distinct public queries, three empty candidate attempts then one
+    # S2 fallback per query. Duplicate tasks reuse those receipts.
+    assert len(set(seen)) == 20 and len(seen) == 40
+    assert controller.store.get("research/literature/request_count") == 40
     assert writer.discover(controller, tasks, CUTOFF) == plan
-    assert len(seen) == 20
+    assert len(seen) == 40
     with closing(_ReplayStore(tmp_path / "audit", controller.store)) as replay:
         assert len(_literature(controller.store, replay)) == 10
 
@@ -284,11 +295,14 @@ def test_upstream_citation_goal_is_reported_without_new_quality_gate(controller,
     runtime.phase = "literature_review"
     out = tmp_path / "results"
     out.mkdir()
-    report = writer.write_literature(runtime, tmp_path, tmp_path, path, out, plan)
+    assert writer._agent(runtime, tmp_path, tmp_path, out).max_workers == 3
+    report = writer.write_literature(runtime, tmp_path, tmp_path, path, out,
+                                     json.loads(canonical(plan)))
     assert "MUST cite at least 9" in runtime.calls[0]["prompt"]
     assert report["prompt_minimum_citations"] == 9
     assert report["meets_prompt_minimum"] is report["meets_paper_90_percent"] is False
     payload = json.loads(runtime.calls[0]["prompt"].split("\n\n")[-1])
+    assert payload["citation_checklist"] == [_bib_key(s) for s in plan["paper_order"]]
     entry = payload["collected_papers"][0]
     assert entry["citation_count"] == 20 and entry["venue"] == "TACL"
     assert entry["abstract"] == "ab" * 750 + "... [Truncated]"
@@ -339,3 +353,108 @@ def test_large_outline_library_binds_without_weakening_integrity(controller, tmp
     (path / "references.bib").write_text("modified")
     with pytest.raises(IntegrityError, match="Modified frozen"):
         verify_evidence_bundle(path, store)
+
+
+def test_every_openalex_candidate_is_enriched_before_any_topical_fallback(controller, tmp_path):
+    titles = [f"A published result {i}" for i in range(15)]
+    checked = []
+
+    def send(url, **options):
+        params = parse_qs(urlsplit(url).query)
+        if url.startswith(endpoints.OPENALEX):
+            assert params["per_page"] == ["15"]
+            # These are only public candidates. None has a verified abstract or DOI yet.
+            return response(results=[dict(title=t, publication_year=2024) for t in titles])
+        assert url.startswith(endpoints.SEMANTIC_SCHOLAR)
+        assert params["limit"] == ["3"] and options["timeout"] == 5
+        assert "offset" not in params
+        title = params["query"][0]
+        checked.append(title)
+        return response(data=[record(len(checked), title=title)])
+
+    controller.literature_transport = send
+    tasks = [dict(section="Introduction", focus="test evidence")]
+    plan = writer.discover(controller, tasks, CUTOFF)
+    assert checked == titles
+    assert len(plan["papers"]) == 15
+    assert plan["paper_order"] == [f"doi:10.1234/{i}" for i in range(1, 16)]
+    assert controller.store.get("research/literature/request_count") == 16
+    controller.literature_transport = lambda *a, **kw: pytest.fail("repeated lookup")
+    assert writer.discover(controller, tasks, CUTOFF) == plan
+    with closing(_ReplayStore(tmp_path / "audit", controller.store)) as replay:
+        assert len(_literature(controller.store, replay)) == 1
+
+
+def test_targeted_title_has_one_candidate_and_three_ranked_s2_matches(controller):
+    sent = []
+
+    def send(url, **options):
+        params = parse_qs(urlsplit(url).query)
+        sent.append(params)
+        if url.startswith(endpoints.OPENALEX):
+            assert params["per_page"] == ["1"]
+            if len(sent) == 1:
+                return response(results=[])
+            return response(results=[dict(title="Target paper", publication_year=2022),
+                                     dict(title="A different paper", publication_year=2022)])
+        assert params["query"] == ["Target paper"] and params["limit"] == ["3"]
+        return response(data=[record(1, title="Target paper", year=2021),
+                              record(2, title="Target paper", year=2022)])
+
+    controller.literature_transport = send
+    task = dict(section="Methods", focus="Author (Target paper)", search_type="targeted")
+    plan = writer.discover(controller, [task], CUTOFF)
+    assert list(plan["papers"]) == ["doi:10.1234/2"]
+    assert len(sent) == 3
+    assert controller.store.get("research/literature/request_count") == 3
+
+
+def test_targeted_match_without_abstract_cannot_substitute_a_different_paper(controller):
+    def send(url, **kwargs):
+        if url.startswith(endpoints.OPENALEX):
+            return response(results=[dict(title="Title match", publication_year=2024)])
+        assert "offset=" not in url
+        return response(data=[record(1, title="Title match", abstract=""),
+                              record(2, title="Title matches")])
+
+    controller.literature_transport = send
+    task = dict(section="Methods", focus="Author (Title match)", search_type="targeted")
+    with pytest.raises(EvidenceUnavailable):
+        writer.discover(controller, [task], CUTOFF)
+    assert controller.store.get("research/literature/request_count") == 2
+
+
+def test_explicit_discovery_attempt_and_timeout_caps_are_honored(controller):
+    controller.config.workflow.literature.update(max_retries=0, request_timeout_seconds=2)
+    calls = []
+
+    def send(url, **options):
+        calls.append(url)
+        assert options["timeout"] == 2
+        if url.startswith(endpoints.OPENALEX):
+            return response(results=[])
+        return response(data=[record(1)])
+
+    controller.literature_transport = send
+    writer.discover(controller, [dict(section="Introduction", focus="zero retries")], CUTOFF)
+    assert len(calls) == 2
+
+
+def test_legacy_writer_receipts_replay_the_previously_recorded_index_order(controller, tmp_path):
+    sent = []
+
+    def send(url, **options):
+        sent.append(url)
+        if url.startswith(endpoints.OPENALEX):
+            return response(results=[dict(title="Older candidate", publication_year=2022,
+                                          doi="10.1234/pre", abstract_inverted_index={"a": [0]})])
+        assert "offset=" in url
+        return response(data=[record(i) for i in range(10)])
+
+    config = lit.LiteratureConfig(providers=["openalex_s2"], max_sources=15,
+                                  max_results_per_provider=15)
+    bundle = lit.retrieve_literature(controller.store, config,
+        f"paperorchestra:exploration example before:{CUTOFF}", [], transport=send, allow_network=True)
+    assert len(sent) == 2 and len(bundle["sources"]) == 10
+    with closing(_ReplayStore(tmp_path / "audit", controller.store)) as replay:
+        assert len(_literature(controller.store, replay)) == 1

@@ -80,7 +80,9 @@ def _agent(runtime, materials, writeup, output, *, papers=()):
         conference_guidelines_path=str(writeup / "guidelines.md"),
         output_dir=str(output),
         model_name=runtime.config.model_name,
-        max_workers=1,
+        # Both official drivers pass 3. The candidate pool is independently
+        # sized by HybridLiteratureAgent._execute_tasks_in_parallel.
+        max_workers=3,
     )
 
 
@@ -120,10 +122,15 @@ def _queries(tasks, *, outline_policy):
         query = " ".join(re.findall(r"[\w-]+", value)[:24])
         if outline_policy and any(len(t) > 60 for t in query.split()):
             continue
-        identity = (section, query.casefold()) if outline_policy else query.casefold()
+        identity = (section, task["focus"]) if outline_policy else query.casefold()
         if not query or identity in seen:
             continue
         seen.add(identity)
+        if outline_policy:
+            # Preserve the driver's Introduction, Related Work, then targeted
+            # task order. Identical public HTTP requests still share one receipt.
+            yield section, query, kind
+            continue
         (later if section in sections else first).append((section, query, kind))
         sections.add(section)
     # Give each topic a turn before repeated searches on the same section.
@@ -149,7 +156,9 @@ def _index_config(controller, kind):
     config = LiteratureConfig.model_validate({
         **controller.config.workflow.literature,
         "max_sources": _QUERY_LIMITS[kind],
-        "max_results_per_provider": 3 if kind == "targeted" else _QUERY_LIMITS[kind],
+        "max_results_per_provider": _QUERY_LIMITS[kind],
+        # The upstream discovery loop permits three attempts including the first.
+        "max_retries": controller.config.workflow.literature.get("max_retries", 2),
     })
     if config.providers != ["openalex_s2"]:
         raise IntegrityError("Writer indexes differ from the declared literature provider")
@@ -157,7 +166,7 @@ def _index_config(controller, kind):
 
 
 def _prefetch_candidates(controller, queries, cutoff):
-    """Fetch only the public OpenAlex pages. S2 runs later in outline order."""
+    """Pool candidate requests, then recover their committed completion order."""
     from datetime import timedelta
     from threading import Lock
     from ...live.runtime import LiveBudgetExhausted
@@ -166,11 +175,12 @@ def _prefetch_candidates(controller, queries, cutoff):
 
     last_day = date.fromisoformat(cutoff) - timedelta(days=1)
     pages, owners = {}, {}
-    for _, query, kind in queries:
+    for task in queries:
+        _, query, kind = task
         config = _index_config(controller, kind)
-        url = openalex_url(query, last_day, config.max_results_per_provider)
+        url = openalex_url(query, last_day, config.max_results_per_provider, candidates=True)
         pages[url] = config
-        owners.setdefault(url, (query, kind))
+        owners.setdefault(url, []).append(task)
     root = controller.store.root
     deadline = time.monotonic() + controller.budget.remaining()
     transport = controller.literature_transport or public_transport
@@ -186,13 +196,20 @@ def _prefetch_candidates(controller, queries, cutoff):
         remaining()
         with closing(Store(root)) as store:
             client = _Requests(store, pages[url], transport, remaining=remaining)
-            receipt = client.get(url, admission=admission)
+            receipt = client.get(url, admission=admission, retry_empty_openalex=True)
             if receipt["status"] == "unknown_completion":
                 raise ValueError("Uncommitted literature request")
-            return owners[url], client.waited
+            # A cache hit on resume finishes immediately. Use the order in
+            # which the original worker replies were committed, including any
+            # replies preceding an interruption, instead of today's timing.
+            order = store.db.execute("SELECT rowid FROM calls WHERE key=?",
+                                     (receipt["key"],)).fetchone()[0]
+            return order, url, client.waited
 
     with ThreadPoolExecutor(max_workers=10) as workers:
-        return dict(workers.map(fetch, pages))
+        completed = sorted(workers.map(fetch, pages))
+    return [(task, waited if i == 0 else 0.0)
+            for _, url, waited in completed for i, task in enumerate(owners[url])]
 
 
 def _index_search(controller, query, kind, cutoff, prior_wait=0.0):
@@ -201,7 +218,7 @@ def _index_search(controller, query, kind, cutoff, prior_wait=0.0):
     config = _index_config(controller, kind)
     frozen = controller.store.get("research_local_sources")
     return retrieve_literature(
-        controller.store, config, f"paperorchestra:{kind} {query} before:{cutoff}",
+        controller.store, config, f"paperorchestra-v2:{kind} {query} before:{cutoff}",
         controller.store.json(frozen), allow_network=controller.allow_network_literature,
         transport=controller.literature_transport, remaining=controller.budget.remaining,
         prior_wait=prior_wait,
@@ -221,6 +238,8 @@ def _s2_metadata(store, source):
         metadata = {"s2_id": paper_id}
         if isinstance(row.get("venue"), str) and row["venue"].strip():
             metadata["venue"] = row["venue"]
+        elif source.get("arxiv_id"):
+            metadata["venue"] = "arXiv"
         if type(row.get("citationCount")) is int and row["citationCount"] >= 0:
             metadata["citation_count"] = row["citationCount"]
         if row.get("publicationDate"):
@@ -244,13 +263,14 @@ def _discover_outline(controller, tasks, cutoff):
     chosen, searches, seen = {}, [], set()
     counts = {"targeted": 0, "introduction": 0, "related_work": 0}
     queries = list(_queries(tasks, outline_policy=True))
-    waits = _prefetch_candidates(controller, queries, cutoff) if provider == "openalex_s2" else {}
-    for section, query, kind in queries:
+    ordered = (_prefetch_candidates(controller, queries, cutoff)
+               if provider == "openalex_s2" else [(task, 0.0) for task in queries])
+    for (section, query, kind), waited in ordered:
         group = "targeted" if kind == "targeted" else (
             "introduction" if section == "Introduction" else "related_work"
         )
         bundle = (
-            _index_search(controller, query, kind, cutoff, waits.pop((query, kind), 0.0))
+            _index_search(controller, query, kind, cutoff, waited)
             if provider == "openalex_s2"
             else controller.paper_search(query, count=_QUERY_LIMITS[kind], minimum=0)
         )
@@ -282,7 +302,8 @@ def _discover_outline(controller, tasks, cutoff):
     controller.sources[:] = sources.values()
     return {
         "cutoff": cutoff, "provider": provider, "discovery": "outline",
-        "searches": searches, "papers": chosen, "selected_by_section": counts,
+        "searches": searches, "papers": chosen, "paper_order": list(chosen),
+        "selected_by_section": counts,
         "section_goals": {k: list(v) for k, v in _SECTION_GOALS.items()},
         "prompt_minimum_citations": int(len(chosen) * 0.9),
     }
@@ -649,7 +670,13 @@ def write_literature(runtime, materials, writeup, outline_path, output, plan, *,
     ledger = json.loads((materials / "evidence_ledger.json").read_bytes())
     records = []
     outline_policy = plan.get("discovery") == "outline"
-    for sid, task in plan["papers"].items():
+    # Canonical JSON sorts object keys. Keep the first accepted occurrence
+    # of each publication in discovery order across staging and replay.
+    order = plan.get("paper_order", list(plan["papers"]))
+    if len(order) != len(plan["papers"]) or set(order) != set(plan["papers"]):
+        raise IntegrityError("Literature registry order differs from its verified papers")
+    for sid in order:
+        task = plan["papers"][sid]
         source = ledger["sources"][sid]
         abstract = verified_abstract(source, ledger["source_verification"][sid])
         if not abstract:
