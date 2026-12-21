@@ -108,6 +108,14 @@ class MultiFileSupplementaryPlan(SupplementaryPlan):
         return self
 
 
+class ReviewerExperiment(MultiFileSupplementaryPlan):
+    """One independent development run of a reviewer-directed parent edit."""
+
+    execution_kind: Literal["reviewer_experiment"]
+    changed_files: list[str] = Field(min_length=1, max_length=24)
+    coding_failure_ref: str | None = None
+
+
 class ConcernDisposition(Record):
     concern_ids: list[ConcernIdentifier] = Field(min_length=1, max_length=32)
     reason: Nonempty
@@ -135,12 +143,12 @@ class SupplementaryPlans(Record):
 
 class PaperSupplementaryPlans(SupplementaryPlans):
     # Preserve the entire paper planner response when compiling executable tasks.
-    plans: list[SupplementaryPlan | MultiFileSupplementaryPlan]
+    plans: list[SupplementaryPlan | MultiFileSupplementaryPlan | ReviewerExperiment]
     unaddressed_concerns: list[ConcernDisposition]
 
 
 class SupplementaryDecision(Record):
-    plan: SupplementaryPlan | MultiFileSupplementaryPlan
+    plan: SupplementaryPlan | MultiFileSupplementaryPlan | ReviewerExperiment
     status: Literal["accepted", "unfulfilled"]
     reasons: list[str]
     accepted_seeds: list[int]
@@ -349,7 +357,12 @@ def negotiate(
             )
         if plan.execution_kind == "repeat" and plan.changed_file is not None:
             reasons.append("An unchanged repeat cannot declare a changed file")
-        if isinstance(plan, MultiFileSupplementaryPlan):
+        if isinstance(plan, ReviewerExperiment):
+            if not isinstance(request, PaperSupplementaryPlans):
+                reasons.append("Independent reviewer experiments require the paper profile")
+            if plan.coding_failure_ref:
+                reasons.append("The rebuttal coder exhausted its corrections without a valid implementation")
+        elif isinstance(plan, MultiFileSupplementaryPlan):
             if not isinstance(request, PaperSupplementaryPlans):
                 reasons.append("Multi-file paired controls require the paper profile")
         elif plan.execution_kind == "paired_control" and not plan.changed_file:

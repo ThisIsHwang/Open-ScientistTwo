@@ -933,7 +933,14 @@ class ResearchController(ResearchStages):
         if multiple and not (allow_repeat and self.paper_mode):
             raise AgentOutputError("Multi-file controls require a paper rebuttal")
         declared = set(multiple) if multiple else ({plan.changed_file} if plan.changed_file else set())
-        if (before.keys() != after.keys()
+        reviewer_task = getattr(plan, "execution_kind", None) == "reviewer_experiment"
+        if reviewer_task:
+            if not allow_repeat or not self.paper_mode or self.config.workflow.version != 2:
+                raise AgentOutputError("Independent reviewer experiments require the current paper profile")
+            scope = self.parent_input({"id": "reviewer-parent", "candidate": original.model_dump()})[3]
+            if not declared or not declared <= set(scope["editable_paths"]):
+                raise AgentOutputError("Reviewer experiment exceeds the permitted development edit scope")
+        if ((before.keys() != after.keys() and not (reviewer_task and before.keys() <= after.keys()))
                 or changes != declared
                 or plan.candidate.command != original.command):
             raise AgentOutputError("Control must change exactly its declared existing files and preserve argv")
@@ -959,10 +966,13 @@ class ResearchController(ResearchStages):
         return seeds
 
     def supplementary_contract(self, seeds=None):
+        kinds = ["repeat", "paired_control"]
+        if self.paper_mode and self.config.workflow.version == 2:
+            kinds.append("reviewer_experiment")
         return {"version": 1, "max_seed_count": self.config.supplementary_seed_count,
                 "fresh_seeds": seeds, "metrics": list(metric_specs(self.config.development)),
                 "supported_diagnostics": ["metric"], "evaluation_split": "development",
-                "execution_kinds": ["repeat", "paired_control"],
+                "execution_kinds": kinds,
                 "purpose_is_executable": False,
                 "unsupported_behavior": "Record the exact request as unfulfilled; never run a smaller substitute",
                 "repeat_semantics": "One fresh training execution per selected seed. Same incumbent/seed set is shared across plans in this batch, with explicit provenance; it does not add independent replications.",
@@ -1093,7 +1103,10 @@ class ResearchController(ResearchStages):
             return []
         # Admit the whole block against the count budget before starting any new
         # experiment; normal per-operation time/shared-budget enforcement remains.
-        operation_keys = {f"{key}/matched/{d.plan.seed_count}" for _, d in accepted}
+        operation_keys = {f"{key}/matched/{d.plan.seed_count}" for _, d in accepted
+                          if d.plan.execution_kind != "reviewer_experiment"}
+        operation_keys.update(f"{key}/{i}/experiment" for i, d in accepted
+                              if d.plan.execution_kind == "reviewer_experiment")
         operation_keys.update(f"{key}/{i}/control" for i, d in accepted if d.plan.execution_kind == "paired_control")
         pending = sum(not self.store.db.execute("SELECT 1 FROM live_operations WHERE key=?",
                                                ("experiment/" + item,)).fetchone() for item in operation_keys)
@@ -1128,17 +1141,20 @@ class ResearchController(ResearchStages):
             for i, decision in accepted:
                 plan = decision.plan
                 isolation = self.validate_control(original, plan, allow_repeat=True)
-                matched = self.execute_candidate(f"{key}/matched/{plan.seed_count}", original,
-                                              "rebuttal", seeds=decision.accepted_seeds, origin_key=f"{key}/{i}/code")
-                screen(matched, original)
-                observed = [matched]
-                if plan.execution_kind == "paired_control" and matched.id not in rejected:
+                independent = plan.execution_kind == "reviewer_experiment"
+                first_id = f"{key}/{i}/experiment" if independent else f"{key}/matched/{plan.seed_count}"
+                proposal = plan.candidate if independent else original
+                first = self.execute_candidate(first_id, proposal, "rebuttal",
+                    seeds=decision.accepted_seeds, origin_key=f"{key}/{i}/code")
+                screen(first, proposal)
+                observed = [first]
+                if plan.execution_kind == "paired_control" and first.id not in rejected:
                     result = self.execute_candidate(f"{key}/{i}/control", plan.candidate,
                                                  "rebuttal", seeds=decision.accepted_seeds, origin_key=f"{key}/{i}/code")
                     screen(result, plan.candidate)
                     observed.append(result)
                     self.store.cache(f"control/{key}/{i}", {"plan": plan.model_dump()}, {
-                        "matched": matched.model_dump(), "control": result.model_dump(), **isolation,
+                        "matched": first.model_dump(), "control": result.model_dump(), **isolation,
                     })
                 for result in observed:
                     if result.id not in rejected:
@@ -1151,7 +1167,7 @@ class ResearchController(ResearchStages):
                 diagnostic_refs = []
                 if self.research_enabled and complete:
                     diagnostics, diagnostic_refs = self.research_supplementary_diagnostics(
-                        key, plan, matched, observed[1] if len(observed) > 1 else None)
+                        key, plan, first, observed[1] if len(observed) > 1 else None)
                 executions.append(SupplementaryExecution(
                     plan_id=plan.id, status="success" if complete else "failed",
                     seeds=decision.accepted_seeds,
@@ -1480,6 +1496,11 @@ class ResearchController(ResearchStages):
                     {"id": o.id, "status": o.status, "reason": o.reason}
                     for o in supplemental if o.status != "success"
                 ] + [
+                    {"id": decision["plan"]["id"], "status": "coding_failed",
+                     "reason": "The submitted edit failed the parent patch contract."}
+                    for decision in self.supplementary_records[rebuttal_key]["negotiation"]["decisions"]
+                    if decision["plan"].get("coding_failure_ref")
+                ] + [
                     {"id": oid, "status": "specification_rejected",
                      "reason": "The task specification check rejected this execution."}
                     for oid in self.supplementary_records[rebuttal_key].get("screen_rejections", {})
@@ -1645,7 +1666,8 @@ class ResearchController(ResearchStages):
                     "novelty_stage": "seed_only",
                     "seed_query": "proposal",
                     "reference_review": "retrieved_bibliography",
-                    "control_review": "planner_and_executed_source",
+                    "control_review": ("ablation_critic" if self.config.workflow.version == 2
+                                       else "planner_and_executed_source"),
                     "rebuttal_coverage": "cumulative_by_concern",
                     "ablation_reference": "selected_full_observation",
                     "engineering": "hypothesis_and_code",

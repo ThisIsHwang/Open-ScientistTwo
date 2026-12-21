@@ -11,6 +11,7 @@ from scientisttwo.live.parent_audit import audit_parent_edits
 from scientisttwo.live.supplementary import PaperSupplementaryPlans, SupplementaryNegotiation
 from scientisttwo.research.contracts import PaperSupplementaryDesigns, SupplementaryDesigns
 from scientisttwo.research.paper_audit import verify_paper
+from scientisttwo.research.score_replay import reported_observations
 from scientisttwo.store import IntegrityError
 from test_scientisttwo_v1 import make
 
@@ -248,6 +249,74 @@ def test_multifile_scope_is_paper_only_and_never_allowed_for_repeats():
         SupplementaryDesigns(plans=[plan])
     with pytest.raises(ValidationError, match="reuse the frozen method"):
         PaperSupplementaryDesigns(plans=[dict(plan, execution_kind="repeat")])
+
+
+@pytest.mark.parametrize("mode", ["success", "coding_failure", "screen_rejection", "protected"])
+def test_independent_reviewer_experiment_has_its_own_checked_measurement(campaign, mode):
+    controller, store, roles = campaign
+    scripted = controller.backend.responder
+    key = "method/0/rebuttal/0"
+    identifier = key + "/0/experiment"
+    question = "How stable are predictions under an independent offset perturbation?"
+    screens = []
+
+    def respond(role, inputs):
+        output = scripted(role, inputs)
+        if role == "peer_review" and inputs and output["score"] < 8:
+            output.update(questions=[question], weaknesses=[], concerns=[])
+        if role == "rebuttal_planner":
+            assert "reviewer_experiment" in inputs["action_contract"]["execution_kinds"]
+            plan = output["plans"][0]
+            plan.update(execution_kind="reviewer_experiment", purpose=question,
+                        evaluation_split="final" if mode == "protected" else "development")
+            plan["change_plan"]["reason"] = "Vary the fitted offset for the sensitivity check"
+        if role == "rebuttal_coder":
+            assert inputs["reviewer_requests"][0]["text"] == question
+            assert inputs["supplementary_plan"]["execution_kind"] == "reviewer_experiment"
+            edit, = output["edits"]
+            edit["after"] = edit["after"].replace("OFFSET = 0.9", "OFFSET = 0.64")
+            if mode == "coding_failure":
+                edit["before"] = "anchor absent from supplied source"
+        if role == "paper_rules" and inputs["purpose"] == "rebuttal":
+            screens.append(inputs["result"]["id"])
+            if mode == "screen_rejection":
+                output.update(supported=False, reason="Synthetic rule violation.")
+        return output
+
+    controller.backend.responder = respond
+    state = controller.run()
+    assert state["outcome"] == "development_improvement", state
+    assert roles.count("peer_review") == 2
+    record = store.json(store.get("supplementary/" + key))
+    coverage, = record["coverage"]
+    assert not store.get("request/" + key + "/matched/2/rules")
+    assert screens == ([identifier] if mode in {"success", "screen_rejection"} else [])
+    if mode == "coding_failure":
+        assert roles.count("rebuttal_coder") == controller.config.agent_output_retries + 1
+        assert record["negotiation"]["decisions"][0]["plan"]["coding_failure_ref"]
+        assert not record["executions"]
+    if mode == "protected":
+        assert "rebuttal_coder" not in roles and not record["executions"]
+    if mode == "success":
+        run, = record["executions"]
+        assert run["observation_ids"] == [identifier] and run["status"] == "success"
+        assert run["seeds"] == store.get("supplementary-seeds/" + key)[:2]
+        assert coverage["status"] == "executed" and coverage["observation_ids"] == [identifier]
+        block = store.json(store.get(f"research-admission/{key}/execution"))
+        assert block["required_experiments"] == 1
+    else:
+        assert coverage["status"] == "unfulfilled" and not coverage["observation_ids"]
+    integrity = store.json(store.get("paper/current_integrity"))
+    assert (identifier in reported_observations(store, integrity)) is (mode == "success")
+    assert verify_paper(store, controller.config)[0]["verified_reviews"] == 2
+    if mode == "success":
+        matrix = store.json(store.get("research-supplementary-plan/" + key))
+        matrix["plans"][0]["candidate"] = store.get("live_best")["candidate"]
+        record["negotiation"]["decisions"][0]["plan"]["candidate"] = matrix["plans"][0]["candidate"]
+        store.set("supplementary/" + key, store.put_json(record))
+        store.set("research-supplementary-plan/" + key, store.put_json(matrix))
+        with pytest.raises(IntegrityError, match="different implementation"):
+            verify_paper(store, controller.config)
 
 
 def test_second_rebuttal_preserves_both_rounds_for_a_recurring_concern(campaign):

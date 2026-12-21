@@ -40,8 +40,8 @@ ROLE_INSTRUCTIONS = {
     "paperorchestra_model": "Execute the supplied original PaperOrchestra writing or review prompt using only the supplied evidence and media. Return its complete requested output as text in output. Do not invent measurements, sources or completed experiments. Follow the controller's explicit evidence and revision constraints; do not run tools or experiments.",
     "paperorchestra_bindings": "Index the exact supplied PaperOrchestra manuscript into the requested structured evidence binding schema. Bind the exact source hash, literal sections and claim quotations; do not rewrite the manuscript. Use only supplied evidence/source IDs. Unsupported claims must fail validation, never be concealed or reclassified to make them pass.",
     "scientific_review": "Independently review the submitted manuscript and evidence. Use a 1–10 scale for the overall score and every rubric rating and explicitly return score_scale=10; 8/10 is the early-stop threshold. Do not use a five-point scale or silently convert a prior score. Judge the declared task scope, confidence and stable actionable concerns. Distinguish execution, responses and scientific resolution. Do not invent experiments or concern IDs merely because a score is low. High scores cannot excuse failed factual checks. Review acceptance is internal only.",
-    "rebuttal_coder": "Implement the accepted supplementary control through exact-parent anchored edits within its declared file scope. The controller owns exact seeds, scoring and diagnostics.",
-    "rebuttal_planner": "Map each review concern to an exact supported supplementary task or an explicit unaddressed disposition. Plan seed count, metrics/diagnostics, repeat or one-file paired control and permitted changes, but no code. Unsupported requests remain unfulfilled; prose cannot request hidden actions.",
+    "rebuttal_coder": "Implement the accepted supplementary experiment using its specified action and declared file scope. The controller owns exact seeds, scoring and diagnostics.",
+    "rebuttal_planner": "Map each review concern to an exact supported supplementary task or an explicit unaddressed disposition. Choose a task from action_contract.execution_kinds and declare seeds, metrics/diagnostics and permitted changes without writing code. Unsupported requests remain unfulfilled; prose cannot request hidden actions.",
 }
 
 
@@ -159,7 +159,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
         return 2 + 2 * self.config.workflow.writing_refinements
 
     def ablation_calls(self):
-        # The paper planner includes design review. Execution checks are counted separately.
+        # Paper mode has one planner, one coder per plan and one critic.
         return 2 + (1 if self.paper_mode else 2) * self.config.workflow.max_ablation_plans
 
     def admit_block(self, key, *, model_calls, experiments=0, closing=False, optional=False,
@@ -592,39 +592,46 @@ class ResearchStages(PaperStages, DiagnosticStages):
         if dynamic:
             self.admit_block(key + "/planning", model_calls=1)
             scope = {"recommended_plans": limit,
-                     "plan_count_policy": "Choose the number of plans needed to isolate this method's "
-                                          "contributions. The recommendation is not a limit or quota."}
+                     "plan_count_policy": "Appendix B Table 15 reports 5–6 ablations per paper in "
+                        "a five-paper comparison. Aim for 5–6 distinct tests where appropriate. "
+                        "Choose the number that isolates this method's contributions without "
+                        "padding or truncation. Every returned plan will be implemented and run.",
+                     "confound_policy": "Leave design_review null. List actual unresolved confounds "
+                        "in known_confounds and precautions in invariants. The ablation critic "
+                        "assesses the executed comparisons together."}
         else:
             screens = limit if self.paper_mode else 0
             self.admit_block(key + "/planning", model_calls=self.ablation_calls() + screens,
                              experiments=limit if self.paper_mode else limit + 1, optional=True)
             scope = {"max_plans": limit}
+            if self.paper_mode:
+                scope.update(
+                    review_policy="Review each plan for isolation. Accept a sound design, Reject "
+                        "an invalid design, or use DiagnosticOnly for a confounded comparison. Assess "
+                        "initialization, normalization, active capacity and compute. Explain the decision.",
+                    confound_policy="List actual unresolved confounds in known_confounds. Describe precautions in invariants. Confounded comparisons can only be diagnostic.",
+                )
         plans = self.ask(key + "/plans", "ablation_planner", {
             "incumbent": best, **scope,
             **({"problem": self.experiment_problem(),
                 "reproduced_baseline": (self.baselines.get("full") or self.baselines["subset"]).model_dump(),
                 "design_goal": "Isolate each proposed contribution through matched component "
                     "removal or replacement. Distinguish mechanism gains from extra capacity, "
-                    "training, regularization or tuning. Preserve the full evaluation protocol.",
-                "review_policy": "Review each plan for isolation. Accept a sound design, Reject "
-                    "an invalid design, or use DiagnosticOnly for a confounded comparison. Assess "
-                    "initialization, normalization, active capacity and compute. Explain the decision.",
-                "confound_policy": "List actual unresolved confounds in known_confounds. Describe precautions in invariants. Confounded comparisons can only be diagnostic."} if self.paper_mode else {}),
+                    "training, regularization or tuning. Preserve the full evaluation protocol."}
+               if self.paper_mode else {}),
             "task": self.adapter.context(),
             "evidence_package": self.evidence_package([best["result"]], trials=self.trials),
         }, schema)
         if dynamic:
-            # One coder and one specification check per executable plan, then
-            # one attribution review. Rejected designs require none of these.
-            count = sum(p.design_review.decision != "Reject" for p in plans.plans)
-            if count:
-                self.admit_block(key + "/execution", model_calls=2 * count + 1, experiments=count)
+            # One coder and specification check per selected plan plus the critic.
+            count = len(plans.plans)
+            self.admit_block(key + "/execution", model_calls=2 * count + 1, experiments=count)
         elif len(plans.plans) > limit:
             raise AgentOutputError("Ablation plan limit exceeded")
         evidence = []
         for index, plan in enumerate(plans.plans):
             design_key = f"ablation-design/{key}/{index}"
-            if self.paper_mode and plan.design_review.decision == "Reject":
+            if self.paper_mode and not dynamic and plan.design_review.decision == "Reject":
                 self.store.set(design_key, self.store.put_json({
                     "plan": plan.model_dump(), "review": plan.design_review.model_dump(),
                     "status": "rejected_before_coding",
@@ -641,18 +648,20 @@ class ResearchStages(PaperStages, DiagnosticStages):
             before = self.store.put_json(candidate_snapshot(self.store, materialize(Candidate.model_validate(best["candidate"]))))
             after = self.store.put_json(candidate_snapshot(self.store, materialize(candidate)))
             changes = compare_source_trees(self.store, before, after)
-            if self.paper_mode:
+            if dynamic:
+                review = None
+            elif self.paper_mode:
                 review = plan.design_review
             else:
                 review = self.ask(f"{key}/{index}/design-review", "control_reviewer", {
                     "plan": plan.model_dump(), "parent": parent, "candidate": candidate.model_dump(),
                     "source_changes": changes, "effective_execution": self.evidence_package([best["result"]]),
                 }, ControlReview)
-            proof = {"plan": plan.model_dump(), "review": review.model_dump(),
+            proof = {"plan": plan.model_dump(), **({"review": review.model_dump()} if review else {}),
                      "source_changes": changes, "semantic_isolation": "review_judgment_not_certified"}
             if not self.paper_mode:
                 self.store.set(design_key, self.store.put_json(proof, "ablation-design-review"))
-            if review.decision == "Reject":
+            if review and review.decision == "Reject":
                 continue
             self.admit_block(f"{key}/{index}", model_calls=1,
                              experiments=2 if matched is None else 1)
@@ -667,15 +676,24 @@ class ResearchStages(PaperStages, DiagnosticStages):
                         or control.protocol_hash != matched.protocol_hash
                         or control.protocol_ref != matched.protocol_ref):
                     raise IntegrityError("Ablation control differs from the selected full-set protocol")
-                review = self.paper_control_review(plan, parent, candidate, control, changes)
-                proof["review"] = review.model_dump()
+                if dynamic:
+                    passed = self.paper_screen(control.id, candidate, control, "ablation", ablation={
+                        "plan": plan.model_dump(exclude={"design_review"}),
+                        "source_changes": changes, "reference_source_ref": parent["parent_source_ref"],
+                        "reference_files": [f for f in parent["files"] if f["path"] in changes],
+                    })
+                    proof.update(critic_key=key + "/critique", specification_passed=passed)
+                else:
+                    review = self.paper_control_review(plan, parent, candidate, control, changes)
+                    proof["review"] = review.model_dump()
                 proof["execution_review_ref"] = self.store.get("paper/rules/" + control.id)
                 self.store.set(design_key, self.store.put_json(proof, "ablation-design-review"))
             self.store.cache(f"control/{key}/{index}", {"plan": plan.model_dump()}, {
                 **proof, "matched": matched.model_dump(), "control": control.model_dump(),
                 "shared_matched_execution": matched.id,
             })
-            if review.decision != "Reject":
+            if ((dynamic and (passed or control.status != "success"))
+                    or (not dynamic and review.decision != "Reject")):
                 evidence.append(control)
         return evidence
 
@@ -696,7 +714,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
     def research_supplementary_plans(self, key, best, inputs, seeds, metrics):
         from .contracts import RepeatHandoff, SupplementaryDesigns, paper_supplementary_schema
         from ..live.supplementary import (
-            Concern, MultiFileSupplementaryPlan, PaperSupplementaryPlans,
+            Concern, MultiFileSupplementaryPlan, PaperSupplementaryPlans, ReviewerExperiment,
             SupplementaryPlan, SupplementaryPlans, negotiate,
         )
         original = Candidate.model_validate(best["candidate"])
@@ -714,7 +732,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
                 "appropriate or feasible. Group related IDs when one experiment serves them. "
                 "Questions and weaknesses do not automatically require experiments. "
                 "Plan seed count, metrics/diagnostics, "
-                "repeat or paired control and permitted changes, without writing code. "
+                "execution kind and permitted changes, without writing code. "
                 "For a paired control, declare every existing editable file needed to test "
                 "one component. Preserve argv and all undeclared files. Unsupported requests "
                 "remain unfulfilled. If no ID is supplied, return empty "
@@ -724,7 +742,13 @@ class ResearchStages(PaperStages, DiagnosticStages):
                 allow_multiple_files_per_component=True, editable_existing_files=sorted(editable)
             )
             if self.config.workflow.version == 2:
+                inputs["action_contract"]["allowed_new_files"] = parent["new_files"]
                 inputs["instruction"] += (
+                    " For any other reviewer-directed experiment use reviewer_experiment. "
+                    "Describe the intervention in purpose and declare its changes to the selected "
+                    "code, including any needed allowed_new_files. Each task gets its own run "
+                    "on the declared development protocol and metrics. It need not be a component "
+                    "removal or have a matched arm. No changes to data permissions or scoring."
                     " Choose the number of tasks needed for this review. Split large groups "
                     "across plans or dispositions to fit the per-item identifier and diagnostic "
                     "limits. Reusing the same matched run does not add independent repetitions."
@@ -732,9 +756,14 @@ class ResearchStages(PaperStages, DiagnosticStages):
 
         def compile_plan(plan):
             paths = plan.change_plan.changed_files if plan.change_plan else []
+            values = plan.model_dump(exclude={"change_plan"})
+            if plan.execution_kind == "reviewer_experiment":
+                if (not self.paper_mode or self.config.workflow.version != 2
+                        or not set(paths) <= set(parent["editable_paths"])):
+                    raise AgentOutputError("Reviewer experiment exceeds the parent's permitted edit scope")
+                return ReviewerExperiment(**values, changed_files=paths, candidate=original)
             if self.paper_mode and not set(paths) <= editable:
                 raise AgentOutputError("Rebuttal plan exceeds the parent's existing editable files")
-            values = plan.model_dump(exclude={"change_plan"})
             if len(paths) > 1:
                 return MultiFileSupplementaryPlan(**values, changed_files=paths, candidate=original)
             return SupplementaryPlan(**values, changed_file=paths[0] if paths else None,
@@ -755,7 +784,31 @@ class ResearchStages(PaperStages, DiagnosticStages):
         plans = []
         for index, (design, resolved) in enumerate(zip(designs.plans, decision.decisions, strict=True)):
             candidate = original
-            if resolved.status == "accepted" and design.execution_kind == "paired_control":
+            if resolved.status == "accepted" and design.execution_kind == "reviewer_experiment":
+                code_key = f"{key}/{index}/code"
+                self.admit_block(code_key, model_calls=1, experiments=1, closing=True)
+                try:
+                    candidate = self.implement_change(
+                        code_key, "rebuttal_coder", recorded_hypothesis(best["idea"]),
+                        best, design.change_plan, supplementary_plan=design.model_dump(),
+                        accepted_seeds=resolved.accepted_seeds,
+                        reviewer_requests=[c.model_dump() for c in concerns if c.id in design.concern_ids],
+                        instruction="Implement this reviewer experiment as an anchored edit to the "
+                            "selected code. Preserve the command, protected data, evaluator and metric "
+                            "definitions. The controller runs this variant alone on the approved seeds. "
+                            "Return the implementation only, never measurements.",
+                    )
+                except AgentOutputError:
+                    # Only an exhausted, committed patch rejection is a coding
+                    # failure. Transport, evidence and budget errors must stop.
+                    limit = self.config.agent_output_retries
+                    last = f"{code_key}/output-correction/{limit}" if limit else code_key
+                    failure = self.store.get("agent-output/" + last)
+                    if not failure or self.store.json(failure)["status"] != "rejected":
+                        raise
+                    plans.append(initial.plans[index].model_copy(update={"coding_failure_ref": failure}))
+                    continue
+            elif resolved.status == "accepted" and design.execution_kind == "paired_control":
                 self.admit_block(f"{key}/{index}/code", model_calls=1, experiments=2, closing=True)
                 candidate = self.implement_change(f"{key}/{index}/code", "rebuttal_coder",
                     recorded_hypothesis(best["idea"]), best, design.change_plan,

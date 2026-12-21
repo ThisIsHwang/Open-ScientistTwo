@@ -74,7 +74,7 @@ def test_peer_collisions_keep_distinct_rebuttal_provenance(tmp_path, monkeypatch
         store.close()
 
 
-@pytest.mark.parametrize("case", ["score_only", "declined", "failed_repeat", "partial_pair"])
+@pytest.mark.parametrize("case", ["score_only", "declined", "failed_repeat", "partial_pair", "failed_variant"])
 def test_rebuttal_limits_reach_enhancer_without_fictitious_results(tmp_path, monkeypatch, case):
     monkeypatch.setattr("scientisttwo.research.literature.time.sleep", lambda _delay: None)
     controller, store, roles = make(tmp_path, rebuttal=True)
@@ -84,7 +84,8 @@ def test_rebuttal_limits_reach_enhancer_without_fictitious_results(tmp_path, mon
     key = "method/0/rebuttal/0"
     matched = key + "/matched/2"
     control = key + "/0/control"
-    failed = {"failed_repeat": matched, "partial_pair": control}.get(case)
+    variant = key + "/0/experiment"
+    failed = {"failed_repeat": matched, "partial_pair": control, "failed_variant": variant}.get(case)
 
     def run(identifier, *args, **kwargs):
         if identifier != failed:
@@ -121,6 +122,8 @@ def test_rebuttal_limits_reach_enhancer_without_fictitious_results(tmp_path, mon
                 }
             elif case == "failed_repeat":
                 plan.update(execution_kind="repeat", change_plan=None)
+            elif case == "failed_variant":
+                plan.update(execution_kind="reviewer_experiment", purpose="Independent perturbation")
             elif case == "partial_pair":
                 output["plans"].append(
                     dict(plan, id="shared", execution_kind="repeat", change_plan=None)
@@ -146,7 +149,7 @@ def test_rebuttal_limits_reach_enhancer_without_fictitious_results(tmp_path, mon
         bundle = store.json(store.get("research_manuscript_bundle"))
         measured = set(store.json(bundle["ledger_ref"])["observations"])
         expected = {matched} if case == "partial_pair" else set()
-        assert measured & {control, matched} == expected
+        assert measured & {control, matched, variant} == expected
         if not failed:
             assert "rebuttal_coder" not in roles
             assert revisions[0]["supplementary_failures"] == []

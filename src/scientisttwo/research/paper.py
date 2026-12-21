@@ -72,6 +72,11 @@ class AblationFinding(Finding):
     control_review: ControlReview
 
 
+class AblationCompliance(Finding):
+    # Retain an unsolicited isolation note without treating it as a verdict.
+    control_review: ControlReview | None = Field(default=None, description="Leave null. Check task rules only.")
+
+
 class Attribution(Record):
     decision: Literal["Good", "Refine", "Reject"]
     reason: str = Field(min_length=1)
@@ -91,7 +96,7 @@ class TableReading(Record):
 
 
 PAPER_PROMPTS = {
-    "paper_rules": "Audit the submitted candidate against the task, immutable data splits, scoring protocol and constraints. Reject violations, leakage, benchmark gaming or unsupported results. Distinguish a legitimate baseline reproduction from a new idea. Set supported=false for any required compliance fix. In an ablation, report separate concerns about isolation in control_review.",
+    "paper_rules": "Audit the submitted candidate against the task, immutable data splits, scoring protocol and constraints. Reject violations, leakage, benchmark gaming or unsupported results. Distinguish a legitimate baseline reproduction from a new idea. Set supported=false for any required compliance fix.",
     "paper_attribution": "Use matched ablations to establish what caused the improvement. Require evidence for a novel mechanism, ruling out capacity, regularization, compute, tuning and evaluator changes. Cite only eligible_controls as supporting control observation IDs. A flat or beneficial removal in measured_controls can motivate Refine with no supporting IDs. Reject a generic training gain. Good requires attributable gains.",
     "paper_references": "Check every cited key against the retrieved records and actual bibliography. "
         "List every inspected key exactly once in checked_keys. Flag hallucinated works, incorrect "
@@ -297,13 +302,21 @@ class PaperStages:
         extra = {}
         if ablation is not None:
             extra["ablation"] = ablation
-            extra["control_review_instructions"] = (
-                "Separately from specification compliance, compare the actual changed source "
-                "against the supplied reference files and plan. Accept only a supported component "
-                "test, Reject an invalid control or mark a confounded comparison DiagnosticOnly. "
-                "Check capacity, initialization, normalization, compute and other training changes. "
-                "List unresolved confounds and explain resolved risks in reason."
-            )
+            if self.config.workflow.version == 2:
+                extra["instruction"] = (
+                    "Check the executed variant for task compliance only. Reject data leakage, "
+                    "evaluation changes, benchmark gaming or other specification violations. "
+                    "Set supported=false for required compliance fixes. Leave control_review null. "
+                    "Isolation, confounds and causal interpretation belong to the ablation critic."
+                )
+            else:
+                extra["control_review_instructions"] = (
+                    "Separately from specification compliance, compare the actual changed source "
+                    "against the supplied reference files and plan. Accept only a supported component "
+                    "test, Reject an invalid control or mark a confounded comparison DiagnosticOnly. "
+                    "Check capacity, initialization, normalization, compute and other training changes. "
+                    "List unresolved confounds and explain resolved risks in reason."
+                )
         if (
             candidate.base_snapshot_ref
             or self.store.json(result.code_ref) != candidate.model_dump()
@@ -335,7 +348,8 @@ class PaperStages:
                     "seeds": self.store.json(result.protocol_ref)["seeds"],
                 },
             },
-            AblationFinding if ablation is not None else Finding,
+            (AblationCompliance if self.config.workflow.version == 2 else AblationFinding)
+            if ablation is not None else Finding,
         )
         self.store.set(
             "paper/rules/" + key,
@@ -434,13 +448,19 @@ class PaperStages:
                     or not approved_screen(self.store, control)
                 ):
                     continue
-                review = design["review"]
-                if self.config.workflow.version == 2 and review["decision"] == "DiagnosticOnly":
-                    diagnostics[control.id] = review
-                    continue
-                if (review["decision"] != "Accept" or review.get("confounds")
-                        or design["plan"].get("known_confounds")):
-                    continue
+                if self.config.workflow.version == 2:
+                    if (design["critic_key"] != key + "/critique"
+                            or design["execution_review_ref"] != approved_screen(self.store, control)
+                            or not design["specification_passed"]):
+                        raise IntegrityError("Ablation evidence differs from the task specification check")
+                    if confounds := design["plan"]["known_confounds"]:
+                        diagnostics[control.id] = {"design": design, "confounds": confounds}
+                        continue
+                else:
+                    review = design["review"]
+                    if (review["decision"] != "Accept" or review.get("confounds")
+                            or design["plan"].get("known_confounds")):
+                        continue
                 spec = self.config.development
                 reference, removed = (observation_metrics(spec, v) for v in (matched, control))
                 losses = {
@@ -475,6 +495,13 @@ class PaperStages:
                 "candidate": best,
                 "measured_controls": measured,
                 "eligible_controls": valid,
+                **({"isolation_policy": "Assess all executed plans and their actual changes together. "
+                    "Check initialization, normalization, active capacity, training, compute and "
+                    "unresolved confounds. Positive removal loss alone does not prove isolation. "
+                    "Include a supporting_control_id only if the comparison isolates the proposed "
+                    "mechanism. Explain excluded controls. Use Refine for actionable weaknesses "
+                    "and Reject if generic training changes account for the gain."}
+                    if self.config.workflow.version == 2 else {}),
                 **({"diagnostic_controls": diagnostics,
                     "diagnostic_policy": "Use these confounded comparisons only to identify weaknesses "
                         "and guide Refine. Never cite them as supporting IDs or proof of a gain. "

@@ -585,7 +585,8 @@ def run_review(
 def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal, workflow, history):
     """Bind each decision to the original report and the manuscript actually reviewed."""
     from ..audit import _agent, _observation
-    from ..contracts import PaperSupplementaryDesigns, RepeatHandoff, paper_supplementary_schema
+    from ..contracts import (PaperSupplementaryBatch, PaperSupplementaryDesigns, RepeatHandoff,
+                             ReviewerTasks, paper_supplementary_schema)
     from ..paper import approved_screen, executed_proposal
     from ...live.supplementary import (
         PaperSupplementaryPlans,
@@ -627,6 +628,8 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
     # contract in the hash-bound request, never a relaxed replacement.
     if request["schema"] == PaperSupplementaryDesigns.model_json_schema():
         schema = PaperSupplementaryDesigns
+    elif workflow.version == 2 and request["schema"] == PaperSupplementaryBatch.model_json_schema():
+        schema = PaperSupplementaryBatch
     if request["schema"] != schema.model_json_schema():
         raise IntegrityError("Rebuttal planner schema differs from the campaign protocol")
     designs = schema.model_validate(output)
@@ -634,6 +637,14 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
         store.json(store.get("research-supplementary-plan/" + key))
     )
     contract = request["inputs"]["action_contract"]
+    incumbent = request["inputs"]["incumbent"]
+    if schema is ReviewerTasks and (
+        contract["execution_kinds"] != ["repeat", "paired_control", "reviewer_experiment"]
+        or contract["fresh_seeds"] != store.get("supplementary-seeds/" + key)
+        or incumbent != store.cached("live-trial/" + incumbent["id"], {"key": incumbent["id"]})
+        or incumbent["id"] != store.json(store.get(f"paper/submission/method/{method}/draft/{index}"))["candidate_id"]
+    ):
+        raise IntegrityError("Rebuttal plan differs from the submitted method or fresh seed allocation")
     negotiation = negotiate(
         plans,
         concerns,
@@ -683,14 +694,56 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
             [plan.changed_file] if plan.changed_file else []
         )
         if design.model_dump(exclude={"change_plan"}) != plan.model_dump(
-            exclude={"changed_file", "changed_files", "candidate"}
+            exclude={"changed_file", "changed_files", "candidate", "coding_failure_ref"}
         ) or paths != (design.change_plan.changed_files if design.change_plan else []):
             raise IntegrityError("Supplementary execution differs from the planner request")
+        independent = plan.execution_kind == "reviewer_experiment"
+        code_key = f"{key}/{i}/code"
+        if independent and (decision.status == "accepted" or plan.coding_failure_ref):
+            source = store.json(incumbent["result"]["source_tree_ref"])
+            code, _ = _agent(store, code_key)
+            sent = code["inputs"]
+            parent = store.json(sent["parent"]["parent_source_ref"])
+            seeds = contract["fresh_seeds"][:plan.seed_count]
+            if (
+                code["role"] != "rebuttal_coder"
+                or sent["supplementary_plan"] != design.model_dump()
+                or sent["reviewer_requests"] != [c.model_dump() for c in concerns if c.id in plan.concern_ids]
+                or sent["accepted_seeds"] != seeds
+                or sent["change_plan"] != design.change_plan.model_dump()
+                or sent["parent"]["trial_id"] != incumbent["id"]
+                or source["bundle_ref"] != parent["bundle_ref"]
+                or source["command"] != parent["command"]
+            ):
+                raise IntegrityError("Independent experiment differs from the approved reviewer task")
+            if plan.coding_failure_ref:
+                failed = store.json(plan.coding_failure_ref)
+                count = failed["maximum_corrections"]
+                last = code_key + (f"/output-correction/{count}" if count else "")
+                rejected_call, _ = _agent(store, last)
+                if (failed["status"] != "rejected" or failed["invocation_key"] != code_key
+                        or failed["response_key"] != last or failed["correction"] != count
+                        or store.get("agent-output/" + last) != plan.coding_failure_ref
+                        or failed["request_ref"] != store.get("request/" + last)
+                        or rejected_call["inputs"]["supplementary_plan"] != design.model_dump()
+                        or store.get("accepted-agent-output/" + code_key)
+                        or plan.candidate.model_dump() != incumbent["candidate"]):
+                    raise IntegrityError("Rebuttal coding failure lacks a committed rejected edit")
         if decision.status != "accepted":
             continue
-        matched = f"{key}/matched/{plan.seed_count}"
+        matched = f"{key}/{i}/experiment" if independent else f"{key}/matched/{plan.seed_count}"
         ids = [matched]
         observed = [check_arm(matched)]
+        if independent:
+            edit = store.db.execute("SELECT output_ref FROM calls WHERE key=?",
+                                    ("parent-edit/" + code_key,)).fetchone()
+            proof = store.json(edit[0]) if edit else {}
+            if (proof.get("parent_trial_id") != incumbent["id"]
+                    or proof["change_plan"] != design.change_plan.model_dump()
+                    or store.json(proof["candidate_ref"]) != plan.candidate.model_dump()
+                    or proof["candidate_source_ref"] != observed[0].source_tree_ref
+                    or executed_proposal(store, observed[0]) != plan.candidate):
+                raise IntegrityError("Independent experiment used a different implementation")
         if plan.execution_kind == "paired_control" and matched not in rejected:
             ids.append(f"{key}/{i}/control")
             observed.append(check_arm(ids[-1]))

@@ -660,13 +660,14 @@ def _verify_search(store, config):
 def _verify_control_review(store, config, control, context):
     """A viable plan and an independent check of executed changes must both pass."""
     from .audit import _agent
-    from .contracts import paper_ablation_schema
+    from .contracts import PaperAblationBatch, paper_ablation_schema
     from .paper import AblationFinding
 
     group, index, _ = control.id.rsplit("/", 2)
     request, plans = _agent(store, group + "/plans")
     require(request["role"] == "ablation_planner", "missing ablation plan")
-    parsed = paper_ablation_schema(config.workflow).model_validate(plans)
+    schema = PaperAblationBatch if config.workflow.version == 2 else paper_ablation_schema(config.workflow)
+    parsed = schema.model_validate(plans)
     require(index.isdigit() and int(index) < len(parsed.plans), "invalid control plan")
     plan = parsed.plans[int(index)]
     request, answer = _agent(store, control.id + "/rules")
@@ -810,10 +811,57 @@ def _verify_full_set_change(store, config, key, incumbent, feedback):
     return key if promote else incumbent
 
 
+def _check_selected_control(store, key, plan, matched, control, record):
+    """Reconcile each planned edit, executed arm and §4.2 specification decision."""
+    from .audit import _agent
+    from .paper import AblationCompliance
+
+    code, _ = _agent(store, key + "/code")
+    edit = store.db.execute("SELECT output_ref FROM calls WHERE key=?",
+                            ("parent-edit/" + key + "/code",)).fetchone()
+    proof = store.json(edit[0]) if edit else {}
+    design = store.json(store.get("ablation-design/" + key))
+    require(
+        code["role"] == "ablation_coder" and code["inputs"]["ablation_plan"] == plan.model_dump()
+        and proof.get("parent_trial_id") == matched.id
+        and proof["parent_source_ref"] == matched.source_tree_ref
+        and proof["candidate_source_ref"] == control.source_tree_ref
+        and proof["changed_paths"] == sorted(plan.changed_files) == design["source_changes"]
+        and design["plan"] == plan.model_dump()
+        and design["critic_key"] == key.rsplit("/", 1)[0] + "/critique"
+        and record == {**design, "matched": matched.model_dump(), "control": control.model_dump(),
+                       "shared_matched_execution": matched.id},
+        "selected ablation differs from its executed edit",
+    )
+    ref = store.get("paper/rules/" + control.id)
+    require(ref == design["execution_review_ref"], "ablation specification reference changed")
+    if control.status != "success":
+        require(not ref and design["specification_passed"] is False, "unmeasured ablation passed screening")
+        return True, None
+    request, answer = _agent(store, control.id + "/rules")
+    passed = approved_screen(store, control) is not None
+    inputs = request["inputs"]
+    require(
+        ref and request["role"] == "paper_rules" and inputs["purpose"] == "ablation"
+        and request["schema"] == AblationCompliance.model_json_schema()
+        and inputs["candidate"] == executed_proposal(store, control).model_dump()
+        and inputs["result"] == control.model_dump()
+        and inputs["ablation"]["plan"] == plan.model_dump(exclude={"design_review"})
+        and inputs["ablation"]["source_changes"] == design["source_changes"]
+        and inputs["ablation"]["reference_source_ref"] == matched.source_tree_ref
+        and store.json(ref)["decision"] == answer
+        and design["specification_passed"] is passed,
+        "ablation task specification check changed",
+    )
+    diagnostic = ({"design": design, "confounds": plan.known_confounds}
+                  if passed and plan.known_confounds else None)
+    return passed, diagnostic
+
+
 def _verify_ablation_reference(store, config, stage, incumbent):
     """Check all controls against this cycle's selected execution, even before a revision."""
     from .audit import _agent, _observation
-    from .contracts import paper_ablation_schema
+    from .contracts import PaperAblationBatch, paper_ablation_schema
 
     request, output = _agent(store, stage + "/plans")
     best = request["inputs"]["incumbent"]
@@ -828,17 +876,21 @@ def _verify_ablation_reference(store, config, stage, incumbent):
         and not store.get("request/" + stage + "/matched/rules"),
         "duplicate full-set ablation reference",
     )
-    schema = paper_ablation_schema(config.workflow)
+    protocol = store.json(store.get("paper/protocol"))
+    aggregate = config.workflow.version == 2 and protocol.get("control_review") == "ablation_critic"
+    schema = (PaperAblationBatch if config.workflow.version == 2 and not aggregate
+              else paper_ablation_schema(config.workflow))
+    require(request["schema"] == schema.model_json_schema() or config.workflow.version != 2,
+            "ablation plan recommendation or schema changed")
     plans = schema.model_validate(output).plans
     if config.workflow.version == 2:
-        count = sum(plan.design_review.decision != "Reject" for plan in plans)
+        count = len(plans) if aggregate else sum(plan.design_review.decision != "Reject" for plan in plans)
         require(
-            request["schema"] == schema.model_json_schema()
-            and "max_plans" not in request["inputs"]
+            "max_plans" not in request["inputs"]
             and request["inputs"].get("recommended_plans") == config.workflow.max_ablation_plans,
             "ablation plan recommendation or schema changed",
         )
-        per_control = 3 if store.json(store.get("paper/protocol")).get("execution") == "agent_tool" else 2
+        per_control = 3 if protocol.get("execution") == "agent_tool" else 2
         for part, calls, runs in (("planning", 1, 0), ("execution", per_control * count + 1, count)):
             key = f"{stage}/{part}"
             ref = store.get("research-admission/" + key)
@@ -853,7 +905,7 @@ def _verify_ablation_reference(store, config, stage, incumbent):
             )
     controls, diagnostics = [], {}
     for index, plan in enumerate(plans):
-        if plan.design_review.decision == "Reject":
+        if not aggregate and plan.design_review.decision == "Reject":
             continue
         key = f"{stage}/{index}"
         control = _observation(store, key + "/control")
@@ -867,6 +919,13 @@ def _verify_ablation_reference(store, config, stage, incumbent):
             and control.protocol_hash == matched.protocol_hash,
             "ablation control differs from the selected full-set execution",
         )
+        if aggregate:
+            include, diagnostic = _check_selected_control(store, key, plan, matched, control, record)
+            if include:
+                controls.append(record["control"])
+            if diagnostic:
+                diagnostics[control.id] = diagnostic
+            continue
         if record["review"]["decision"] != "Reject":
             controls.append(record["control"])
         if (config.workflow.version == 2 and control.status == "success"
@@ -905,6 +964,9 @@ def _verify_full_set_refinements(store, config, outcome):
             ref = store.get("paper/attribution/" + stage)
             if not ref:
                 require(not diagnostics, "missing review of diagnostic ablations")
+                if protocol.get("control_review") == "ablation_critic":
+                    require(not any(c["status"] == "success" for c in controls),
+                            "missing critique of compliant ablation results")
                 supported = False
                 break
             request, critique = _agent(store, stage + "/critique")
@@ -917,6 +979,16 @@ def _verify_full_set_refinements(store, config, outcome):
             )
             if config.workflow.version == 2:
                 inputs = request["inputs"]
+                if protocol.get("control_review") == "ablation_critic":
+                    require(
+                        inputs["measured_controls"].keys() == {
+                            c["id"] for c in controls if c["status"] == "success" and c["id"] not in diagnostics
+                        }
+                        and inputs["eligible_controls"] == {
+                            k: v for k, v in inputs["measured_controls"].items() if v["removal_loss"] > 0
+                        },
+                        "critic did not receive all compliant measurements",
+                    )
                 require(
                     inputs.get("diagnostic_controls", {}) == record.get("diagnostic_controls", {}) == diagnostics
                     and inputs["measured_controls"] == record["measured_controls"]
@@ -1174,6 +1246,11 @@ def verify_paper(store, config):
         )
         if protocol.get("control_review") == "planner_and_executed_source":
             _verify_control_review(store, config, control, context)
+        elif protocol.get("control_review") == "ablation_critic":
+            require(context.get("critic_key") == attribution["critic_key"]
+                    and context["review"]["decision"] == "Accept"
+                    and context["review"]["reason"] == attribution["judgment"]["reason"]
+                    and not context["known_confounds"], "control differs from the ablation critic")
     compliance = store.json(integrity["specification"])
     require(
         finding_cleared(compliance["decision"])

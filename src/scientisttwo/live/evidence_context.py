@@ -395,7 +395,7 @@ def _comparisons(summaries):
     return output
 
 
-def committed_control_context(store, observations):
+def committed_control_context(store, observations, *, include_attribution=True):
     """Explain actual byte changes for supplied, committed matched controls."""
     selected = {value["id"]: value for value in observations}
     result = []
@@ -422,6 +422,20 @@ def committed_control_context(store, observations):
             "invariants", "known_confounds", "execution_kind", "evaluation_split",
         ) if name in plan}
         review = record.get("review")
+        # Current ScientistTwo reviews all task-compliant arms in one critic
+        # call. Its answer can enter the manuscript, never its own replayed input.
+        critic = record.get("critic_key")
+        if critic and include_attribution:
+            stage = control["id"].rsplit("/", 2)[0]
+            attribution = store.json(store.get("paper/attribution/" + stage))
+            if (attribution["critic_key"] != critic or critic != stage + "/critique"
+                    or attribution["candidate_id"] != matched["id"]):
+                raise IntegrityError("Ablation evidence differs from its critic")
+            judgment = attribution["judgment"]
+            supports = control["id"] in judgment["supporting_control_ids"]
+            review = {"decision": "Accept" if supports else "DiagnosticOnly",
+                      "reason": judgment["reason"], "confounds": []}
+            entry["critic_key"] = critic
         entry["review"] = ({name: review[name] for name in ("decision", "reason", "confounds")
                             if name in review} if isinstance(review, dict) else None)
         entry["known_confounds"] = list(dict.fromkeys([
@@ -431,12 +445,13 @@ def committed_control_context(store, observations):
         reasons = []
         if not entry["exact_protocol_match"]:
             reasons.append("The control and matched reference use different protocols")
-        if not isinstance(review, dict) or review.get("decision") != "Accept":
+        pending = critic and not include_attribution
+        if not pending and (not isinstance(review, dict) or review.get("decision") != "Accept"):
             reasons.append("The control has no accepted isolation review")
         if entry["known_confounds"]:
             reasons.append("The recorded control design or review identifies confounds")
         entry["attribution_restriction"] = {
-            "isolated_component": "prohibited" if reasons else "eligible_for_review",
+            "isolated_component": "prohibited" if reasons else "pending_critic" if pending else "eligible_for_review",
             "reasons": reasons,
             "scientific_support": "unverified; an accepted design does not certify causal isolation",
         }
@@ -494,7 +509,7 @@ def build_evidence_context(store, observations, *, controls=(), trials=(), max_s
             file.update(excerpt_head=text[:head], excerpt_tail=text[-tail:] if tail else "")
     return {"schema_version": 1, "scope": "committed_non_final_development",
         "observations": summaries, "protocol_differences": _comparisons(summaries),
-        "matched_controls": committed_control_context(store, summaries),
+        "matched_controls": committed_control_context(store, summaries, include_attribution=False),
         "sources": list(sources.values()), "search_attempts": _trial_summaries(store, trials),
         "source_excerpt_characters": sum(allowances), "source_excerpt_limit": max_source_chars,
         "interpretation_rules": [

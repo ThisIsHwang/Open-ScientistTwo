@@ -177,9 +177,19 @@ class PaperAblationBatch(PaperAblationDesigns):
     plans: list[PaperAblationDesign] = Field(min_length=1)
 
 
+class SelectedAblation(AblationDesign):
+    # Older planners can include an advisory note. It has no execution authority.
+    design_review: ControlReview | None = Field(default=None, description="Leave null. The critic assesses isolation.")
+
+
+class SelectedAblations(AblationDesigns):
+    """§3.4 executes every returned plan, subject to the fixed sandbox and budget."""
+
+    plans: list[SelectedAblation] = Field(min_length=1)
+
+
 def paper_ablation_schema(workflow):
-    # Retain the exact capped schema for previously frozen writer campaigns.
-    return PaperAblationBatch if workflow.version == 2 else PaperAblationDesigns
+    return SelectedAblations if workflow.version == 2 else PaperAblationDesigns
 
 
 class MethodDisposition(Record):
@@ -235,5 +245,21 @@ class PaperSupplementaryBatch(PaperSupplementaryDesigns):
     plans: list[PaperSupplementaryTask]
 
 
+class ReviewerTask(PaperSupplementaryTask):
+    execution_kind: Literal["repeat", "paired_control", "reviewer_experiment"]
+
+    @model_validator(mode="after")
+    def experimental_change(self):
+        if self.execution_kind == "reviewer_experiment" and self.change_plan is None:
+            raise ValueError("A reviewer experiment requires a scoped modification of the selected code")
+        return self
+
+
+class ReviewerTasks(PaperSupplementaryBatch):
+    """The planner may commission independent experiments on the selected codebase."""
+
+    plans: list[ReviewerTask]
+
+
 def paper_supplementary_schema(workflow):
-    return PaperSupplementaryBatch if workflow.version == 2 else PaperSupplementaryDesigns
+    return ReviewerTasks if workflow.version == 2 else PaperSupplementaryDesigns

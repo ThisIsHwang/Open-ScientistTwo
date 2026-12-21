@@ -195,6 +195,8 @@ def make(
         if role in ("paper_rules", "paper_alignment"):
             result = {"supported": True, "reason": "Synthetic check", "corrections": []}
             if "ablation" in inputs:
+                if reject_controls:
+                    result.update(supported=False, reason="Synthetic task violation")
                 result["control_review"] = {
                     "decision": "Accept",
                     "reason": "Matched synthetic offset control",
@@ -386,7 +388,7 @@ def test_published_value_blocks_reproduced_only_gain(tmp_path):
         store.close()
 
 
-def test_no_executed_control_cannot_establish_contribution(tmp_path):
+def test_no_compliant_control_cannot_establish_contribution(tmp_path):
     c, store, roles = make(tmp_path, reject_controls=True)
     try:
         state = c.run()

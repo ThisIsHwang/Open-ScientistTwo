@@ -360,7 +360,7 @@ def test_invalid_full_set_engineering_never_runs(paper, fault):
     ).fetchone()
 
 
-def test_combined_ablation_reviews_reject_only_the_affected_control(paper):
+def test_every_selected_ablation_runs_and_only_specification_violations_are_discarded(paper):
     controller, store, roles = paper
     respond = controller.backend.responder
     checks = []
@@ -372,9 +372,12 @@ def test_combined_ablation_reviews_reject_only_the_affected_control(paper):
             value["plans"] = [{**deepcopy(first), "id": f"p{i}"} for i in range(5)]
             value["plans"][0]["design_review"]["decision"] = "Reject"
             value["plans"][1]["design_review"]["confounds"] = ["Extra training"]
+            del value["plans"][4]["design_review"]
         if role == "paper_rules" and inputs["purpose"] == "ablation":
             design = inputs["ablation"]
             assert "design_review" not in design["plan"]
+            assert "control_review_instructions" not in inputs
+            assert "task compliance only" in inputs["instruction"]
             assert [f["path"] for f in design["reference_files"]] == ["custom.py"]
             assert design["source_changes"] == ["custom.py"]
             files = paper_tools._documents(inputs)
@@ -385,30 +388,39 @@ def test_combined_ablation_reviews_reject_only_the_affected_control(paper):
                 value["control_review"]["decision"] = "Reject"
             if identifier == "p3":
                 value["control_review"]["decision"] = "DiagnosticOnly"
+                value.update(supported=False, reason="Synthetic task violation")
+            if identifier == "p4":
+                del value["control_review"]
         if role == "paper_attribution":
-            assert list(inputs["eligible_controls"]) == ["method/0/ablation/0/4/control"]
-            assert [o["id"].split("/")[-2] for o in inputs["observations"]] == ["1", "3", "4"]
-            value.update(decision="Reject", supporting_control_ids=[])
+            assert "isolation_policy" in inputs
+            expected = [f"method/0/ablation/0/{i}/control" for i in (0, 1, 2, 4)]
+            assert list(inputs["eligible_controls"]) == expected
+            assert [o["id"] for o in inputs["observations"]] == expected
+            assert all(c["attribution_restriction"]["isolated_component"] == "pending_critic"
+                       for c in inputs["evidence_package"]["matched_controls"])
+            value.update(decision="Reject", reason="Generic training changes", supporting_control_ids=[])
         return value
 
     controller.backend.responder = mixed
     state = controller.run()
     assert state["outcome"] == "unsupported_contribution", state
-    assert checks == ["p1", "p2", "p3", "p4"]
+    assert checks == ["p0", "p1", "p2", "p3", "p4"]
     assert roles.count("baseline_coder") == roles.count("ablation_planner") == 1
     assert "baseline_plan" not in roles and "control_reviewer" not in roles
     assert not store.get("request/baseline/plan")
     assert (
         store.json(store.get("baseline_provenance"))["plan_origin"] == "controller_frozen_protocol"
     )
-    assert roles.count("ablation_coder") == 4
-    assert not store.get("request/method/0/ablation/0/0/code")
+    assert roles.count("ablation_coder") == 5 and roles.count("paper_attribution") == 1
     assert not store.get("request/method/0/ablation/0/1/design-review")
-    for i, decision in enumerate(
-        ["Reject", "DiagnosticOnly", "Reject", "DiagnosticOnly", "Accept"]
-    ):
-        design = store.json(store.get(f"ablation-design/method/0/ablation/0/{i}"))
-        assert design["review"]["decision"] == decision
+    for i in range(5):
+        key = f"ablation-design/method/0/ablation/0/{i}"
+        design = store.json(store.get(key))
+        assert "review" not in design and design["specification_passed"] is (i != 3)
+    assert verify_paper(store, controller.config)
+    store.set(key, store.put_json(dict(design, specification_passed=False)))
+    with pytest.raises(IntegrityError, match="selected ablation differs"):
+        verify_paper(store, controller.config)
 
 
 def test_engineer_updates_hypothesis_with_code_through_both_phases_and_evolution(paper):

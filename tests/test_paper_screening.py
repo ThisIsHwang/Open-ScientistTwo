@@ -122,7 +122,7 @@ def test_one_ablation_fits_without_reserving_six_before_planning(paper):
     assert verify_paper(store, controller.config)
 
 
-def test_planner_can_exceed_recommendation_and_reserves_only_executable_designs(paper):
+def test_planner_can_exceed_recommendation_and_reserves_every_selected_plan(paper):
     from scientisttwo.research.contracts import PaperAblationDesigns
     from pydantic import ValidationError
 
@@ -133,6 +133,7 @@ def test_planner_can_exceed_recommendation_and_reserves_only_executable_designs(
         value = scripted(role, inputs)
         if role == "ablation_planner":
             assert "max_plans" not in inputs and inputs["recommended_plans"] == 6
+            assert "5–6" in inputs["plan_count_policy"]
             plan, = value["plans"]
             value["plans"] = [dict(plan, id=f"component-{i}", component=f"Offset {i}") for i in range(8)]
             value["plans"][3]["design_review"] = {"decision": "Reject", "reason": "Inapplicable"}
@@ -142,17 +143,17 @@ def test_planner_can_exceed_recommendation_and_reserves_only_executable_designs(
             edit = value["edits"][0]
             edit["after"] = edit["after"].replace("OFFSET = 0.9", f"OFFSET = 0.8{roles.count(role)}")
         if role == "paper_attribution":
-            assert len(inputs["measured_controls"]) == len(inputs["eligible_controls"]) == 7
+            assert len(inputs["measured_controls"]) == len(inputs["eligible_controls"]) == 8
         return value
 
     controller.backend.responder = respond
     state = controller.run()
     assert state["outcome"] == "development_improvement", state
     stage = "method/0/ablation/0"
-    assert roles.count("ablation_coder") == 7 and not store.get(f"request/{stage}/3/code")
+    assert roles.count("ablation_coder") == 8 and store.get(f"request/{stage}/3/code")
     key = f"research-admission/{stage}/execution"
     block = store.json(store.get(key))
-    assert block["required_experiments"] == 7 and block["required_model_calls"] == 15
+    assert block["required_experiments"] == 8 and block["required_model_calls"] == 17
     assert verify_paper(store, controller.config)
     from scientisttwo.research.paper_audit import _verify_ablation_reference
     incumbent = store.get("paper/result")["best"]["id"]
@@ -160,9 +161,9 @@ def test_planner_can_exceed_recommendation_and_reserves_only_executable_designs(
     store.set("paper/protocol", store.put_json(dict(store.json(original), execution="agent_tool")))
     with pytest.raises(IntegrityError, match="ablation admission"):
         _verify_ablation_reference(store, controller.config, stage, incumbent)
-    store.set(key, store.put_json(dict(block, required_model_calls=22)))
+    store.set(key, store.put_json(dict(block, required_model_calls=25)))
     controls, _ = _verify_ablation_reference(store, controller.config, stage, incumbent)
-    assert len(controls) == 7
+    assert len(controls) == 8
     store.set("paper/protocol", original)
     store.set(key, store.put_json(dict(block, required_experiments=6)))
     with pytest.raises(IntegrityError, match="ablation admission"):
@@ -211,10 +212,8 @@ def test_diagnostic_control_can_motivate_refinement_but_only_clean_recheck_suppo
         value = scripted(role, inputs)
         if role == "selection_review":
             value["selected_id"] = inputs["eligible_ids"][0]
-        if role == "paper_rules" and inputs["purpose"] == "ablation" and "paper_attribution" not in roles:
-            value["control_review"].update(
-                decision="DiagnosticOnly", reason="Training changed", confounds=["Extra compute"]
-            )
+        if role == "ablation_planner" and "paper_attribution" not in roles:
+            value["plans"][0]["known_confounds"] = ["Extra compute"]
         if role == "paper_attribution" and roles.count(role) == 1:
             assert not inputs["eligible_controls"] and not inputs["measured_controls"]
             diagnostic, = inputs["diagnostic_controls"].values()
