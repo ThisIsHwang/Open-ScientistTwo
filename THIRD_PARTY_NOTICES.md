@@ -8,7 +8,7 @@ Original copyright and attribution headers are retained.
 
 `src/scientisttwo/research/templates/iclr2025/` contains unmodified template assets
 copied from [PaperOrchestra](https://github.com/google-research/paper-orchestra)
-at revision `4e3c0c0a9a8407653d751ca9f44e77dd7498e01b`. The adjacent
+at revision `ca1b3fa01c2970fc7cda32d16245db38d57b3f56`. The adjacent
 `PROVENANCE.json` records the original file hashes.
 
 - `iclr2025_conference.sty` retains its ICLR/NIPS adaptation credit, including
@@ -28,9 +28,9 @@ to, acceptance by, or affiliation with a conference.
 
 ## Bundled PaperOrchestra engine
 
-`src/scientisttwo/_vendor/paperorchestra/` contains the 21 unchanged files in
+`src/scientisttwo/_vendor/paperorchestra/` contains the 23 unchanged files in
 the adapter's hash-locked execution/template closure from the PaperOrchestra
-revision named above. Its Apache-2.0 `LICENSE`, copyright headers and provenance
+revision `4e3c0c0a9a8407653d751ca9f44e77dd7498e01b`. Its Apache-2.0 `LICENSE`, copyright headers and provenance
 are included. The bundle includes the plotting agent and the PaperBanana
 utility source. The adapter extracts its literal prompts without importing its
 SDK or executing its host Python runner. Model access, reference retrieval,

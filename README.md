@@ -28,7 +28,11 @@ Creating the manifest makes no model calls. Review the example budgets before
 authorizing an execution. `scientisttwo run` also takes `study.json` by default
 and allocates a fresh run directory. Both entry points require explicit live
 and literature permissions. Resume a saved campaign with `live resume` using
-its original runtime and remaining budgets.
+its original runtime and remaining budgets. Eligible local Codex requests
+share up to three retries across recoverable errors and verified timeouts.
+A cancelled request can incur unknown charges. Use
+[`--no-allow-timeout-retries`](docs/scientisttwo.md#local-codex-retries) to
+disable timeout recovery.
 
 The standard pipeline evaluates the top seed hypotheses, evolves new candidates
 over up to four rounds, selects successful methods, tests component attribution,
@@ -46,7 +50,8 @@ A search without a qualifying candidate ends before drafting.
 - [PaperOrchestra](docs/paperorchestra.md) generates the outline and then runs
   literature retrieval and synthesis alongside figure generation. The section
   writer waits for both. GPT image generation renders diagrams. An isolated
-  Matplotlib worker executes statistical plotting code.
+  Matplotlib worker executes statistical plotting code. Rebuild older PDF
+  images for the official four-page layout grids and PDF text extraction.
 - [Post-hoc score verification](docs/scientisttwo.md#post-hoc-score-verification)
   reproduces reported measurements independently after the research cycle.
 - [ScholarPeer](docs/scholarpeer.md) provides the review prompts. An optional

@@ -164,7 +164,7 @@ jobs:
           printf 'PDF_BASE=%s@%s\n' "$PDF_BASE_TAG" "$task_base_digest" >> "$GITHUB_ENV"
           mkdir -p .release-validation
           printf '%s@%s\n' "$PDF_BASE_TAG" "$task_base_digest" > .release-validation/pdf-base-image.txt
-      - name: Build pinned PDF image (explicit TeX and Poppler download step)
+      - name: Build pinned PDF image (TeX, PyMuPDF and grid renderer)
         run: |
           docker build --build-arg PYTHON_BASE="$PDF_BASE" --build-arg DEBIAN_SNAPSHOT="$PDF_DEBIAN_SNAPSHOT" -f docker/paperorchestra/Dockerfile -t scientisttwo-paperorchestra:release-ci .
           task_pdf_image="$(docker image inspect scientisttwo-paperorchestra:release-ci --format '{{.Id}}')"

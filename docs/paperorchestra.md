@@ -15,12 +15,23 @@ helpers, template and license. The runtime verifies file hashes before use.
 The Python distribution includes these files. See the
 [third-party notices](../THIRD_PARTY_NOTICES.md) for license and template terms.
 
-This integration routes model requests to Codex max, discovery to OpenAlex
-and Semantic Scholar, and PDF and plot execution to isolated containers. It
-supplies the experimental ledger and bibliography. The staged ICLR template
-adds `booktabs` when necessary to support the table commands requested by the
-pinned section prompt. `template-compatibility.json` records the source and
-staged digests. The upstream template stays unchanged.
+For a new default research draft, the runtime loads the verified
+[`write_single_paper` function](https://github.com/google-research/paper-orchestra/blob/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b/methods/paper_writer_with_plotting.py#L36-L265)
+and the upstream response parsers from their original source. Only reviewed
+definitions execute. The provider SDKs and batch CLI stay outside the process.
+The research idea uses `idea_sparse.md`, as in the upstream batch entry point.
+The controller supplies a frozen experiment log, bibliography and receipts.
+Codex max handles the model requests. OpenAlex and Semantic Scholar handle
+discovery. Plots and PDF operations run in isolated containers.
+
+The original ICLR template is staged unchanged in `driver_template/`.
+The driver copies it into the writing directory and populates it with the
+literature sections. `template-compatibility.json` identifies the original
+and staged bytes. The compiler can load `booktabs` for table rules and
+provide missing glyphs for supported Cyrillic and math characters without
+editing manuscript files. Ambiguous individual author names are grouped in
+BibTeX to preserve the author list. Unrecognized characters can still cause
+a TeX error.
 
 The controller counts three known steps before starting a new draft (outline,
 literature synthesis and section writing). Revisions start from the previous
@@ -48,7 +59,7 @@ that rejects ambiguous manuscripts.
    writes the Introduction and Related Work alongside the [plotting agent](#figures-and-revisions).
    It uses a private staging directory and SQLite connection. The controller
    serves the synthesis request between figure calls or when the figures finish.
-   The branches share one model dispatch thread and one budget. The controller
+   The controller accounts for concurrent model calls against one budget. It
    publishes the combined plan only after both branches succeed. Interactive
    providers retain a sequential handoff.
 2. `HybridLiteratureAgent` extracts exploratory queries and targeted citation
@@ -60,11 +71,13 @@ that rejects ambiguous manuscripts.
 3. Following [PaperOrchestra Appendix C](https://arxiv.org/html/2604.05018v2#A3),
    up to ten workers pool candidate pages from OpenAlex. The controller
    deduplicates requests, accounts for them before dispatch and applies the
-   provider interval. Actual concurrency depends on response times. Once this
-   phase completes, Semantic Scholar queries run in outline order at most
-   once per second across endpoints. The writer prefers verified Semantic Scholar hits. When the list falls short,
-   it looks up OpenAlex titles on Semantic Scholar and ranks the first three
-   matches using the [upstream year bonus and threshold](https://github.com/google-research/paper-orchestra/blob/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b/utils/scholar_utils.py#L61-L97).
+   provider interval. OpenAlex permits three attempts by default, including
+   empty results. The writer processes the candidate pages in recorded
+   completion order. It looks up each public title on Semantic Scholar,
+   compares up to three matches and applies the
+   [upstream title score and year bonus](https://github.com/google-research/paper-orchestra/blob/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b/utils/scholar_utils.py#L61-L97).
+   The winning score must exceed 70. Sparse searches can fall back to a topic
+   query. Semantic Scholar requests share a rate limit across endpoints.
    A new entry needs a Semantic Scholar match, a DOI or arXiv ID, a date within
    the cutoff and a verified abstract. The controller deduplicates publication
    identifiers and normalized titles, then freezes the registry. The writer's
@@ -87,21 +100,23 @@ separately. Inspect `runtime-report.json` for search operation keys, registered
 sources, citation coverage and the `official_hybrid_literature_agent` stage.
 `literature_agent_output/` contains the prepared TeX and updated outline.
 
-The live operations log records dispatch order. The runtime transcript presents
-the branches in a fixed order for replay. The `parallel_synthesis` field binds
-the literature call, evidence and section summary to that transcript.
+The live operations log records dispatch order. After discovery, the driver
+replays both completed branches on the thread that owns the database.
+It verifies the outline, figure and synthesis receipts before section writing.
+Replay makes no second paid call. The transcript orders figures before the
+literature response. `plotting_results.json` pairs each PNG with its caption.
+The driver's `time_breakdown.json` covers replay and subsequent work. Use the
+operation log to measure the original calls. A standalone export from frozen
+materials and an interactive provider can use a sequential handoff.
 
-## Long responses
+## Writer responses
 
-The outline instruction gives a soft length target and retains the full
-planning schema. A live initial draft can copy unchanged sections from the
-exact TeX supplied in that call. The model may emit a short digest reference
-on a line of its own for each unchanged section. New or edited sections still
-require complete text. The transport reconstructs the document before either
-the TeX parser or the formatting agent consumes it. The model receipt keeps
-the original answer and the runtime records digests of the source sections
-and both versions of the response. Audits recompute the expansion. Revisions
-through the coding workspace keep their full staged artifact.
+The initial writer receives the full staged source. The runtime passes the
+complete model response to the upstream parser. The outline controls length
+and figure count through its original instructions. Later ScientistTwo
+enhancements require one JSON worklog and one complete manuscript matching
+the coding workspace preview. The verifier checks both against the recorded
+reply and the compiled manuscript.
 
 ## Write-up attempts
 
@@ -114,7 +129,10 @@ retain their error trace, receipts and costs. The next attempt starts from
 the original source selection. Unknown dispatch results, insufficient retrieval
 evidence, infrastructure failures, authorization or integrity errors and
 exhausted budgets stop the attempt without automatic resubmission. A later
-manuscript correction uses the direct enhancer path below.
+manuscript correction uses the direct enhancer path below. The controller
+owns the three attempts and records each failure once. An individual Codex
+[transport retry](scientisttwo.md#local-codex-retries) repeats that request
+within the current attempt.
 
 ## Figures and revisions
 
@@ -182,7 +200,7 @@ manuscript after its new ablation study.
 ## Prepare the PDF container
 
 The [worker Dockerfile](../docker/paperorchestra/Dockerfile) builds TeX Live,
-Poppler and Matplotlib into one image. Set `SCIENTISTTWO_PYTHON_BASE` to an
+Matplotlib, PyMuPDF, pypdf, NumPy and OpenCV into one image. Set `SCIENTISTTWO_PYTHON_BASE` to an
 official Python 3.12 patch-version `slim-bookworm` image reference with the
 SHA-256 digest for your architecture. Set `SCIENTISTTWO_DEBIAN_SNAPSHOT` to a
 Debian snapshot timestamp in `YYYYMMDDTHHMMSSZ` format. The build checks the
@@ -199,9 +217,17 @@ export SCIENTISTTWO_PDF_IMAGE="$(docker image inspect scientisttwo-paperorchestr
 
 Pass `--compiler-image "$SCIENTISTTWO_PDF_IMAGE"` to `live create`. For a named
 Docker context, use the same context for building, inspecting and running the
-worker. Rebuild older PDF images that lack Matplotlib or supply a separate
-plotting image. PDF execution disables network access and TeX shell escape.
-Missing compiler tools fail the operation. The host does not compile TeX.
+worker. Rebuild older images before creating a new study. Page text uses
+PyMuPDF with a pypdf fallback for short or unreadable text. The layout reviewer
+receives `grid_1.png`, `grid_2.png` and subsequent 2×2 grids of four pages at
+scale 2, with blank padding on the last grid. Old images missing the pinned
+readers fail with a rebuild instruction.
+
+The PDF worker disables network access and TeX shell escape. Unlike the
+[upstream compiler](https://github.com/google-research/paper-orchestra/blob/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b/utils/pdf_utils.py#L169-L225),
+it runs BibTeX only when the auxiliary file declares a database and rejects
+failed compiler commands even if a partial PDF exists. The host does not
+compile TeX.
 
 ## Write from already frozen evidence
 

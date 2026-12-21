@@ -10,7 +10,7 @@ boundaries, resource limits and failure handling require implementation choices.
 | §3.1 and A.2 | Verify limitations for up to 16 rounds. Generate and rank seed hypotheses by novelty against two works each. | Six seeds by default, two initial candidates and four held in reserve. Generate public keywords with the hypothesis. The initial count and the rejection of a zero novelty score are local choices. Continue until the accepted pool is full or resources run out. OpenAlex and Semantic Scholar replace Google Search. |
 | §3.2 and Table 1 | Reconstruct a subset baseline. Screen ideas there before full evaluation against the published target. Scale the approved subset implementation directly. The subset and full-set critics use phase-specific criteria. Each engineering decision permits one completed repair of both hypothesis and code by the corresponding engineer. The full-set coder handles scaling only. | Up to two rounds of joint hypothesis and code refinement per candidate stage. Relative degradation constraints need an additional measured full reference. The [original grid](benchmark-grid.md) pins inputs, answers, metrics and aggregation. The operator must verify that the source data actually implement the original benchmark. A missing grid blocks live research. |
 | §3.3 | Run the initial batch, then up to four rounds with one unused seed and one evolved idea. Stop at four successes. End an unsuccessful search before drafting. | The evolver sees prior eligible trials and diagnostics. Both seed and evolved ideas start from the reproduced subset implementation. Seed-only novelty scores do not transfer to revised hypotheses. Deduplicate incoming hypotheses using canonical Unicode and whitespace. Count one terminal success per evaluated candidate, including candidates whose engineering revisions converge. The paper does not specify semantic equivalence. |
-| §3.4 | Select among successful full results. Test component removal and allow one refinement. | The planner can vary the number of removals. Table 15 reports five to six in its comparison. Reserve for all selected plans and run each against the verified incumbent. Exclude specification violations. The Ablation Critic assesses the collected evidence and decides whether to retain, refine or reject the method. |
+| §3.4 | Select among successful full results. Test component removal and allow one refinement. | The planner can vary the number of removals. Table 15 reports five to six in its comparison. Reserve for all selected plans and run each against the verified incumbent. Exclude specification violations. Replay recomputes every metric's removal loss from the matched runs. The Ablation Critic assesses the collected evidence and decides whether to retain, refine or reject the method. |
 | §3.5 and A.2 | [PaperOrchestra](paperorchestra.md) drafts in ICLR 2025 format. After the outline, the literature and plotting agents feed the section writer in parallel. | Up to three complete write-up attempts for ordinary writer exceptions, each with up to three internal editing rounds. The outline agent may choose zero or more figures. Later review responses go directly to the enhancer. The initial draft and each rebuttal revision go to ScholarPeer directly. Reference and method checks operate once on the retained manuscript after meta-review, with a bounded Writer correction if needed. GPT image generation and isolated Matplotlib replace provider-specific rendering. Local reference examples and style guides require prepared assets. |
 | §§3.5–3.6 | [ScholarPeer](scholarpeer.md) review, rebuttal, supplemental work, enhancement and meta-review. Stop at score 8. Allow one method refinement. | Table 5 shows round zero and two subsequent feedback cycles. The planner derives the number of supplementary experiments from the review. It can request repeats, matched controls and independent reviewer experiments. External manuscript evaluation is separately authorized. |
 | §4.2 and Appendix B | Re-execute reported measurements separately with `live verify-scores` after research. Screen experimental code, use a separate reviewer for retrieved references and inspect implementation alignment in a coding workspace. Retain the before and after reports. Only four explicit passes establish `result_stands`. Bind reported scores to the submitted source, observation, metric and re-execution evidence. | Ten repeated table reads belong to the AutoSOTA comparison. Ordinary runs compute change directly from full measurements versus the published score. A zero denominator yields no percentage. |
@@ -35,8 +35,8 @@ research quality or establish equivalence to the authors' private runtime.
 
 The [upstream driver](https://github.com/google-research/paper-orchestra/blob/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b/methods/paper_writer_with_plotting.py#L114-L158)
 starts the literature and plotting agents together. The default controller
-does the same, including the Introduction and Related Work synthesis. A single
-dispatch thread owns Codex requests, image attachments and the shared budget.
+does the same, including the Introduction and Related Work synthesis. The controller
+accounts for concurrent requests and binds images to the generating calls.
 Up to ten OpenAlex workers pool candidates before sequential Semantic Scholar
 verification. The pinned example passes three search workers to its Google
 agent. This implementation follows [the ten-worker experiment in Appendix C](https://arxiv.org/html/2604.05018v2#A3).
@@ -73,9 +73,11 @@ unreplicated.
 
 - [PaperOrchestra](https://github.com/google-research/paper-orchestra/tree/4e3c0c0a9a8407653d751ca9f44e77dd7498e01b),
   revision `4e3c0c0a9a8407653d751ca9f44e77dd7498e01b`: 23 hash-locked upstream
-  files include the literature agent and its prompt. Initial ScientistTwo drafts
+  files include the single-paper driver, original parsers, agents and prompts. Initial ScientistTwo drafts
   use the controller's configured search provider and citation keys. Offline
   exports keep their existing library. The adapter supplies model and PDF services.
+  Compiler errors stop the attempt even if a partial PDF remains. Draft
+  receipts record replay and actual dispatch times separately.
   The frontend, provider SDKs and example data remain outside the bundle.
   An external pinned checkout is an optional override. See [third-party notices](../THIRD_PARTY_NOTICES.md).
 - [MLAgentBench](https://github.com/snap-stanford/MLAgentBench/tree/5d71205cc20a8e95d43aa7cb7120e89ca3323e31),

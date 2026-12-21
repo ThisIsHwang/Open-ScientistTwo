@@ -80,45 +80,35 @@ call and its reported input and output tokens, including failed attempts.
 The original campaign deadline and per-call timeout apply throughout.
 Budget for these attempts when choosing limits.
 
-Default recovery requires a zero CLI exit status, exactly one completed turn, known
-usage and a top-level error event that forces the relay to discard the
-response. The controller stops on
-unknown charges, incomplete or truncated output, timeouts, explicit refusals,
-authentication and quota errors, forbidden tool activity, or validation failures.
-The generic `model_retries` field stays at zero. API providers, remote queues,
-pilots, scripted runs and previously frozen implementations keep their own policies.
-
-Attempts use `model/<request>/0` through `model/<request>/3` in
-`live_operations`. Each has a separate claim, dispatch and response in
-`model-ledger`. Resume checks the request, schema, attached images, executable
-identity and prior receipts before retrying. It reuses a committed success
-and never resets the allowance. Tool audits follow the successful attempt.
-
-#### Optional timeout recovery
-
-Only pass `--allow-timeout-retries` if you accept **additional charges of
-unknown size**. Killing a local process cannot establish how much work the
-remote service performed. Without this permission a timeout stops the run.
-The flag applies only to the current direct local ScientistTwo invocation.
-Repeat it on resume to continue past an unknown timeout charge. You can also
-grant it for the first time on resume for a verified timeout in a study
-created with this implementation.
+The CLI enables timeout recovery by default for eligible direct local Codex
+studies authorized with `--allow-live`. **A cancelled request can incur
+additional charges of unknown size.** Use `--no-allow-timeout-retries` on
+`live run`, `live resume` or the short `run` command to disable it. An explicit
+choice persists for later resumes. `--allow-timeout-retries` enables it again.
 
 ```sh
 uv run --frozen scientisttwo live run study.json runs/study \
-  --allow-live --allow-literature-network --allow-timeout-retries
+  --allow-live --allow-literature-network --no-allow-timeout-retries
 uv run --frozen scientisttwo live resume runs/study \
   --allow-live --allow-literature-network --allow-timeout-retries
 ```
 
-The short `scientisttwo run` command also accepts the flag for paper studies.
-Each retry requires the same input and the original time and call limits.
-Timeout and error retries **share the three-retry allowance**. The local
-runner must have sent SIGKILL to its isolated process group, reaped the CLI,
-closed all streams and confirmed that the group no longer exists. Each error
-event preceding cancellation must independently indicate a network failure. A missing
-receipt, other uncertain termination, malformed stream, explicit refusal,
-permission error or forbidden tool activity still blocks retry.
+A recoverable completed turn needs a zero CLI exit status, exactly one
+completed turn, known usage and a top-level error event that caused the relay
+to discard the response. Timeout retries share the **same three retries**
+with these errors. The local runner must have killed the isolated process
+group, reaped the CLI, closed its streams and verified that the group is gone.
+A response-only turn with no generated content or tool use can qualify when
+all notices match recognized reconnect, idle timeout or closed stream events.
+An arbitrary unknown error, a truncated stream, missing cancellation evidence,
+a refusal, a quota or permission error or forbidden tool use blocks recovery.
+
+Attempts use `model/<request>/0` through `model/<request>/3` in
+`live_operations`. Each has a separate claim, dispatch and response in
+`model-ledger`. Resume checks the request, schema, attachments, executable
+identity and receipts. It reuses a committed success and preserves the original
+allowance. Tool audits follow the successful attempt. API providers, remote
+queues, pilot runs and archived implementations keep their own policies.
 
 Each timeout consumes a call. Known token charges count toward the original
 stop threshold. A verified cancellation without a usage event leaves
