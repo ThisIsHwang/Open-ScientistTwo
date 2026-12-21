@@ -18,6 +18,7 @@ import time
 import uuid
 
 from ...process import OutputLimits, run_process
+from .pdf_worker import PDF_PACKAGES
 
 
 class PdfToolsError(RuntimeError):
@@ -271,18 +272,29 @@ class ContainerPdfTools:
                     raise PdfToolsError("Compiler output contract requires one PDF")
                 if kind == "text" and set(declared) != {"paper.txt"}:
                     raise PdfToolsError("Text output contract requires one text file")
-                if kind == "render" and (len(declared) > self.max_pages or any(
-                        not re.fullmatch(r"page-[0-9]+\.png", item) for item in declared)):
-                    raise PdfToolsError("Rendered page output contract exceeded")
+                if kind in {"text", "render"}:
+                    reader = report.get("pdf_reader")
+                    if not isinstance(reader, dict) or reader.get("packages") != PDF_PACKAGES:
+                        raise PdfToolsError("Incompatible PDF image or reader receipt. Rebuild the PDF image.")
                 if kind == "compile":
                     self._regular(outputs / "paper.pdf", header=b"%PDF-")
                 if kind == "render":
+                    pages = reader.get("pages")
+                    if (type(pages) is not int or not 0 < pages <= self.max_pages
+                            or reader.get("scale") != 2 or reader.get("grid") != [2, 2]
+                            or set(declared) != {f"grid_{i + 1}.png" for i in range((pages + 3) // 4)}):
+                        raise PdfToolsError("Rendered page output contract exceeded or invalid grid")
                     for item in declared:
                         with (outputs / item).open("rb") as stream:
                             if stream.read(8) != b"\x89PNG\r\n\x1a\n":
                                 raise PdfToolsError("Renderer output is not a PNG")
                 # Return bytes from verified, bounded artifacts before removing staging.
                 payload = {item: (outputs / item).read_bytes() for item in sorted(declared)}
+                if kind == "text":
+                    count = len(payload["paper.txt"].decode("utf-8"))
+                    if (reader.get("extractor") not in {"pymupdf", "pypdf"}
+                            or count < 100 or reader.get("characters") != count):
+                        raise PdfToolsError("Invalid PDF text extraction receipt")
                 receipt.update(status="success", outputs=declared, worker_report=report)
                 return payload
         except (OSError, ValueError, KeyError, TypeError, PdfToolsError) as error:
@@ -324,7 +336,7 @@ class ContainerPdfTools:
         payload = self._operation("render", pdf_path, timeout_seconds=timeout_seconds)
         output_dir = Path(output_dir)
         paths = []
-        for name in sorted(payload, key=lambda value: int(value.removeprefix("page-").removesuffix(".png"))):
+        for name in sorted(payload, key=lambda value: int(value.removeprefix("grid_").removesuffix(".png"))):
             path = output_dir / name
             self._publish(path, payload[name])
             paths.append(path)

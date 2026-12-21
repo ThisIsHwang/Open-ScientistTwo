@@ -9,6 +9,7 @@ import pytest
 
 from scientisttwo import slurm_execution as guard
 from scientisttwo.integrations.paperorchestra.pdf_tools import ContainerPdfTools, PdfToolsError
+from scientisttwo.integrations.paperorchestra.pdf_worker import PDF_PACKAGES
 from scientisttwo.process import ProcessResult
 
 
@@ -52,13 +53,18 @@ class GuardedPdf:
         assert job["timeout_seconds"] == plan["description"]["seconds"] == timeout
         assert kwargs["output_limits"].directories == (mounts["/output"],)
         payloads = {"compile": {"paper.pdf": b"%PDF-synthetic"},
-                    "text": {"paper.txt": b"Synthetic extracted text"},
-                    "render": {"page-1.png": b"\x89PNG\r\n\x1a\nsynthetic"}}[job["operation"]]
+                    "text": {"paper.txt": b"Synthetic extracted text" * 5},
+                    "render": {"grid_1.png": b"\x89PNG\r\n\x1a\nsynthetic"}}[job["operation"]]
         for name, payload in payloads.items():
             (mounts["/output"] / name).write_bytes(payload)
         report = {"status": "success", "operation": job["operation"], "outputs": {
             name: {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
             for name, raw in payloads.items()}}
+        if job["operation"] == "render":
+            report["pdf_reader"] = dict(packages=PDF_PACKAGES, pages=1, grid=[2, 2], scale=2.0)
+        if job["operation"] == "text":
+            report["pdf_reader"] = dict(packages=PDF_PACKAGES, extractor="pymupdf",
+                                        characters=len(payloads["paper.txt"]))
         (mounts["/output"] / "result.json").write_text(json.dumps(report))
         return ProcessResult(0, "", "", .01)
 
@@ -75,7 +81,7 @@ def execute(tmp_path, config, *, kind="compile", policy="deny", mutation=None, t
     if kind == "compile":
         tools.compile(root, root / "out.pdf", "main", 10)
     elif kind == "text":
-        assert tools.text(pdf, timeout_seconds=10) == "Synthetic extracted text"
+        assert tools.text(pdf, timeout_seconds=10) == "Synthetic extracted text" * 5
     else:
         assert len(tools.render(pdf, root / "pages", timeout_seconds=10)) == 1
     return tools, transport
