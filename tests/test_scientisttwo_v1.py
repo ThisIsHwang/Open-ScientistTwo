@@ -194,6 +194,8 @@ def make(
                     "checked_keys": inputs["cited_keys"]}
         if role in ("paper_rules", "paper_alignment"):
             result = {"supported": True, "reason": "Synthetic check", "corrections": []}
+            if role == "paper_alignment":
+                result.update(score_claims=[], other_numbers=[r[0] for r in inputs["score_numbers"]])
             if "ablation" in inputs:
                 if reject_controls:
                     result.update(supported=False, reason="Synthetic task violation")

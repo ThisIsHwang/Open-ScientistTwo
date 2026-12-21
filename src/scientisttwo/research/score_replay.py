@@ -1,10 +1,11 @@
-"""ScientistTwo §4.2 I1: reproduce reported measurements after manuscript freeze."""
+"""ScientistTwo §4.2 I1: reproduce the reviewed measurements after the final Writer correction."""
 
 import math
 import re
 
 from ..live.evaluation import metric_specs, observation_metrics
 from ..store import IntegrityError, canonical, digest
+from . import score_claims
 
 POLICY = "frozen-manuscript-v1"
 
@@ -56,6 +57,7 @@ def reported_observations(store, integrity):
     ledger = store.json(integrity["ledger_ref"])
     manuscript = store.json(integrity["manuscript_ref"])
     targets = {integrity["candidate_id"]}
+    targets.update(group["observation_id"] for group in integrity.get("alignment", {}).get("score_claims", []))
     targets.update(store.json(integrity["attribution"])["measured_controls"])
     for response in manuscript["concern_responses"]:
         targets.update(response["experiment_ids"])
@@ -109,8 +111,47 @@ def reported_observations(store, integrity):
             targets.add(item["observation_id"])
         targets.update(by_ref[ref] for ref in item.get("input_refs", ()) if ref in by_ref)
         pending.extend(item.get("input_ids", ()))
-    # A failed supplement can be documented, but it cannot be verified as a score.
+    # A documented execution failure is not a score. Never silently remove a
+    # successful dependency just because its verification record disappeared.
+    for identifier in targets - integrity["observed"].keys():
+        record = ledger["observations"].get(identifier)
+        if not record or record["status"] == "success":
+            raise IntegrityError("Missing reported observation " + identifier)
     return sorted(targets.intersection(integrity["observed"]))
+
+
+def measurement_checks(store, integrity, checks):
+    """Bind the submitted score evidence to its exact subject and replay.
+
+    Multiple metrics or occurrences backed by one execution use the same
+    proof. External comparisons have no corresponding local score to rerun.
+    """
+    ledger = store.json(integrity["ledger_ref"])
+    measured = {}
+    for key, entry in ledger["entries"].items():
+        if entry["kind"] != "measured" or entry["observation_id"] not in checks:
+            continue
+        if entry.get("numeric_provenance", "").startswith("paired-timing-measurements-"):
+            continue  # Timing diagnostics do not belong to the benchmark metric contract.
+        name = entry["observation_id"]
+        record = ledger["observations"][name]
+        if (entry["observation_ref"] != record["observation_ref"]
+                or record["observation_ref"] != integrity["observed"][name]):
+            raise IntegrityError("Mismatched observation for measured score " + key)
+        obs = store.json(record["observation_ref"])
+        metrics = obs["metrics"] or {obs["metric"]: obs["value"]}
+        values = obs["metric_values"] or {obs["metric"]: obs["values"]}
+        metric = entry["metric"]
+        if (obs["protocol_hash"] != entry["protocol_hash"]
+                or [r["seed"] for r in entry["per_seed"]] != store.json(obs["protocol_ref"])["seeds"]
+                or entry["value"] != metrics[metric]
+                or [r["value"] for r in entry["per_seed"]] != values[metric]):
+            raise IntegrityError("Manuscript score differs from measurement " + key)
+        measured[key] = {"observation_id": name, "metric": metric, "evidence_sha256": digest(canonical(entry)),
+                         "check_ref": checks[name]}
+    if {v["observation_id"] for v in measured.values()} != checks.keys():
+        raise IntegrityError("Replayed observations lack manuscript score evidence")
+    return measured
 
 
 def _grid_matches(config, original, replay, protocol):
@@ -194,11 +235,17 @@ def verify(store, config, integrity):
                 or not matches(config, original, repeat, protocol=store.json(original.protocol_ref))
                 or executed_proposal(store, original) != executed_proposal(store, repeat)):
             raise IntegrityError("Score re-execution mismatch for " + name)
+    if "research/score_claims.py" in config.implementation:
+        measurements = measurement_checks(store, integrity, receipt["checks"])
+        if (receipt.get("latex_ref") != integrity["latex_ref"]
+                or receipt.get("measurement_checks") != measurements
+                or receipt.get("claim_checks") != score_claims.bind(store, integrity, measurements)):
+            raise IntegrityError("Score verification lost its manuscript evidence")
     return len(targets)
 
 
 def run(controller, frozen):
-    """Run once, after the last meta decision and before protected final grading."""
+    """Replay distinct measurements after review, before publishing a successful result."""
     from .audit import _observation
 
     store = controller.store
@@ -213,7 +260,10 @@ def run(controller, frozen):
             raise IntegrityError("Missing selected full measurement")
         observations = [_observation(store, name) for name in targets]
         checks = controller.paper_reexecute("paper/frozen", observations)
+        measurements = measurement_checks(store, integrity, checks)
         store.set("paper/score_replay", store.put_json({
             "policy": POLICY, "integrity_ref": ref, "checks": checks,
+            "latex_ref": integrity["latex_ref"],
+            "measurement_checks": measurements, "claim_checks": score_claims.bind(store, integrity, measurements),
         }, "paper-posthoc-score-verification"))
     verify(store, controller.config, integrity)

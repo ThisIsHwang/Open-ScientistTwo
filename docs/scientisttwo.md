@@ -193,8 +193,8 @@ steps, including local choices where the paper leaves parameters open.
 | --- | --- |
 | Extract limitations and rank novel seeds | Accumulate extraction and verification feedback for up to 16 rounds. Seed generation supplies public topical search terms. Each seed is assessed against two retrieved scholarly sources and the previous seeds. Keep a cumulative record of rejected proposals and verifier feedback. Regenerate until the requested number of distinct accepted seeds is reached, subject to available resources. Sort accepted seeds by novelty. Evolved ideas and later method changes carry no new seed novelty score. |
 | Evaluate and evolve ideas | Interpret Figure 9 as an initial batch at `k=0`, followed by up to four rounds. `initial_count` defaults to two and accepts one through four. Each later round pairs the next unused seed with an idea informed by earlier results. Use the same reproduced subset code as the starting point for both candidate types. Stop at four successful candidates. Regenerate an evolved proposal that duplicates a seed or earlier trial. Each evaluated candidate contributes its terminal full-set decision once, even when repairs to different inputs converge on the same wording. Zero successes end the search before drafting. |
-| Compare against the baseline | Reproduce the reference on the subset and compare subset candidates with that measurement. Compare full-set candidates with the published value in the declared units. A task with a relative guardrail such as `max_degradation` also requires a measured full-set reference to check that constraint. The critic receives the publication as its primary reference and a separate matched execution for the relative constraint. Record both in the writing evidence. The baseline has no engineering loop. Permit up to two hypothesis and code refinements per candidate stage. A full-set repair of an evolved candidate can edit the union of its original change plan and the approved full-set changes. The first full trial cites the approved subset trial as its direct parent. The full-set coder can reuse its snapshot or edit declared scaling paths. The full engineer can revise the method after full evaluation. Screen successful measurements for task compliance. |
-| Select and ablate | The selector sees eligible full-set successes. Use the incumbent’s verified full-set result as the common reference for removals under the same protocol and seeds. Only the removal runs enter the ablation results. The proposed count is flexible. The planner receives a recommendation of six. Reserve experiments and model calls for executable plans after design review. The ablation planner assesses isolation, and the rule checker inspects the executed change. A clean, matched removal that leaves performance flat or improves it can motivate refinement. A compliant but confounded comparison can also guide a repair. Report it separately as diagnostic evidence. Attribution requires a measured loss on an accepted removal. Allow one refinement attempt and repeat ablation after strict improvement. |
+| Compare against the baseline | Reproduce the reference on the subset and compare subset candidates with that measurement. Compare full-set candidates with the published value in the declared units. A task with a relative guardrail such as `max_degradation` also requires a measured full-set reference to check that constraint. The critic receives the publication as its primary reference and a separate matched execution for the relative constraint. Record both in the writing evidence. The baseline has no engineering loop. Each decision by `subset_critic` or `full_set_critic` permits at most one completed `subset_engineer` or `full_set_engineer` repair, respectively. Carry the revised hypothesis with the code to the next evaluation. Permit up to two such decisions per candidate stage. A full-set repair of an evolved candidate can edit the union of its original change plan and the approved full-set changes. The first full trial cites the approved subset trial as its direct parent. The full-set coder can reuse its snapshot or edit declared scaling paths. The full engineer can revise the method after full evaluation. Screen successful measurements for task compliance. |
+| Select and ablate | The selector sees eligible full-set successes. Use the incumbent’s verified full-set result as the common reference for removals under the same protocol and seeds. Only the removal runs enter the ablation results. The planner can use the five to six experiments reported in Table 15 as guidance. Reserve resources for every selected plan. Execute each plan and exclude task-rule violations. Give the Ablation Critic all compliant results together, including confounds and diagnostic limitations. It may reject gains attributable only to conventional training changes. Allow one refinement attempt and repeat ablation after strict improvement. |
 | Draft | PaperOrchestra runs its literature and plotting agents in parallel after outlining. The section writer and internal reviewers produce the manuscript and PDF. The initial writer permits up to three complete attempts after ordinary exceptions. Send the compiled submission directly to ScholarPeer. Preserve the original TeX, PDF, experiment inputs and subsequent revisions. |
 | Review and rebut | Use the raw ScholarPeer score on a 1–10 scale. Stop at 8 or above. Below 8 the planner receives the entire report. As in Table 5, round zero is the initial assessment. Allow up to two rebuttal and re-review cycles. |
 | Meta-review | Review the exact submission and latest ScholarPeer report. `Accept` ends refinement. `Refine` permits one attempt to improve the method. Strict improvement triggers new ablations, drafting and review. Retain the previous reviewed outputs when the new method fails to improve or establish attribution. |
@@ -260,7 +260,11 @@ different category, the controller preserves the original report and assigns
 a distinct ID for downstream tracking. A low score alone authorizes no invented
 concerns. The planner may submit an empty plan or document unsupported requests.
 The planner chooses the number of supplementary tasks for the supplied
-feedback. The controller accounts for distinct execution arms and checks
+feedback. It can request a repeat, a matched comparison or a standalone
+`reviewer_experiment` derived from the selected source. The rebuttal coder
+implements the requested change and runs it under the approved evaluation
+contract. Preserve any coding, execution or compliance failure in the response.
+The controller accounts for distinct execution arms and checks
 shared runs once. It keeps every response across review cycles, including
 reasons a requested task could not run. Each group of concern IDs and each
 diagnostic request must still fit the execution contract. The enhancer
@@ -328,9 +332,23 @@ The audit command checks saved evidence. It reports `not_run` and zero
 verified replays until verification actually runs. A failed verification
 does not change the manuscript, earlier decisions or the campaign outcome.
 Check `posthoc_score_verification` and `verified_score_replays` separately.
-The research workflow does not use an extra model call to map every claim
-or number to an evidence ID. Numeric matching for historical measurements
-is conservative and does not certify the scientific interpretation of prose.
+The existing final alignment reviewer identifies local scores in the
+authoritative TeX, including repeated values, and distinguishes them from
+other numbers. Each reported metric points to the observation and its
+aggregate, seed or grid row. The receipt preserves exact source offsets and
+a link to the replay proof. The check respects display precision and verifies
+raw metric values with the task tolerances. Missing and duplicate positions
+invalidate the receipt. The classification of scientific claims still depends
+on the reviewer. The scanner cannot interpret arbitrary TeX macros or pixels.
+The replay also covers supplied measurements and conservatively includes
+historical observations matching displayed numbers.
+
+`coe_report_refs` preserves the review before any Writer correction and
+the follow-up report when a correction occurred. `result_stands` requires a
+`pass` for score verification, specification compliance, reference
+verification and method-code alignment in `coe_checks`. Missing, failed and
+unverified dimensions leave the verdict false. This post-hoc assessment does
+not change the research decisions.
 
 ## Inspect, resume and audit
 

@@ -23,6 +23,7 @@ from .literature import LiteratureConfig, retrieve_literature
 from .paper_tools import public_source_documents
 from .vertex import SEARCH as VERTEX_SEARCH
 from .policy import PAPER_PROFILE
+from .score_claims import ScoreLocations, review_index
 
 
 class UnsupportedContribution(Exception):
@@ -44,6 +45,18 @@ class Finding(Record):
 def finding_cleared(finding):
     """Keep the original verdict for replay, but never waive a required correction."""
     return finding.get("supported") is True and finding.get("corrections") == []
+
+
+class AlignmentFinding(Finding):
+    score_claims: list[ScoreLocations] = Field(
+        description="Use the numeric index [ID, left context, literal, right context]. Attach every local "
+        "experimental score in the final source, including baselines, ablations, supplements, history and "
+        "repeated occurrences, to the correct observation and field. Verify meaning, not just numeric equality."
+    )
+    other_numbers: list[int] = Field(
+        description="Remaining IDs, such as protocol constants, external results and derived comparisons. "
+        "Classify every ID exactly once. Unsupported local scores require correction."
+    )
 
 
 class ReferenceFinding(Finding):
@@ -752,6 +765,7 @@ class PaperStages:
             public_sources = public_source_documents(self.adapter.context())
             alignment_inputs = {
                 **authoritative,
+                "score_numbers": review_index(latex),
                 "problem": self.experiment_problem(),
                 "published_target": ledger["entries"].get("published:target"),
                 "citations": citations,
@@ -767,7 +781,7 @@ class PaperStages:
                 "attribution": self.store.json(self.store.get("paper/current_attribution")),
             }
             expected = canonical(alignment_inputs)
-            judgment = self.ask(stage + "/alignment", "paper_alignment", alignment_inputs, Finding)
+            judgment = self.ask(stage + "/alignment", "paper_alignment", alignment_inputs, AlignmentFinding)
             # Bind the reviewed inputs, including transformed and fixed sources,
             # before this verdict can authorize publication or a writer edit.
             from .audit import _agent
