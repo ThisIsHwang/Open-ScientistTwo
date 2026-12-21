@@ -427,8 +427,8 @@ def _parallel_discovery(controller, tasks, cutoff, render, runtime, idea):
             remaining()
             if len(runtime.calls) + upcoming + 1 > runtime.config.max_model_calls:
                 raise _Abort("PaperOrchestra model-call budget exhausted")
-            channel = ControllerTransport(controller, transport.key, ledger, None)
-            channel.parallel_synthesis = True
+            channel = ControllerTransport(controller, transport.key, ledger, None,
+                                          parallel_synthesis=True)
             response.set_result(channel(request))
         if response.done():
             if len(runtime.calls) + upcoming + 1 > runtime.config.max_model_calls:
@@ -550,8 +550,12 @@ def prepare_literature(controller, key, best, ledger):
 
 def replay_outline(store, key, request, plan, synthetic):
     """Replay exactly the committed outline and charge its tokens once in the runtime."""
+    # Discovery can add sources to the final ledger. Bind this request to
+    # the pre-discovery evidence actually presented to the outline agent.
+    if not plan.get("outline_ledger_ref"):
+        raise IntegrityError("Missing committed outline evidence")
     return _replay(store, key, request, synthetic, plan["outline_call_ref"], "outline",
-                   "json", plan["prompt_sha256"])
+                   "json", plan["prompt_sha256"], store.json(plan["outline_ledger_ref"]))
 
 
 def replay_synthesis(store, key, request, plan, synthetic, ledger):
@@ -559,10 +563,11 @@ def replay_synthesis(store, key, request, plan, synthetic, ledger):
     if digest(canonical(ledger)) != proof["ledger_sha256"]:
         raise IntegrityError("Parallel synthesis used different manuscript evidence")
     return _replay(store, key, request, synthetic, proof["call_ref"], "literature_review",
-                   "latex", proof["prompt_sha256"])
+                   "latex", proof["prompt_sha256"], ledger)
 
 
-def _replay(store, key, request, synthetic, ref, role, kind, prompt_sha256):
+def _replay(store, key, request, synthetic, ref, role, kind, prompt_sha256, ledger):
+    from .controller_writer import authoritative_evidence_inventory
     from .runtime import ModelResponse
 
     record = store.json(ref)
@@ -574,9 +579,15 @@ def _replay(store, key, request, synthetic, ref, role, kind, prompt_sha256):
     if (
         not result
         or original["role"] != "paperorchestra_model"
+        or original["model"] != request.model_name
         or original["inputs"]["upstream_role"] != role
+        or original["inputs"]["response_kind"] != kind
+        or original["inputs"].get("evidence_inventory") != authoritative_evidence_inventory(ledger)
+        or record["index"] != 1
         or record["status"] != "completed"
         or record["role"] != role
+        or record.get("model_name") != request.model_name
+        or record.get("response_model_name") != request.model_name
         or record["synthetic"] != synthetic
         or result["synthetic"] != synthetic
         or result["model"] != request.model_name

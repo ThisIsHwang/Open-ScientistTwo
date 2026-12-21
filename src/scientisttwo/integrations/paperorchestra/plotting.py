@@ -501,6 +501,9 @@ def replay_plots(runtime, materials, writeup, outline):
 
 
 def _restore_plots(runtime, materials, writeup, outline, ref):
+    from ...studies.media_relay import FIGURE_ROLES
+    from .controller_writer import writer_route
+
     transport = runtime.transport
     store = transport.controller.store
     request = _plot_request(runtime, materials, outline)
@@ -520,7 +523,10 @@ def _restore_plots(runtime, materials, writeup, outline, ref):
     media.mkdir(exist_ok=True)
     for index, record in enumerate(calls, 2):
         runtime.remaining()
-        key = f"{transport.key}/upstream/{index:04d}"
+        route = writer_route(transport.key, index, record["role"])
+        if route.role not in FIGURE_ROLES:
+            raise IntegrityError("Unexpected writer role in a committed figure slot")
+        key = route.key
         original = store.json(store.get("request/" + key))
         result = store.cached("live-agent/" + key, original)
         sent = original["inputs"]
@@ -529,6 +535,7 @@ def _restore_plots(runtime, materials, writeup, outline, ref):
                 or record["role"] != sent["upstream_role"] or record["prompt"] != sent["prompt"]
                 or record["response_kind"] != sent["response_kind"]
                 or record["model_name"] != result["model"] or result["model"] != runtime.config.model_name
+                or record.get("response_model_name") != result["model"] or original["model"] != result["model"]
                 or record["synthetic"] != transport.synthetic or result["synthetic"] != transport.synthetic
                 or record["raw_response"] != result["payload"]["output"]
                 or record["observed_tokens"] != sum(result["usage"].get(k, 0) for k in ("input_tokens", "output_tokens"))

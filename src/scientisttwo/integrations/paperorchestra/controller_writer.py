@@ -387,17 +387,47 @@ def outline_inputs(context, attribution):
     return protocol, summary
 
 
+@dataclass(frozen=True)
+class WriterRoute:
+    key: str
+    role: str
+    replay: bool = False
+
+
+def writer_route(scope, index, role, *, parallel_synthesis=False, literature_plan=None):
+    """Resolve a one-based writer slot before any cache selection or dispatch.
+
+    The literature worker starts its own counter. Only its synthesis and the
+    later replay of that synthesis share a nonnumeric key. A figure worker can
+    also start at zero, so the first numeric slot alone never identifies an outline.
+    """
+    if type(index) is not int or index < 1:
+        raise IntegrityError("Invalid PaperOrchestra call index")
+    if parallel_synthesis:
+        if index != 1 or role != "literature_review" or literature_plan is not None:
+            raise IntegrityError("Unexpected parallel literature call")
+        return WriterRoute(f"{scope}/upstream/literature", role)
+    if role == "literature_review" and literature_plan and literature_plan.get("synthesis"):
+        return WriterRoute(f"{scope}/upstream/literature", role, replay=True)
+    if role == "outline" and index != 1:
+        raise IntegrityError("The outline must own the first manuscript slot")
+    if literature_plan and index == 1 and role != "outline":
+        raise IntegrityError("The committed outline slot cannot serve another writer role")
+    return WriterRoute(f"{scope}/upstream/{index:04d}", role,
+                       replay=role == "outline" and bool(literature_plan))
+
+
 class ControllerTransport:
     name = "controller-accounted-paperorchestra"
 
-    def __init__(self, controller, key, ledger, pdf, *, previous_latex=None):
+    def __init__(self, controller, key, ledger, pdf, *, previous_latex=None, parallel_synthesis=False):
         self.controller, self.key, self.ledger, self.pdf = controller, key, ledger, pdf
         self.synthetic = controller.backend.synthetic
         self.index, self.refined, self.error = 0, False, None
         self.previous_latex = previous_latex
         self.literature_plan = None
         self.before_dispatch = None
-        self.parallel_synthesis = False
+        self.parallel_synthesis = parallel_synthesis
         self.writer_context = build_writer_context(controller.store, ledger)
         self.writing_scope = getattr(controller.config.workflow, "paperorchestra_writing_scope", "upstream")
         self.scope_instruction = writing_scope_instruction(self.writing_scope)
@@ -408,25 +438,36 @@ class ControllerTransport:
         if self.response_policy is not None and controller.config.model_retries != 0:
             raise ValueError("Bounded PaperOrchestra responses require model_retries=0; malformed or oversized responses cannot be retried automatically")
 
+    def route(self, request):
+        """Inspect the next call without consuming a slot or running a callback."""
+        if self.parallel_synthesis and (request.media or request.response_kind != "latex"):
+            raise IntegrityError("Unexpected parallel literature call")
+        return writer_route(self.key, self.index + 1, request.role,
+                            parallel_synthesis=self.parallel_synthesis,
+                            literature_plan=self.literature_plan)
+
     def __call__(self, request):
-        self.index += 1
-        key = f"{self.key}/upstream/{self.index:04d}"
         store = self.controller.store
         try:
-            if self.before_dispatch is not None:
-                self.before_dispatch()
+            route = self.route(request)
+            key = route.key
             if request.model_name != self.controller.config.model:
                 raise IntegrityError("PaperOrchestra requested a different controller model")
-            if self.index == 1 and self.literature_plan:
-                from .literature import replay_outline
-                return replay_outline(store, key, request, self.literature_plan, self.synthetic)
-            if self.parallel_synthesis or (request.role == "literature_review"
-                    and self.literature_plan and self.literature_plan.get("synthesis")):
-                key = f"{self.key}/upstream/literature"
-                if not self.parallel_synthesis:
-                    from .literature import replay_synthesis
-                    return replay_synthesis(store, key, request, self.literature_plan,
-                                            self.synthetic, self.ledger)
+            prior = store.get("request/" + key)
+            if prior:
+                original = store.json(prior)
+                if (original.get("role") != "paperorchestra_model"
+                        or original.get("inputs", {}).get("upstream_role") != route.role):
+                    raise IntegrityError("Committed writer slot belongs to a different role")
+            self.index += 1
+            if self.before_dispatch is not None:
+                self.before_dispatch()
+            if route.replay:
+                from .literature import replay_outline, replay_synthesis
+                if route.role == "outline":
+                    return replay_outline(store, key, request, self.literature_plan, self.synthetic)
+                return replay_synthesis(store, key, request, self.literature_plan,
+                                        self.synthetic, self.ledger)
             media, images, total_bytes = [], [], 0
             if len(request.media) > 16:
                 raise IntegrityError("Too many writer media attachments")
@@ -779,23 +820,25 @@ def verify_writer_tool_routes(store):
         enhanced, figure_context = False, None
         summary = report.get("literature") or {}
         proof = summary.get("parallel_synthesis")
+        plan = None
         if proof:
-            plan = store.get("paperorchestra-literature/" + key)
-            if (revision or not plan or store.json(plan).get("synthesis") != proof
+            ref = store.get("paperorchestra-literature/" + key)
+            plan = store.json(ref) if ref else None
+            if (revision or not plan or plan.get("synthesis") != proof
                     or proof["ledger_sha256"] != digest(canonical(store.json(manifest["ledger_ref"])))
                     or proof["summary_sha256"] != digest(canonical(
                         {k: v for k, v in summary.items() if k != "parallel_synthesis"}))):
                 raise IntegrityError("Parallel literature evidence or summary changed")
         synthesis_count = 0
         for index in range(1, report["model_calls"] + 1):
-            name = f"{key}/upstream/{index:04d}"
             member = files.get(f"model_calls/{index:03d}.json")
             if not member:
                 raise IntegrityError("Missing PaperOrchestra model log or request")
             record = store.json(member["ref"])
-            if proof and record["role"] == "literature_review":
+            route = writer_route(key, index, record["role"], literature_plan=plan)
+            name = route.key
+            if route.replay and route.role == "literature_review":
                 synthesis_count += 1
-                name = f"{key}/upstream/literature"
                 if store.json(proof["call_ref"]) != dict(record, index=1):
                     raise IntegrityError("Parallel literature model log changed")
             ref = store.get("request/" + name)
