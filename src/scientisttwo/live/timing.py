@@ -6,6 +6,7 @@ claim about bare kernel time. GPU synchronization must be enforced by the truste
 worker wrapper before it acknowledges a response.
 """
 
+import errno
 import json
 import os
 import selectors
@@ -147,6 +148,22 @@ def run_paired_timing(
     )
 
 
+def _kill_timing_group(process: subprocess.Popen) -> None:
+    """Stop an owned timing worker group, preserving live-child permission errors."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError as error:
+        if error.errno != errno.EPERM:
+            raise
+        # On macOS an exiting group can return EPERM just before waitpid sees the exit.
+        try:
+            process.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            raise error from None
+
+
 class JsonLineTransport:
     """Bounded JSONL RPC around a caller-launched isolated process, with no shell.
 
@@ -229,7 +246,7 @@ class JsonLineTransport:
         if self.process.poll() is None:
             try:
                 if os.getpgid(self.process.pid) == self.process.pid:
-                    os.killpg(self.process.pid, signal.SIGKILL)
+                    _kill_timing_group(self.process)
                 else:
                     self.process.kill()
             except ProcessLookupError:

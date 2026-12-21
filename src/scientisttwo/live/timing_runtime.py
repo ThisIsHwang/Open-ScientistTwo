@@ -1,8 +1,6 @@
 """Persistent container transports for the generic trusted paired-timing controller."""
 
-import os
 from pathlib import Path
-import signal
 import subprocess
 import threading
 import time
@@ -10,7 +8,7 @@ import time
 from ..process import BoundedOutputCapture, OutputLimits, clean_environment, run_process
 from ..runtime_contracts import effective_execution_timeout, execution_identity, seal_execution_receipt
 from ..store import canonical, digest
-from .timing import JsonLineTransport
+from .timing import JsonLineTransport, _kill_timing_group
 
 
 class ContainerTimingTransport:
@@ -52,6 +50,7 @@ class ContainerTimingTransport:
         self.log_capture = self.log_thread = self.monitor_thread = None
         self.stop_monitor = threading.Event()
         self.limit_exceeded = None
+        self._monitor_kill_error = None
         self.stderr_bytes, self.stderr_truncated = 0, False
         self.started = time.monotonic()
         self.enforcement_started = time.time()
@@ -194,9 +193,10 @@ class ContainerTimingTransport:
                 self.limit_exceeded = reason
                 if self.process is not None and self.process.poll() is None:
                     try:
-                        os.killpg(self.process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                        _kill_timing_group(self.process)
+                    except PermissionError as error:
+                        # Finish container cleanup and surface the refusal on the caller thread.
+                        self._monitor_kill_error = error
                 # Stopping the client alone does not stop a daemon-owned container.
                 run_process(self.prefix + ["rm", "--force", self.name], 15)
                 return
@@ -208,10 +208,7 @@ class ContainerTimingTransport:
         self.stop_monitor.set()
         try:
             if self.process is not None and self.process.poll() is None:
-                try:
-                    os.killpg(self.process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _kill_timing_group(self.process)
                 self.process.wait(timeout=10)
         finally:
             run_process(self.prefix + ["rm", "--force", self.name], 15)
@@ -231,6 +228,8 @@ class ContainerTimingTransport:
                 self.log_path.write_text(self.log_capture.text())
                 self.log_capture.stream.close()
             self.process_seconds = time.monotonic() - self.started
+        if self._monitor_kill_error is not None:
+            raise self._monitor_kill_error
 
     def receipt(self, store=None):
         result = {

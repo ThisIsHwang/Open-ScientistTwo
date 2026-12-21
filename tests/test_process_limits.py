@@ -4,6 +4,8 @@ These scripts are test infrastructure. Generated research candidates continue to
 execute only through container runners; no model endpoint is contacted here.
 """
 
+import errno
+import signal
 import subprocess
 import sys
 import time
@@ -187,6 +189,63 @@ def timing_fixture(tmp_path, monkeypatch, script, *, bytes_limit=1000000, log_li
         parameters={},
     )
     return transport, cleaned
+
+
+@pytest.mark.parametrize("target", ["rpc", "container", "monitor"])
+@pytest.mark.parametrize("state", ["exited", "exiting", "live"])
+def test_timing_kill_permission_error_requires_confirmed_exit(tmp_path, monkeypatch, target, state):
+    script = """import sys
+print('{"type":"ready","protocol":1,"device":"cpu"}', flush=True)
+sys.stdin.readline()
+"""
+    transport, cleaned = timing_fixture(tmp_path, monkeypatch, script, bytes_limit=1)
+    process = transport.process
+    denied = PermissionError(errno.EPERM, "Operation not permitted")
+    signals = []
+
+    def deny(pgid, sig):
+        signals.append((pgid, sig))
+        if state == "exited":
+            # Reproduce the worker exiting between the caller's poll and killpg.
+            process.stdin.close()
+            assert process.wait(timeout=2) == 0
+        raise denied
+
+    wait = process.wait
+
+    def wait_for_exit(timeout=None):
+        if state == "exiting" and signals and timeout is not None and 0 < timeout <= 0.1:
+            # Keep poll() inconclusive until the bounded wait starts.
+            process.stdin.close()
+        return wait(timeout=timeout)
+
+    def remove(argv, timeout):
+        cleaned.append(argv)
+        process.stdin.close()  # Simulate daemon-side removal releasing the client.
+        process.wait(timeout=2)
+
+    monkeypatch.setattr(process, "wait", wait_for_exit)
+    monkeypatch.setattr("os.killpg", deny)
+    monkeypatch.setattr("scientisttwo.live.timing_runtime.run_process", remove)
+    try:
+        if target == "monitor":
+            (tmp_path / "output" / "oversized").write_bytes(b"xx")
+            transport.monitor_thread.join(timeout=2)
+            assert not transport.monitor_thread.is_alive() and cleaned
+        close = transport.transport.close if target == "rpc" else transport.close
+        if state != "live":
+            close()
+            assert process.poll() == 0
+        else:
+            with pytest.raises(PermissionError) as caught:
+                close()
+            assert caught.value is denied
+        assert signals == [(process.pid, signal.SIGKILL)]
+    finally:
+        process.stdin.close()
+        process.wait(timeout=2)
+        transport.close()
+    assert cleaned and all("--force" in argv for argv in cleaned)
 
 
 def test_timing_worker_stderr_is_bounded_and_records_truncation(tmp_path, monkeypatch):
