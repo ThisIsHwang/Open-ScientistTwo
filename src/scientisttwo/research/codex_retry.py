@@ -21,7 +21,7 @@ MAX_RETRIES = 3
 _DENIED = re.compile(
     r"authenticat|authori[sz]ation|unauthori[sz]ed|forbidden|permission|access.(?:denied|rejected)|sign.in|log.in|\b(?:login|signin)\b|"
     r"api.key|quota|usage.limit|rate.limit|billing|credits?|capacity.limit|limit.reached|"
-    r"policy|safety|refus|content.filter|moderat|guardrail|disallowed|not.allowed|"
+    r"policy|safety|refus|content.filter|moderat|guardrail|disallowed|not.allowed|denied|rejected|\bblocked\b|"
     r"validat|invalid|schema|sandbox|tool.denied|configuration|unsupported|"
     r"context.(length|window)|token.limit|certificate|\b(?:400|401|402|403|413|422|429)\b",
     re.I,
@@ -45,55 +45,89 @@ def enabled(store, config):
 
 
 def _transport_stderr(stderr):
-    """Remove only non-status log metadata for a confirmed reconnect notice."""
+    """Ignore log metadata, never a bare status, HTTP code or denial message."""
     text = "\n".join(_LOG_PREFIX.sub("", line) for line in stderr.splitlines())
     text = re.sub(r"\blogging\b(?![ _-]+in\b)", "", text, flags=re.I)
-    return re.sub(r"\bretry in [0-9]+ (?:ms|milliseconds?)\b", "", text, flags=re.I)
+    text = re.sub(r"\b(?:retry in |elapsed[=: ]+|took )[0-9]+ *(?:ms|milliseconds?)\b", "", text, flags=re.I)
+    return re.sub(r"\b(?:response|output)-schema\.json\b", "", text, flags=re.I)
 
 
 def transient_event(raw, diagnostic, *, tools, output, directory, schema, execution=False,
                     delivered=None, response_only=False):
     """Classify before redaction. Return a marker or a fixed, non-sensitive stop reason."""
     diagnostic = strict_json_loads(diagnostic)
-    if not set(diagnostic["diagnostic_categories"]) <= {"network", "unknown"}:
+    categories = diagnostic["diagnostic_categories"]
+    if not set(categories) <= {"network", "unknown"}:
         return None, "classified_failure"
     clean = []
-    notices = response_only and not tools and not execution and not diagnostic["event_error_codes"]
-    errors, null_item = 0, False
+    simple = response_only and not tools and not execution and not diagnostic["event_error_codes"]
+    notices, null_item, incidental = True, False, False
+    errors, agent = 0, None
     for line in jsonl_lines(raw.stdout):
         event = strict_json_loads(line)
         kind, item = event["type"], event.get("item", {})
-        if kind == "error" or (isinstance(item, dict) and item.get("type") == "error"):
-            if _DENIED.search(str(event)):
-                return None, "error_event_denial"
         if kind == "error":
             errors += 1
             if "item" in event:
                 if item is not None:
                     return None, "unexpected_error_item"
                 null_item = True
-            if (set(event) - {"type", "message", "item"} or not isinstance(event.get("message"), str)
-                    or not _NOTICE.fullmatch(event["message"])):
+            message = event.get("message")
+            if (set(event) - {"type", "message", "item"} or not isinstance(message, str)
+                    or not message.strip()):
+                simple = False
+            if _DENIED.search(str(event)):
+                if not simple or _DENIED.search(_transport_stderr(message)):
+                    return None, "error_event_denial"
+                incidental = True
+            if not simple or not _NOTICE.fullmatch(message):
                 notices = False
             continue
+        if kind in {"thread.started", "turn.started", "turn.completed"} and item:
+            return None, "unsafe_event_stream"
+        if isinstance(item, dict):
+            if item.get("type") == "error" and _DENIED.search(str(event)):
+                return None, "error_event_denial"
+            if item.get("type") == "agent_message" and kind == "item.completed":
+                agent = item
         clean.append(line)
     if not errors:
         return None, "no_recoverable_event"
+    # A billed response-only turn can carry one unclassified CLI error even
+    # though the model finished. This is evidence for a *new* attempt only.
+    unknown_response = categories == ["unknown"] and agent is not None
+    single = simple and errors == 1 and unknown_response
     stderr_match = _DENIED.search(raw.stderr)
-    narrow = bool(stderr_match or null_item)
-    if narrow and (not notices or _DENIED.search(_transport_stderr(raw.stderr))):
-        return None, "stderr_denial" if stderr_match else "unexpected_error_item"
+    narrow = bool(stderr_match or null_item or incidental or unknown_response)
+    if stderr_match and (not response_only or _DENIED.search(_transport_stderr(raw.stderr))):
+        return None, "stderr_denial"
+    if narrow and not (notices or single):
+        if unknown_response:
+            return None, "unverified_response_turn"
+        if null_item:
+            return None, "unexpected_error_item"
+        return None, "error_event_denial" if incidental else "stderr_denial"
     safe, problem = relay.safe_events("\n".join(clean), paper_tools_enabled=tools, execution=execution)
     if problem or relay.usage_tokens(safe) is None:
         return None, "unsafe_event_stream"
     if narrow:
-        # Never widen eligibility for tools, parallel workers, partial turns or
-        # additional events. A failed result is always discarded in full.
         events = [strict_json_loads(line) for line in jsonl_lines(safe)]
         if ([item["type"] for item in events] !=
                 ["thread.started", "turn.started", "item.completed", "turn.completed"]
-                or events[2]["item"]["type"] != "agent_message" or not output or not output.strip()):
+                or events[2]["item"]["type"] != "agent_message"):
             return None, "unverified_response_turn"
+        # The file is optional after an error. If present it must independently
+        # corroborate the only agent message. Neither is returned or persisted.
+        text = agent.get("text")
+        if not isinstance(text, str) or not text.strip() or len(text.encode()) > relay.OUTPUT_LIMIT:
+            return None, "unverified_response_turn"
+        if output is None:
+            if not single:
+                return None, "unverified_response_turn"
+            notices = False  # Missing files require the single-error evidence on replay.
+        elif output.strip() != text:
+            return None, "unverified_response_turn"
+        output = text
     if output and output.strip():
         if tools:
             from .paper_tools import resolve
@@ -109,7 +143,10 @@ def transient_event(raw, diagnostic, *, tools, output, directory, schema, execut
                  if event["type"] == "turn.completed")
     marker = {"kind": "completed_cli_error", "usage": usage}
     if narrow:
-        marker["notice_count"] = errors
+        if notices:
+            marker["notice_count"] = errors
+        else:
+            marker["kind"] = "completed_response_error"
     return marker, None
 
 
@@ -302,34 +339,44 @@ def _retryable(dispatch, process, request):
     raw, log = info["original_process"], info["jsonl"]
     usage = marker["usage"]
     diagnostic = strict_json_loads(process["stderr"])
-    if "notice_count" in marker:
+    single = marker["kind"] == "completed_response_error"
+    if single or "notice_count" in marker:
         from . import diagram, paper_tools
 
-        count = marker["notice_count"]
+        count = 1 if single else marker["notice_count"]
         counts = info.get("failed_event_counts", {})
         records = info["agent_messages"]
         response = info.get("discarded_response", {})
+        message = records["records"][0] if len(records["records"]) == 1 else {}
         _require(
             type(count) is int and count > 0 and not diagnostic["event_error_codes"]
+            and (not single or "notice_count" not in marker and diagnostic["diagnostic_categories"] == ["unknown"])
             and not paper_tools.enabled(request["role"], request["inputs"])
             and not diagram.enabled(request["role"], request["inputs"])
-            and "concurrent_figures" not in dispatch
+            and ("concurrent_figures" not in dispatch or request["role"] == "paperorchestra_model"
+                 and request["inputs"].get("upstream_role") in relay.FIGURE_ROLES)
             and not {"paper_execution", "experiment_wait_seconds", "paper_diagram",
                      "paper_harness", "structured_response_overflow"}.intersection(info)
             and log["event_counts"] == {"thread.started": 1, "turn.started": 1, "error": count,
                                         "item.completed": 1, "turn.completed": 1}
             and log["item_counts"] == {"agent_message": 1} and log["record_count"] == count + 4
-            and records["count"] == 1 and records["records"][0]["status"] == "valid_json"
-            and response.get("matches_message") is True and response.get("present") is True
-            and response.get("sha256") == records["records"][0]["sha256"]
-            and type(response.get("bytes")) is int and 0 < response["bytes"] <= relay.OUTPUT_LIMIT
+            and records["count"] == 1 and message.get("status") == "valid_json"
+            and message.get("object_root") is True and type(message.get("characters")) is int
+            and 0 < message["characters"] <= relay.OUTPUT_LIMIT
+            and re.fullmatch("[0-9a-f]{64}", str(message.get("sha256")))
+            and (single and canonical(response) == canonical({
+                     "present": False, "bytes": 0, "sha256": None, "matches_message": False,
+                 })
+                 or response.get("matches_message") is True and response.get("present") is True
+                 and response.get("sha256") == message["sha256"] and type(response.get("bytes")) is int
+                 and message["characters"] <= response["bytes"] <= relay.OUTPUT_LIMIT)
             and counts.keys() == relay.timeout_error_counts("").keys()
             and all(type(n) is int and n >= 0 for n in counts.values())
-            and counts["unknown"] == 0 and sum(counts.values()) == count,
+            and (single or counts["unknown"] == 0) and sum(counts.values()) == count,
             "invalid completed transport notice",
         )
     _require(
-        marker["kind"] == "completed_cli_error" and raw["code"] == 0
+        marker["kind"] in {"completed_cli_error", "completed_response_error"} and raw["code"] == 0
         and "transient_blocked" not in info and not log["malformed_count"]
         and log["record_count"] == log["parsed_count"]
         and not any(raw[k] or process[k] for k in ("timed_out", "stdout_truncated", "stderr_truncated"))

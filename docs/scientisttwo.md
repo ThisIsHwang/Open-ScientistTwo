@@ -100,13 +100,24 @@ with these errors. The local runner must have killed the isolated process
 group, reaped the CLI, closed its streams and verified that the group is gone.
 A response-only turn with no generated content or tool use can qualify when
 all notices match recognized reconnect, idle timeout or closed stream events.
-An arbitrary unknown error, a truncated stream, missing cancellation evidence,
-a refusal, a quota or permission error or forbidden tool use blocks recovery.
-A failed event with an accounted completion records the event counts,
-a digest of any discarded response and whether it matches the final message.
-The relay records a fixed reason in `transient_blocked` if it rejects a retry.
-Only verified response-only transport notices can resolve an ambiguous
-logging or delay message. The controller discards the failed answer.
+An arbitrary unknown error during a timeout, a truncated stream, missing
+cancellation evidence, a refusal, a quota or permission error or forbidden
+tool use blocks recovery.
+
+For a completed, billed response-only turn, the relay can recognize one
+uncoded CLI error alongside exactly one agent message and one completion.
+The message must satisfy the wire schema. If the CLI also wrote a response
+file, the file must match the message. The relay checks denials separately
+from logger prefixes, timing fields and schema filenames. It records
+`paper_transient.kind=completed_response_error` for an unclassified error
+that meets these checks. This includes individual figure critiques running
+concurrently. Only the affected request repeats. Tool, experiment and diagram
+generation roles cannot use this exception.
+
+A failed event with an accounted completion records event counts, the
+message digest and whether a discarded response file matches it. The relay
+records a fixed reason in `transient_blocked` when it rejects a retry.
+The controller discards the failed answer in every case.
 
 Attempts use `model/<request>/0` through `model/<request>/3` in
 `live_operations`. Each has a separate claim, dispatch and response in

@@ -45,7 +45,18 @@ def paired(tmp_path, monkeypatch):
         elif config.max_calls > 1:
             assert right.wait(5)
         completed = {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": int(which)}}
-        if which == "2" and faults:
+        if faults == ["completed_error"] and which == invocations[1]:
+            faults.pop()
+            discarded = json.dumps({"output": "discard this caption"})
+            Path(argv[argv.index("--output-last-message") + 1]).write_text(discarded)
+            events = [
+                {"type": "thread.started"}, {"type": "turn.started"},
+                {"type": "error", "message": "uncategorized", "item": None},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": discarded}},
+                completed,
+            ]
+            return ProcessResult(0, "\n".join(map(json.dumps, events)), "logging started", 0.05)
+        if which == "2" and faults and faults != ["completed_error"]:
             failure = faults.pop()
             if failure == "unknown":
                 return ProcessResult(1, "", "", 0.05)
@@ -151,3 +162,20 @@ def test_unknown_completion_keeps_successful_sibling_and_blocks_resume(paired):
     with pytest.raises(IntegrityError):
         p.run()
     assert len(p.calls) == 2
+
+
+def test_accounted_response_error_retries_only_the_affected_figure_with_unchanged_media(paired):
+    p = paired
+    p.faults.append("completed_error")
+    expected = [("caption-1", 1), ("caption-2", 2)]
+    assert p.run() == expected
+    assert len(p.calls) == 3 and p.calls[0] != p.calls[1] == p.calls[2]
+    failed, = [row for row in p.budget.summary() if row["status"] == "failed"]
+    assert failed["tokens"] == 10 + int(p.calls[1])
+    identifier = p.store.json(failed["result_ref"])["dispatch_id"]
+    folder = p.store.root / "model-ledger/claims" / identifier
+    dispatch = json.loads((folder / "dispatch.json").read_bytes())
+    assert len(dispatch["concurrent_figures"]) == 1 and len(dispatch["media"]) == 1
+    assert dispatch["cli_diagnostics"]["paper_transient"]["kind"] == "completed_response_error"
+    live_pilot.paper_dispatches(p.store, p.config, completed=True)
+    assert p.run() == expected and len(p.calls) == 3

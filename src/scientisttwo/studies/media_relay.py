@@ -759,14 +759,15 @@ class LocalService:
                                 blocked = "experiment_runner_failure"
                             elif usage_status != "known":
                                 blocked = "usage_unverified"
-                            elif output_path.is_symlink() or result["limit_exceeded"] is not None:
+                            elif (output_path.is_symlink() or output_path.exists() and not output_path.is_file()
+                                  or result["limit_exceeded"] is not None):
                                 blocked = "unsafe_response_file"
                             else:
                                 marker, blocked = transient_event(
                                     raw, result["stderr"], tools=use_tools, output=output,
                                     directory=directory, schema=request["schema"], execution=execution,
-                                    delivered=delivered, response_only=matches and not (
-                                        use_tools or use_diagram or execution or wave is not None),
+                                    delivered=delivered, response_only=not (
+                                        use_tools or use_diagram or execution),
                                 )
                             if marker:
                                 cli_diagnostics["paper_transient"] = marker

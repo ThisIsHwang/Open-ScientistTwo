@@ -480,3 +480,111 @@ def test_transport_notice_does_not_waive_required_workspace_receipts(campaign):
     with pytest.raises(BackendError, match="stderr_denial"):
         campaign.run(role="paper_alignment")
     assert len(campaign.cli.calls) == 1
+
+
+@pytest.mark.parametrize("stderr,problem,file_present", [
+    ("logging started, retry in 429 milliseconds", ERROR, True),
+    ("WARN codex_core::sandbox: elapsed=403 ms", {**ERROR, "item": None}, False),
+    ("", {"type": "error", "message": "logging started for output-schema.json"}, True),
+    ("", ERROR, False),
+    ("WARN codex_core::stream: took 402 ms reading response-schema.json", ERROR, True),
+])
+def test_single_completed_response_error_retries_without_exposing_text(campaign, stderr, problem, file_present):
+    c = campaign
+    c.config.token_stop_threshold = 200_000
+    discarded = "private model message"
+    response_turn(c, stderr, error=problem, answer={"answer": discarded})
+    if not file_present:
+        c.cli.failed_output = None
+    c.cli.events[-1] = {"type": "turn.completed", "usage": {"input_tokens": 100000, "output_tokens": 3481}}
+    inputs = {"prompt": "review", "upstream_role": "figure_critic"}
+
+    def run():
+        return c.run(role="paperorchestra_model", inputs=inputs)
+
+    assert run().answer == "paid-once"
+    assert len(c.cli.calls) == 2 and len(set(c.cli.calls)) == 1
+    failed, success = c.budget.summary()
+    assert [failed["tokens"], success["tokens"]] == [103481, 12]
+    fault = c.store.json(failed["result_ref"])
+    folder = c.store.root / "model-ledger/claims" / fault["dispatch_id"]
+    dispatch = json.loads((folder / "dispatch.json").read_bytes())
+    response = json.loads((folder / "response.json").read_bytes())
+    assert fault["retryable"] is True and response["response"] is None
+    assert response["process"]["stdout"] == "" and dispatch["returncode"] == 125
+    assert dispatch["cli_diagnostics"]["original_process"]["code"] == 0
+    info = dispatch["cli_diagnostics"]
+    assert info["paper_transient"]["kind"] == "completed_response_error"
+    assert info["failed_event_counts"]["unknown"] == 1
+    assert info["discarded_response"]["present"] is file_present
+    assert info["discarded_response"]["matches_message"] is file_present
+    for secret in (discarded, problem["message"]):
+        assert secret not in json.dumps([response, dispatch, fault])
+    live_pilot.paper_dispatches(c.store, c.config, completed=True)
+    assert run().answer == "paid-once" and len(c.cli.calls) == 2
+    info["agent_messages"]["records"][0]["object_root"] = False
+    with pytest.raises(IntegrityError, match="completed transport notice"):
+        codex_retry._retryable(dispatch, response["process"], {"role": "paperorchestra_model", "inputs": inputs})
+
+
+@pytest.mark.parametrize("problem,reason", [
+    ("different", "unverified_response_turn"), ("blank", "unverified_response_turn"),
+    ("schema", "response_schema"), ("extra", "unverified_response_turn"),
+    ("tool", "unsafe_event_stream"), ("unknown_code", "unverified_response_turn"),
+    ("nonempty_item", "unexpected_error_item"), ("denied", "error_event_denial"),
+    ("blocked", "stderr_denial"), ("rate", "stderr_denial"), ("account", "classified_failure"),
+])
+def test_single_completed_response_error_needs_unambiguous_evidence(campaign, problem, reason):
+    c = campaign
+    response_turn(c, "logging started, retry in 429 milliseconds", error=dict(ERROR))
+    if problem == "different":
+        c.cli.failed_output = '{"answer":"different"}'
+    elif problem == "blank":
+        c.cli.failed_output = " "
+    elif problem == "schema":
+        c.cli.failed_output = None
+        c.cli.events[3]["item"]["text"] = '{"wrong":"shape"}'
+    elif problem == "extra":
+        c.cli.events.insert(2, ERROR)
+    elif problem == "tool":
+        c.cli.events.insert(3, {"type": "item.completed", "item": {"type": "command_execution"}})
+    elif problem == "unknown_code":
+        c.cli.events[2]["code"] = "service_problem"
+    elif problem == "nonempty_item":
+        c.cli.events[2]["item"] = {"type": "mcp_tool_call"}
+    elif problem == "denied":
+        c.cli.events[2]["message"] = "logging started, access denied"
+    elif problem == "blocked":
+        c.cli.stderr += ", request blocked"
+    elif problem == "rate":
+        c.cli.stderr += ", HTTP 429"
+    elif problem == "account":
+        c.cli.stderr += ", invalid api key"
+    with pytest.raises(BackendError, match=reason):
+        c.run()
+    assert len(c.cli.calls) == 1
+    row, = c.budget.summary()
+    assert row["tokens"] == 12 and not c.store.json(row["result_ref"])["retryable"]
+
+
+def test_completed_response_error_cannot_reset_the_attempt_limit(campaign):
+    c = campaign
+    c.cli.failures = 20
+    response_turn(c, "logging started", error=ERROR)
+    for _ in range(2):
+        with pytest.raises(BackendError, match="retry limit"):
+            c.run()
+    assert len(c.cli.calls) == 4 and len(set(c.cli.calls)) == 1
+    assert [r["tokens"] for r in c.budget.summary()] == [12] * 4
+
+
+@pytest.mark.parametrize("role,inputs", [
+    ("paper_alignment", {"evidence": "same"}),
+    ("paperorchestra_model", {"upstream_role": "diagram_render", "paper_diagram_generation": True}),
+])
+def test_unknown_completed_message_cannot_bypass_tool_or_diagram_receipts(campaign, role, inputs):
+    response_turn(campaign, "", error=ERROR)
+    campaign.cli.failed_output = None
+    with pytest.raises(BackendError, match="unverified_response_turn"):
+        campaign.run(role=role, inputs=inputs)
+    assert len(campaign.cli.calls) == 1
