@@ -107,17 +107,68 @@ def _tokens(usage):
     return sum(usage[name] for name in ("input_tokens", "output_tokens"))
 
 
-def timeout_evidence(raw, reaped, diagnostic, *, tools, execution=False):
-    """Record an observed local process-group cancellation, never infer remote cost."""
+# The generic backend deliberately leaves some CLI transport notices unclassified.
+# Match the entire notice, never a keyword in arbitrary diagnostic or model text.
+_IDLE = (r"(?:idle time(?:d out|out)(?: waiting for (?:sse|websocket(?: response)?))?"
+         r"|timed out waiting for websocket(?: response)?)")
+_CLOSED = (r"(?:(?:stream (?:closed|ended)|websocket closed)(?: before response\.completed)?"
+           r"|eof before response\.completed)")
+_CAUSE = rf"(?:{_IDLE}|{_CLOSED}(?:: (?:{_IDLE}|websocket closed))?)"
+_NOTICE = re.compile(
+    rf"(?:reconnecting(?:\.\.\.|…)? [1-9]\d*/[1-9]\d*(?: \({_CAUSE}\))?|{_CAUSE})", re.I,
+)
+_LOG_PREFIX = re.compile(
+    r"^(?:[0-9T:.+Z-]+ +)?(?:WARN|ERROR) +codex[\w:]*: +",
+)
+
+
+def _response_only_notices(raw, diagnostic, counts):
+    """Certify a single empty turn. Any extra data or unrecognized error stops it."""
+    if diagnostic["event_error_codes"] or counts["unknown"] or not sum(counts.values()):
+        return None
+    events = iter(map(strict_json_loads, jsonl_lines(raw.stdout)))
+    start = next(events, None)
+    if (not start or start.get("type") != "thread.started" or set(start) - {"type", "thread_id"}
+            or "thread_id" in start and not re.fullmatch(
+                r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", str(start["thread_id"]), re.I)
+            or next(events, None) != {"type": "turn.started"}):
+        return None
+    for event in events:
+        if (set(event) != {"type", "message"} or event["type"] != "error"
+                or not isinstance(event["message"], str) or not _NOTICE.fullmatch(event["message"])):
+            return None
+    lines = raw.stderr.splitlines()
+    if any(not _NOTICE.fullmatch(_LOG_PREFIX.sub("", line)) for line in lines):
+        return None
+    return {"version": 1, "counts": counts, "stderr_notices": len(lines),
+            "output_bytes": 0, "diagnostic_sha256": digest(canonical(diagnostic))}
+
+
+def timeout_evidence(raw, reaped, diagnostic, *, tools, execution=False, response_only=False):
+    """Record observed cancellation, never infer remote cost or accept a partial response."""
+    diagnostic = strict_json_loads(diagnostic)
+    categories = diagnostic["diagnostic_categories"]
     if (not raw.timed_out or raw.code != -signal.SIGKILL or len(reaped) != 1
             or raw.limit_exceeded is not None or raw.stdout_truncated or raw.stderr_truncated
-            or not set(strict_json_loads(diagnostic)["diagnostic_categories"]) <= {"network", "unknown"}
-            or _DENIED.search(raw.stderr)):
+            or categories not in (["network"], ["unknown"]) or _DENIED.search(raw.stderr)):
         return None
     tokens, log = relay.usage_diagnostic(raw.stdout)
     if (log["usage_error"] and log["usage_error"]["code"] != "missing_completed_turn"
             or log["item_counts"].get("error") or log["item_counts"].get("unknown")):
         return None
+    marker = {"kind": "local_group_reaped", "pgid": reaped[0], "signal": "SIGKILL",
+              "group_gone": True, "observed_tokens": tokens}
+    errors = log["event_counts"].get("error", 0)
+    if errors and categories == ["unknown"]:
+        if (not response_only or tools or execution or tokens is not None or log["item_counts"]
+                or type(reaped[0]) is not int or reaped[0] <= 0
+                or log["event_counts"] != {"thread.started": 1, "turn.started": 1, "error": errors}):
+            return None
+        notices = _response_only_notices(raw, diagnostic, relay.timeout_error_counts(raw.stdout))
+        if notices is None:
+            return None
+        return {**marker, "usage": None, "transport_error_events": errors,
+                "response_only_notices": notices}
     # A transport disconnect may be reported several times before a hard
     # timeout. Classify each error independently, then inspect the rest of
     # the stream for disallowed activity. A partial answer is never accepted.
@@ -137,17 +188,49 @@ def timeout_evidence(raw, reaped, diagnostic, *, tools, execution=False):
         return None
     usage = next((event["usage"] for event in map(strict_json_loads, jsonl_lines(safe))
                   if event["type"] == "turn.completed"), None)
-    return {"kind": "local_group_reaped", "pgid": reaped[0], "signal": "SIGKILL",
-            "group_gone": True, "usage": usage, "observed_tokens": tokens,
-            "transport_error_events": disconnects}
+    return {**marker, "usage": usage, "transport_error_events": disconnects}
 
 
-def _timeout(dispatch, process, output):
+def _verify_notices(dispatch, process, request, marker, diagnostic):
+    from . import diagram, paper_tools
+
+    info = dispatch["cli_diagnostics"]
+    raw, log = info["original_process"], info["jsonl"]
+    notices = marker["response_only_notices"]
+    counts = info.get("timeout_error_counts")
+    errors = marker["transport_error_events"]
+    _require(
+        request and not paper_tools.enabled(request["role"], request["inputs"])
+        and not diagram.enabled(request["role"], request["inputs"])
+        and "concurrent_figures" not in dispatch
+        and not {"paper_execution", "experiment_wait_seconds", "paper_harness", "paper_diagram",
+                 "structured_response_overflow"}.intersection(info)
+        and diagnostic["diagnostic_categories"] == ["unknown"] and not diagnostic["event_error_codes"]
+        and marker["usage"] is None and errors > 0 and log["item_counts"] == {}
+        and log["event_counts"] == {"thread.started": 1, "turn.started": 1, "error": errors}
+        and log["record_count"] == errors + 2 and info["agent_messages"] == relay.structured_message_diagnostic("")
+        and raw["stdout_bytes"] == process["stdout_bytes"] > 0
+        and raw["stderr_bytes"] == process["stderr_bytes"]
+        and isinstance(counts, dict) and counts.keys() == relay.timeout_error_counts("").keys()
+        and all(type(n) is int and n >= 0 for n in counts.values())
+        and not counts["unknown"] and sum(counts.values()) == errors
+        and isinstance(notices, dict) and type(notices.get("stderr_notices")) is int
+        and 0 <= notices["stderr_notices"] <= raw["stderr_bytes"]
+        and bool(notices["stderr_notices"]) == bool(raw["stderr_bytes"])
+        and canonical(notices) == canonical({
+            "version": 1, "counts": counts, "stderr_notices": notices["stderr_notices"],
+            "output_bytes": 0, "diagnostic_sha256": digest(canonical(diagnostic)),
+        }), "invalid response-only timeout evidence",
+    )
+
+
+def _timeout(dispatch, process, output, request=None):
     info = dispatch.get("cli_diagnostics") or {}
     marker = info.get("paper_timeout")
     if marker is None:
         return False
     raw, log = info["original_process"], info["jsonl"]
+    diagnostic = strict_json_loads(process["stderr"])
     _require(
         marker["kind"] == "local_group_reaped" and marker["signal"] == "SIGKILL"
         and marker["group_gone"] is True and type(marker["pgid"]) is int and marker["pgid"] > 0
@@ -155,18 +238,21 @@ def _timeout(dispatch, process, output):
         and raw["timed_out"] is True and process["timed_out"] is True
         and not any(raw[k] or process[k] for k in ("stdout_truncated", "stderr_truncated", "limit_exceeded"))
         and not process["stdout"] and output is None and "paper_transient" not in info
-        and set(strict_json_loads(process["stderr"])["diagnostic_categories"]) <= {"network", "unknown"}
+        and "timeout_blocked" not in info
+        and diagnostic["diagnostic_categories"] in (["network"], ["unknown"])
         and not log["malformed_count"] and log["record_count"] == log["parsed_count"]
         and not any(log["event_counts"].get(k) for k in ("turn.failed", "unknown"))
         and type(marker["transport_error_events"]) is int
         and marker["transport_error_events"] == log["event_counts"].get("error", 0)
-        and (not marker["transport_error_events"] or
-             strict_json_loads(process["stderr"])["diagnostic_categories"] == ["network"])
+        and (not marker["transport_error_events"] or diagnostic["diagnostic_categories"] == ["network"]
+             or "response_only_notices" in marker)
         and not any(log["item_counts"].get(k) for k in ("error", "unknown", "command_execution",
                                                          "web_search", "file_change"))
         and marker["observed_tokens"] == dispatch["observed_tokens"],
         "invalid timeout or cancellation evidence",
     )
+    if "response_only_notices" in marker:
+        _verify_notices(dispatch, process, request, marker, diagnostic)
     usage = marker["usage"]
     if usage is None:
         _require(dispatch["usage_status"] == "unknown" and dispatch["observed_tokens"] is None
@@ -242,7 +328,7 @@ def _proof(policy, operation, request, claim, dispatch, response):
     _require((known and type(tokens) is int and tokens >= 0) or
              (dispatch["usage_status"] == "unknown" and tokens is None), "invalid usage")
     _require(type(dispatch.get("allow_timeout_retries")) is bool, "missing timeout permission record")
-    timeout = _timeout(dispatch, process, output)
+    timeout = _timeout(dispatch, process, output, request)
     return {
         "operation": operation, "request_id": wire["request_id"], "request_sha256": identity,
         "codec": _wire_binding(request, wire),

@@ -704,14 +704,26 @@ class LocalService:
                         **strict_json_loads(result["stderr"]), "structured_response_overflow": True,
                     }, sort_keys=True)
                 runner_error = execution and action.error is not None
-                if (reaped and not runner_error and not output_path.is_symlink() and
-                        (not output_path.exists() or output_path.is_file() and not output_path.stat().st_size)):
-                    from ..research.codex_retry import timeout_evidence
-                    marker = timeout_evidence(raw, reaped, result["stderr"], tools=use_tools, execution=execution)
-                    if marker:
-                        cli_diagnostics["paper_timeout"] = marker
-                if raw.timed_out and "paper_timeout" not in cli_diagnostics:
+                if raw.timed_out:
                     cli_diagnostics["timeout_error_counts"] = timeout_error_counts(raw.stdout)
+                    if not reaped:
+                        cli_diagnostics["timeout_blocked"] = "unconfirmed_group_cancellation"
+                    elif runner_error:
+                        cli_diagnostics["timeout_blocked"] = "experiment_runner_failure"
+                    elif output_path.is_symlink() or output_path.exists() and (
+                            not output_path.is_file() or output_path.stat().st_size):
+                        cli_diagnostics["timeout_blocked"] = "unsafe_or_partial_response"
+                    else:
+                        from ..research.codex_retry import timeout_evidence
+                        response_only = not (use_tools or use_diagram or execution or wave is not None)
+                        marker = timeout_evidence(raw, reaped, result["stderr"], tools=use_tools,
+                                                  execution=execution, response_only=response_only)
+                        if marker:
+                            cli_diagnostics["paper_timeout"] = marker
+                        else:
+                            cli_diagnostics["timeout_blocked"] = (
+                                "unsafe_or_unrecognized_stream" if response_only else "unverified_tool_stream"
+                            )
                 if raw.code or raw.timed_out or raw.limit_exceeded or raw.stdout_truncated or raw.stderr_truncated:
                     result["stdout"] = ""
                 else:

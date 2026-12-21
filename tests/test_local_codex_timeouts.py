@@ -7,10 +7,11 @@ import sys
 import pytest
 from typer.testing import CliRunner
 
-from scientisttwo.backends import BackendError
+from scientisttwo.backends import BackendError, failure_diagnostic
 from scientisttwo.live import cli, reporting
 from scientisttwo.live.runtime import LiveBudgetExhausted
-from scientisttwo.research import live_pilot
+from scientisttwo.process import ProcessResult
+from scientisttwo.research import codex_retry, live_pilot
 from scientisttwo.store import IntegrityError, canonical
 from test_local_codex_retries import KEY, campaign as campaign
 
@@ -50,6 +51,12 @@ elif mode in ("disconnect", "mixed", "unclassified"):
     send({"type":"error","message":"stream disconnected"})
     second={"mixed":"safety refusal","unclassified":"unknown problem"}.get(mode,"connection closed")
     send({"type":"error","message":second})
+elif mode=="notices":
+    send({"type":"thread.started","thread_id":"00000000-0000-0000-0000-000000000001"})
+    send({"type":"turn.started"})
+    for i in range(1,4):
+        send({"type":"error","message":f"Reconnecting... {i}/5 (stream closed before response.completed: websocket closed)"})
+        print("WARN codex_core::stream: idle timeout waiting for SSE", file=sys.stderr, flush=True)
 elif mode=="auth":
     print("authentication failed",file=sys.stderr,flush=True)
 elif mode=="unsafe":
@@ -137,6 +144,9 @@ def test_nonrecoverable_timeout_does_not_dispatch(campaign, mode):
     with pytest.raises(IntegrityError):
         run()
     assert len(run.counter.read_text().splitlines()) == 1
+    path, = (c.store.root / "model-ledger/claims").glob("*/dispatch.json")
+    expected = "unsafe_or_partial_response" if mode == "output" else "unsafe_or_unrecognized_stream"
+    assert json.loads(path.read_text())["cli_diagnostics"]["timeout_blocked"] == expected
 
 
 def test_missing_group_proof_fails_closed(campaign, monkeypatch):
@@ -146,6 +156,8 @@ def test_missing_group_proof_fails_closed(campaign, monkeypatch):
     with pytest.raises(BackendError):
         run()
     assert len(run.counter.read_text().splitlines()) == 1
+    path, = (c.store.root / "model-ledger/claims").glob("*/dispatch.json")
+    assert json.loads(path.read_text())["cli_diagnostics"]["timeout_blocked"] == "unconfirmed_group_cancellation"
     with pytest.raises(IntegrityError):
         run()
 
@@ -236,3 +248,90 @@ def test_two_disconnects_before_reaped_timeout_are_audited(campaign):
     failed, = [r for r in receipts if r["timed_out"]]
     assert failed["cli_diagnostics"]["paper_timeout"]["transport_error_events"] == 2
     live_pilot.paper_dispatches(campaign.store, campaign.config, completed=True)
+
+
+def test_empty_writer_transport_notices_preserve_unknown_cost_and_cancellation(campaign):
+    run = executable(campaign, ["notices", "success"])
+    request = {"role": "paperorchestra_model", "inputs": {"upstream_role": "section_writing"}}
+    with pytest.raises(BackendError, match="--allow-timeout-retries"):
+        run(approved=False, **request)
+    assert run(**request).answer == "ok"
+    assert run(**request).answer == "ok"
+    assert len(run.counter.read_text().splitlines()) == 2
+    assert [row["tokens"] for row in campaign.budget.summary()] == [None, 12]
+    live_pilot.paper_dispatches(campaign.store, campaign.config, completed=True)
+    folder = campaign.store.root / "model-ledger/claims"
+    failed, = [path for path in folder.glob("*/dispatch.json") if json.loads(path.read_text())["timed_out"]]
+    receipt = json.loads(failed.read_text())
+    process = json.loads(failed.with_name("response.json").read_text())["process"]
+    assert json.loads(process["stderr"])["diagnostic_categories"] == ["unknown"]
+    info = receipt["cli_diagnostics"]
+    assert info["jsonl"]["event_counts"] == {"thread.started": 1, "turn.started": 1, "error": 3}
+    assert not info["jsonl"]["completed_count"] and info["original_process"]["code"] == -9
+    assert info["paper_timeout"]["group_gone"] and info["timeout_error_counts"]["stream_ended"] == 3
+    assert info["paper_timeout"]["response_only_notices"]["stderr_notices"] == 3
+    assert "Reconnecting" not in failed.read_text() and "codex_core" not in failed.read_text()
+    assert codex_retry._timeout(receipt, process, None, request)
+    for invalid in [
+        {"role": "experiment_executor", "inputs": {}},
+        {"role": "paper_alignment", "inputs": {}},
+        {"role": "paperorchestra_model", "inputs": {"upstream_role": "plot_code"}},
+        {"role": "paperorchestra_model", "inputs": {"upstream_role": "diagram_render",
+                                                     "paper_diagram_generation": True}},
+    ]:
+        with pytest.raises(IntegrityError):
+            codex_retry._timeout(receipt, process, None, invalid)
+    info["paper_timeout"]["response_only_notices"]["output_bytes"] = 1
+    with pytest.raises(IntegrityError):
+        codex_retry._timeout(receipt, process, None, request)
+    failed.write_bytes(canonical(receipt))
+    with pytest.raises(IntegrityError):
+        run(**request)
+    assert len(run.counter.read_text().splitlines()) == 2
+
+
+def test_unclassified_transport_notices_do_not_reset_retry_limit(campaign):
+    run = executable(campaign, ["notices"] * 4 + ["success"])
+    for _ in range(2):
+        with pytest.raises(BackendError, match="retry limit"):
+            run()
+    assert len(run.counter.read_text().splitlines()) == 4
+    assert [r["tokens"] for r in campaign.budget.summary()] == [None] * 4
+    summary = campaign.store.json(campaign.store.get("live_pilot_model_accounting"))
+    assert len(summary["unknown_calls"]) == 4 and summary["total_tokens"] is None
+
+
+def test_only_complete_transport_notices_in_an_empty_response_only_turn_can_retry():
+    def evidence(extra=(), *, stderr="", tools=False, execution=False, response_only=True,
+                 reaped=(123,), **kwargs):
+        events = [
+            {"type": "thread.started"}, {"type": "turn.started"},
+            {"type": "error", "message": "Reconnecting… 1/5"},
+            {"type": "error", "message": "idle timeout waiting for SSE"},
+            {"type": "error", "message": "stream ended before response.completed"},
+            *extra,
+        ]
+        stdout = "\n".join(map(json.dumps, events))
+        raw = ProcessResult(-9, stdout, stderr, 2, timed_out=True, stdout_bytes=len(stdout.encode()),
+                            stderr_bytes=len(stderr.encode()), **kwargs)
+        return codex_retry.timeout_evidence(raw, reaped, failure_diagnostic(stdout, stderr),
+                                            tools=tools, execution=execution, response_only=response_only)
+
+    assert evidence()["transport_error_events"] == 3
+    assert not evidence(tools=True) and not evidence(execution=True) and not evidence(response_only=False)
+    assert not evidence(reaped=()) and not evidence(stdout_truncated=True)
+    assert not evidence(stderr_truncated=True) and not evidence(limit_exceeded="capture")
+    for msg in ["unclassified", "unknown problem", "idle timeout waiting for SSE, still running",
+                "Reconnecting... 1/5 (already billed)", "authorization failed", "quota exceeded",
+                "payment required", "request accepted", "Rate limit", "access denied", "429"]:
+        assert not evidence([{"type": "error", "message": msg}])
+        assert not evidence(stderr=msg)
+    for event in [
+        {"type": "error", "message": "Reconnecting 1/5", "error": {"code": "payment_required"}},
+        {"type": "turn.started"}, {"type": "turn.failed"},
+        {"type": "turn.completed", "usage": {"input_tokens": 2, "output_tokens": 1}},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "partial"}},
+        {"type": "item.started", "item": {"type": "mcp_tool_call"}},
+        {"type": "item.started", "item": {"type": "command_execution"}},
+    ]:
+        assert not evidence([event])
