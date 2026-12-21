@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from scientisttwo.live.models import Candidate
 from scientisttwo.live.supplementary import (
     ConcernDisposition,
+    PaperSupplementaryPlans,
     SupplementaryDiagnostic,
     SupplementaryExecution,
     SupplementaryPlan,
@@ -154,6 +155,19 @@ def test_omitted_concern_rejects_all_plans_before_execution(concerns):
     assert all(item.required_evaluations == 0 for item in result.decisions)
     assert result.unaddressed_concerns[0].concern_ids == [concerns[1].id]
     assert "omitted" in result.unaddressed_concerns[0].reason
+
+
+@pytest.mark.parametrize("omissions", [32, 33, 129])
+def test_large_omissions_reject_the_envelope_and_preserve_every_id(concerns, omissions):
+    missing = normalize_concerns("review/round/0", [f"Additional {i}" for i in range(omissions)])
+    requested = PaperSupplementaryPlans.model_validate(request(concerns).model_dump())
+    result = negotiate(requested, concerns + missing, [3, 4], ["accuracy"])
+    assert not result.contract_valid and "Every review concern" in result.contract_errors[0]
+    assert all(item.required_evaluations == 0 for item in result.decisions)
+    supplied, *groups = result.unaddressed_concerns
+    assert supplied == requested.unaddressed_concerns[0]
+    assert all(1 <= len(g.concern_ids) <= 32 and "omitted" in g.reason for g in groups)
+    assert [cid for group in groups for cid in group.concern_ids] == sorted(c.id for c in missing)
 
 
 def test_unknown_concern_reference_rejects_all_plans(concerns):

@@ -320,7 +320,7 @@ def current_review_method(store):
 
 def run_review(
     key, problem, manuscript, tex, search, ask, validate_review, bundle_ref, *,
-    prior_reviews=(), legacy_review=False,
+    prior_reviews=(), legacy_review=False, legacy_novelty=False,
 ):
     calls = []
 
@@ -487,6 +487,21 @@ def run_review(
             review_venues=[*summary.conference_venues, *probe.conference_venues],
         )
         by_id = _index(matches)
+        limitation = {}
+        contract = (
+            "Cite source IDs only from this search. If no comparable prior art exists, "
+            "explain this and return an empty support list. Never infer novelty from a network failure."
+        )
+        if len(by_id) == 1 and not legacy_novelty:
+            # Keep G.7 intact. The search returned fewer than its two-paper target.
+            limitation["search_limitation"] = (
+                "Only one eligible publication was retrieved for this question. "
+                "Limited coverage is not evidence of novelty."
+            )
+            contract += " " + limitation["search_limitation"] + (
+                " If relevant, cite that publication alone and explain this limitation. "
+                "Do not invent a second citation."
+            )
 
         def check_answer(value):
             ids = [v.source_id for v in value.supporting_papers]
@@ -496,6 +511,8 @@ def run_review(
                 _ensure(
                     not ids and value.novelty == "high", "Explain the lack of applicable prior art"
                 )
+            elif limitation:
+                _ensure(len(ids) == 1, "Cite the only available relevant publication")
             else:
                 _ensure(2 <= len(ids) <= 3, "Cite two or three relevant publications")
 
@@ -505,8 +522,7 @@ def run_review(
             suffix=f"/{i}",
             records=matches,
             check=check_answer,
-            contract="Cite source IDs only from this search. If no comparable prior art exists, "
-            "explain this and return an empty support list. Never infer novelty from a network failure.",
+            contract=contract,
         )
         supporting = [
             {**v.model_dump(), **{k: x for k, x in by_id[v.source_id].items() if k != "text"}}
@@ -518,6 +534,7 @@ def run_review(
                 "claim": probe.claim,
                 "question": probe.question,
                 **answer.model_dump(),
+                **limitation,
                 "supporting_papers": supporting,
             }
         )
@@ -988,6 +1005,9 @@ def verify_reviews(store, config):
                 bundle_ref,
                 prior_reviews=prior_reviews,
                 legacy_review="review_format" not in trace,
+                # Historical single-result searches could only report no applicable prior art.
+                # Reconstruct the original G.7 contract and G.8 input for those receipts.
+                legacy_novelty=not any("search_limitation" in item for item in trace["qa"]),
             )
         except (AgentOutputError, ValueError, KeyError) as exc:
             raise IntegrityError("Cannot replay ScholarPeer evidence: " + key) from exc
