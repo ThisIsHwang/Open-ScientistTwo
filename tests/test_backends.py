@@ -138,6 +138,28 @@ def test_codex_exit_diagnostics_never_expose_raw_output(tmp_path, message, categ
     assert backend.events == []
 
 
+@pytest.mark.parametrize("options,expected", [
+    ({"stdout_truncated": True}, "capture limit"),
+    ({"stderr_truncated": True}, "capture limit"),
+    ({"limit_exceeded": "Structured response exceeded relay bound"}, "relay byte limit"),
+    ({"limit_exceeded": "Serialized relay response exceeded its byte bound"}, "relay byte limit"),
+    ({"limit_exceeded": "private-raw-error"}, "validation failed"),
+    ({"limit_exceeded": "Completed token usage is unknown; automatic dispatch halted"},
+     "token usage is unknown"),
+])
+def test_relay_failure_only_displays_fixed_labels(tmp_path, options, expected):
+    secret = "private-raw-error"
+    stderr = json.dumps({"diagnostic_categories": ["schema", secret, {secret: 1}], "details": secret})
+    backend = CodexBackend(tmp_path, "fake-model", allow_live=True,
+                           executor=lambda *a, **kw: ProcessResult(125, secret, stderr, .1, **options))
+    with pytest.raises(BackendError) as caught:
+        backend.invoke("critic", {}, CriticDecision)
+    message = str(caught.value)
+    assert expected in message and "schema" in message and secret not in message
+    assert ("capture limit" in message) == (expected == "capture limit")
+    assert ("relay byte limit" in message) == (expected == "relay byte limit")
+
+
 @pytest.mark.parametrize("exit_code,event_type", [(1, "error"), (0, "turn.failed")])
 def test_codex_failure_event_codes_are_allowlisted(tmp_path, exit_code, event_type):
     secret = "Bearer fixture-credential-do-not-retain"

@@ -47,6 +47,9 @@ SCHEMA_LIMIT = 512 * 1024
 PROMPT_LIMIT = 1_200_000
 OUTPUT_LIMIT = 4 * 1024 * 1024
 FAILED_EVENT = "Codex reported a failed event; raw output retained only by hash"
+UNKNOWN_USAGE = "Completed token usage is unknown; automatic dispatch halted"
+OUTPUT_OVERFLOW = "Structured response exceeded relay bound"
+RESPONSE_OVERFLOW = "Serialized relay response exceeded its byte bound"
 REQUEST_KEYS = {"schema_version", "request_id", "policy_sha256", "run_id", "model", "role",
                 "created_at", "deadline", "timeout", "prompt", "schema", "source_sha256", "media"}
 MEDIA_BYTES = 20_000_000
@@ -615,19 +618,29 @@ class LocalService:
                 if observed_tokens is None:
                     usage_status = "unknown"
                 result = asdict(raw)
+                if raw.limit_exceeded:
+                    # As with stderr, preserve the original reason by digest only.
+                    result["limit_exceeded"] = "Local process limit or capture failure"
                 output_path = directory / "response.json"
                 output = None
                 if (raw.code == 0 and not raw.timed_out and not raw.limit_exceeded
                         and not raw.stdout_truncated and not raw.stderr_truncated):
                     if output_path.is_file() and not output_path.is_symlink():
                         if output_path.stat().st_size > OUTPUT_LIMIT:
-                            result["limit_exceeded"] = "Structured response exceeded relay bound"
+                            result["limit_exceeded"] = OUTPUT_OVERFLOW
                         else:
                             output = output_path.read_text()
                 # Raw stderr can contain account diagnostics. Retain only classified
                 # diagnostics and hashes, following the core backend's failure policy.
                 from scientisttwo.backends import failure_diagnostic
                 result["stderr"] = failure_diagnostic(raw.stdout, raw.stderr)
+                if result["limit_exceeded"] == OUTPUT_OVERFLOW:
+                    # Keep independent evidence when a later usage or protocol
+                    # failure replaces the stop marker. Preserve retry categories.
+                    cli_diagnostics["structured_response_overflow"] = True
+                    result["stderr"] = json.dumps({
+                        **strict_json_loads(result["stderr"]), "structured_response_overflow": True,
+                    }, sort_keys=True)
                 runner_error = execution and action.error is not None
                 if (reaped and not runner_error and not output_path.is_symlink() and
                         (not output_path.exists() or output_path.is_file() and not output_path.stat().st_size)):
@@ -635,6 +648,8 @@ class LocalService:
                     marker = timeout_evidence(raw, reaped, result["stderr"], tools=use_tools, execution=execution)
                     if marker:
                         cli_diagnostics["paper_timeout"] = marker
+                if raw.timed_out and "paper_timeout" not in cli_diagnostics:
+                    cli_diagnostics["timeout_error_counts"] = timeout_error_counts(raw.stdout)
                 if raw.code or raw.timed_out or raw.limit_exceeded or raw.stdout_truncated or raw.stderr_truncated:
                     result["stdout"] = ""
                 else:
@@ -665,7 +680,7 @@ class LocalService:
                         result.update(code=125, limit_exceeded=event_error)
                         output = None
                 if usage_status == "unknown" and "paper_timeout" not in cli_diagnostics:
-                    result.update(code=125, stdout="", limit_exceeded="Completed token usage is unknown; automatic dispatch halted")
+                    result.update(code=125, stdout="", limit_exceeded=UNKNOWN_USAGE)
                     output = None
         completed = time.time()
         result["seconds"] = completed - started
@@ -675,7 +690,7 @@ class LocalService:
                 cli_diagnostics.pop("paper_transient", None)
         response = response_envelope(request, result, output)
         if len(canonical(response)) > RESPONSE_LIMIT:
-            result.update(code=125, stdout="", limit_exceeded="Serialized relay response exceeded its byte bound")
+            result.update(code=125, stdout="", limit_exceeded=RESPONSE_OVERFLOW)
             response = response_envelope(request, result)
         validate_response(response, request)
         publish_new(entry / "dispatch.json", {
@@ -696,6 +711,34 @@ class LocalService:
         })
         publish_new(entry / "response.json", response)
         return response
+
+
+def timeout_error_counts(stdout):
+    """Count top-level CLI error hints only. These never authorize a retry."""
+    counts = {"reconnect": 0, "idle_timeout": 0, "stream_ended": 0, "unknown": 0}
+    for line in jsonl_lines(stdout):
+        try:
+            event = strict_json_loads(line)
+        except ValueError:
+            continue  # Malformed records are counted separately by usage_diagnostic.
+        if not isinstance(event, dict) or event.get("type") != "error":
+            continue
+        # One bucket per error. Prefer an explicit cause over a reconnect notice.
+        fields = [event, event.get("error")]
+        text = " ".join(value for obj in fields if isinstance(obj, dict)
+                        for key in ("message", "code", "error_code", "codex_error_info")
+                        if isinstance(value := obj.get(key), str)).casefold().replace("_", " ")
+        if "idle timeout" in text or "idle timed out" in text or "timed out waiting for websocket" in text:
+            bucket = "idle_timeout"
+        elif any(term in text for term in ("stream closed", "stream ended", "stream disconnected",
+                                           "websocket closed", "eof before response.completed")):
+            bucket = "stream_ended"
+        elif "reconnect" in text:
+            bucket = "reconnect"
+        else:
+            bucket = "unknown"
+        counts[bucket] += 1
+    return counts
 
 
 def structured_message_diagnostic(stdout):

@@ -502,16 +502,31 @@ def test_unknown_event_strings_and_original_limit_text_do_not_leak_into_diagnost
         executor=lambda *args, **kwargs: ProcessResult(9, stdout, secret, .1, timed_out=True,
             stdout_truncated=True, stderr_truncated=True, limit_exceeded=secret))
     item = request(p)
-    service.serve(item)
+    response = service.serve(item)
     receipt = relay.read_json(service.claims / item["request_id"] / "dispatch.json", 16384)
     diagnostic = receipt["cli_diagnostics"]
-    assert secret not in json.dumps(diagnostic)
+    assert secret not in json.dumps(diagnostic) + json.dumps(response)
     assert diagnostic["original_process"] == {
         "code": 9, "timed_out": True, "limit_exceeded": True,
         "limit_exceeded_sha256": hashlib.sha256(secret.encode()).hexdigest(),
         "stdout_truncated": True, "stderr_truncated": True, "stdout_bytes": 0, "stderr_bytes": 0}
     assert diagnostic["jsonl"]["event_counts"] == {"unknown": 1, "turn.completed": 1}
     assert diagnostic["jsonl"]["item_counts"] == {"unknown": 1}
+
+
+def test_timeout_error_counts_ignore_non_error_prose_and_never_copy_messages():
+    events = [
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "idle timeout"}},
+        {"type": "error", "message": "Reconnecting 1/5"},
+        {"type": "error", "message": "stream disconnected: idle timeout"},
+        {"type": "error", "error": {"code": "response_stream_disconnected"}},
+        {"type": "error", "message": "stream closed before response.completed"},
+        {"type": "error", "message": {"secret": "reconnecting"}},
+    ]
+    lines = "\n".join(map(json.dumps, events)) + "\n{"
+    assert relay.timeout_error_counts(lines) == {
+        "reconnect": 1, "idle_timeout": 1, "stream_ended": 2, "unknown": 1,
+    }
 
 
 @pytest.mark.parametrize("stdout", ['{"type":[]}', '{"type":{}}',

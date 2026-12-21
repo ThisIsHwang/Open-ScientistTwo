@@ -252,6 +252,56 @@ def strict_json_loads(text):
         raise ValueError("JSON exceeds supported decoding limits") from error
 
 
+def _codex_process_failure(response):
+    """Explain a rejected process result without making a retry or cost decision."""
+    from .studies import media_relay as relay
+
+    # Relay stderr is already redacted. Reclassifying its JSON as CLI prose
+    # loses the original error, while echoing arbitrary fields could leak data.
+    allowed = {"auth", "model_unavailable", "schema", "rate_or_usage_limit",
+               "network", "config", "tools_or_sandbox", "output_length"}
+    try:
+        report = strict_json_loads(response.stderr)
+    except ValueError:
+        report = None
+    if not isinstance(report, dict):
+        report = {}
+    hints = report.get("diagnostic_categories")
+    labels = (sorted({v for v in hints if isinstance(v, str) and v in allowed})
+              if isinstance(hints, list) else [])
+
+    # The relay also uses limit_exceeded as a fail-closed protocol marker.
+    # A timeout flag alone does not prove process-group cancellation.
+    reason = response.limit_exceeded
+    causes = []
+    truncated = response.stdout_truncated or response.stderr_truncated
+    if response.timed_out:
+        # Legacy delivery reconciliation matches "timed out" literally. Do
+        # not expand eligibility to failures carrying another stop marker.
+        causes.append("Codex invocation timeout" if reason or truncated else "Codex invocation timed out")
+    if truncated:
+        causes.append("Codex output exceeded the capture limit")
+    if "rate_or_usage_limit" in labels:
+        causes.append("Codex reported a rate or usage limit")
+    overflow = reason in (relay.OUTPUT_OVERFLOW, relay.RESPONSE_OVERFLOW)
+    if overflow or (reason and report.get("structured_response_overflow") is True):
+        causes.append("Codex response exceeded the relay byte limit")
+    if reason == relay.UNKNOWN_USAGE:
+        causes.append("Completed token usage is unknown. Automatic dispatch halted")
+    elif reason == relay.FAILED_EVENT:
+        causes.append("Codex reported a failed event")
+    elif reason and not overflow:
+        causes.append("Codex process or response validation failed")
+    if not causes:
+        if not labels:
+            return (f"Codex exited with status {response.code}; response discarded; "
+                    + failure_diagnostic(response.stdout, response.stderr))
+        causes.append(f"Codex exited with status {response.code}")
+    if labels:
+        causes.append("CLI diagnostic categories " + ", ".join(labels))
+    return ". ".join(causes) + ". Response discarded."
+
+
 class StructuredOutputCodec:
     """Lossless dynamic-map transport over provider-supported closed objects.
 
@@ -565,15 +615,9 @@ class CodexBackend:
             "Missing or invalid ScientistTwo tool receipt",
         }:
             raise BackendError(response.limit_exceeded)
-        if response.stdout_truncated or response.stderr_truncated or response.limit_exceeded:
-            raise BackendError("Codex response exceeded capture or resource limits; response discarded")
-        if response.timed_out:
-            raise BackendError("Codex invocation timed out; its process group was cancelled")
-        if response.code:
-            raise BackendError(
-                f"Codex exited with status {response.code}; response discarded; "
-                + failure_diagnostic(response.stdout, response.stderr)
-            )
+        if (response.stdout_truncated or response.stderr_truncated or response.limit_exceeded
+                or response.timed_out or response.code):
+            raise BackendError(_codex_process_failure(response))
         usage, completed = {}, 0
         for line in jsonl_lines(response.stdout):
             try:

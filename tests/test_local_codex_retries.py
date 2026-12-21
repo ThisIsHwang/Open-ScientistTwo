@@ -172,6 +172,59 @@ def test_unknown_cost_blocks_later_dispatch(campaign, events):
     assert len(c.cli.calls) == 1
 
 
+def test_uncertified_timeout_reports_unknown_usage_without_enabling_a_retry(campaign):
+    c = campaign
+    secret = "private-connection-details"
+    c.cli.events = [
+        {"type": "thread.started"}, {"type": "turn.started"},
+        {"type": "error", "message": "Reconnecting… 1/5 " + secret},
+        {"type": "error", "message": "Idle timeout waiting for SSE " + secret},
+        {"type": "error", "message": secret},
+    ]
+    c.cli.options = {"timed_out": True}
+    c.cli.code = -9
+    with pytest.raises(BackendError) as caught:
+        c.run(allow_timeout_retries=True)
+    message = str(caught.value)
+    assert "invocation timeout" in message and "token usage is unknown" in message
+    assert "capture" not in message and "cancelled" not in message
+    row, = c.budget.summary()
+    failure = c.store.json(row["result_ref"])
+    assert failure["error"] == message and row["tokens"] is None
+    assert not any(failure[key] for key in ("retryable", "timeout", "usage_known"))
+    folder, = (c.store.root / "model-ledger/claims").iterdir()
+    dispatch = json.loads((folder / "dispatch.json").read_text())
+    diagnostics = dispatch["cli_diagnostics"]
+    assert dispatch["timed_out"] and dispatch["returncode"] == 125
+    assert diagnostics["original_process"]["code"] == -9 and "paper_timeout" not in diagnostics
+    assert diagnostics["timeout_error_counts"] == {
+        "reconnect": 1, "idle_timeout": 1, "stream_ended": 0, "unknown": 1,
+    }
+    assert secret not in message + json.dumps(dispatch) + (folder / "response.json").read_text()
+    with pytest.raises(IntegrityError):
+        c.run(allow_timeout_retries=True)
+    assert len(c.cli.calls) == 1
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_usage_limit_is_distinct_from_local_capture_and_known_cost(campaign, completed):
+    c = campaign
+    c.cli.events = [{"type": "error", "code": "insufficient_quota", "message": "private-quota"}]
+    if completed:
+        c.cli.events.append(COMPLETED)
+    with pytest.raises(BackendError) as caught:
+        c.run(allow_timeout_retries=True)
+    message = str(caught.value)
+    assert "rate_or_usage_limit" in message and "rate or usage limit" in message
+    assert ("token usage is unknown" in message) is not completed
+    assert ("failed event" in message) is completed
+    assert "capture" not in message and "private-quota" not in message
+    row, = c.budget.summary()
+    assert row["tokens"] == (12 if completed else None)
+    assert not c.store.json(row["result_ref"])["retryable"]
+    assert len(c.cli.calls) == 1
+
+
 @pytest.mark.parametrize("limit", ["max_calls", "token_stop_threshold"])
 def test_failed_cli_count_and_tokens_constrain_retry(campaign, limit):
     c = campaign
@@ -189,6 +242,26 @@ def test_timeout_or_truncation_prevents_retry(campaign, option):
     with pytest.raises(BackendError):
         c.run()
     assert len(c.cli.calls) == 1
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_actual_relay_overflow_is_visible_even_with_missing_usage(campaign, completed):
+    from scientisttwo.studies.media_relay import OUTPUT_LIMIT
+
+    c = campaign
+    c.cli.failed_output = "x" * (OUTPUT_LIMIT + 1)
+    c.cli.events = [COMPLETED] if completed else [{"type": "turn.started"}]
+    with pytest.raises(BackendError) as caught:
+        c.run(allow_timeout_retries=True)
+    assert "relay byte limit" in str(caught.value)
+    assert ("token usage is unknown" in str(caught.value)) is not completed
+    row, = c.budget.summary()
+    assert row["tokens"] == (12 if completed else None)
+    assert len(c.cli.calls) == 1 and not c.store.json(row["result_ref"])["retryable"]
+    folder, = (c.store.root / "model-ledger/claims").iterdir()
+    receipt = json.loads((folder / "dispatch.json").read_text())
+    assert receipt["cli_diagnostics"]["structured_response_overflow"] is True
+    assert json.loads((folder / "response.json").read_text())["response"] is None
 
 
 @pytest.mark.parametrize("output", ["{", '{"unexpected":1}', '{"answer":1}'])

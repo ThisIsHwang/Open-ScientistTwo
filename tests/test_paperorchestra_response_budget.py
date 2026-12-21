@@ -12,7 +12,7 @@ from scientisttwo.integrations.paperorchestra import controller_writer as bridge
 from scientisttwo.integrations.paperorchestra.runtime import ModelRequest
 from scientisttwo.live.output_contracts import AgentOutputError
 from scientisttwo.models import AgentResult
-from scientisttwo.research.policy import ResearchPolicy
+from scientisttwo.research.policy import PAPER_PROFILE, ResearchPolicy
 from scientisttwo.store import IntegrityError, canonical, digest
 
 import test_paperorchestra_controller_writer as writer_tests
@@ -38,7 +38,7 @@ def scripted_output(controller, text):
     def invoke(role, inputs, schema):
         calls.append({"role": role, "inputs": deepcopy(inputs), "schema": schema.model_json_schema()})
         return AgentResult(payload={"output": text}, backend=controller.backend.name,
-                           model=controller.config.model, synthetic=True,
+                           model=controller.config.model, synthetic=controller.backend.synthetic,
                            usage={"input_tokens": 0, "output_tokens": 0})
 
     controller.backend.invoke = invoke
@@ -56,6 +56,63 @@ def test_none_preserves_prior_response_schema_and_prompt(context):
     assert "response_size_policy" not in calls[0]["inputs"]
     assert not controller.store.get("paperorchestra-response-policy/bounded/upstream/0001")
     assert ResearchPolicy().paperorchestra_max_response_chars is None
+
+
+@pytest.mark.parametrize(("paper", "synthetic", "role", "kind"), [
+    (True, False, "outline", "json"),
+    (True, True, "outline", "json"),
+    (False, False, "outline", "json"),
+    (True, False, "literature_review", "latex"),
+    (True, False, "section_writing", "latex"),
+    (True, False, "content_refinement", "json_latex"),
+    (True, False, "peer_review", "json"),
+])
+def test_compact_outline_changes_only_live_paper_response_guidance(context, paper, synthetic, role, kind):
+    from scientisttwo.research.controller import PROMPTS
+
+    controller, ledger, _ = context
+    if paper:
+        controller.config.workflow.profile = PAPER_PROFILE
+        controller.config.workflow.paper = SimpleNamespace(model_dump=lambda: {"reported_value": 0.6})
+        controller.store.set("paper/current_attribution", controller.store.put_json({"candidate_id": "C"}))
+    # Exercise the non-synthetic transport branch using only the in-memory stub.
+    controller.backend.synthetic = synthetic
+    output = json.dumps({"detail": "x" * 8000})
+    calls = scripted_output(controller, output)
+    original = request(controller, role, kind)
+    writer = transport(context)
+    assert writer(original).raw_text == output  # The length target is advisory.
+    stored = controller.store.json(controller.store.get("request/bounded/upstream/0001"))
+    inputs = stored["inputs"]
+    assert inputs == calls[0]["inputs"]
+    assert stored["role"] == calls[0]["role"] == "paperorchestra_model"
+    assert stored["schema"] == bridge.PaperOrchestraResponse.model_json_schema()
+    assert inputs["prompt"] == original.prompt and inputs["response_kind"] == kind
+    assert inputs["evidence_inventory"] == bridge.authoritative_evidence_inventory(ledger)
+    if role == "outline":
+        assert inputs["instruction"] == bridge.EVIDENCE_AUTHORITY_INSTRUCTION + " " + PROMPTS[stored["role"]]
+    # Freeze the exact decoded strings used by the controlled live comparison,
+    # including the spaces surrounding the original response instruction.
+    response = inputs["response_instruction"]
+    if paper and not synthetic and role == "outline":
+        assert digest(response.encode()) == "a4564127c42f367eae43fc57299ad12d64a57eda5ac4fd90ed559b77612445c6"
+        assert "5,000 to 7,500" in response
+        assert inputs["paper_contract"]["attribution"] == {"candidate_id": "C"}
+        assert transport(context)(original).raw_text == output and len(calls) == 1
+    else:
+        assert digest(response.encode()) == "801f598d096d1165b8d9a85f541ac45cb30137fd92c3ed9ce3c5575b05a21945"
+
+
+def test_live_paper_outline_requires_json_before_dispatch(context):
+    controller, _, _ = context
+    controller.config.workflow.profile = PAPER_PROFILE
+    controller.config.workflow.paper = SimpleNamespace(model_dump=dict)
+    controller.store.set("paper/current_attribution", controller.store.put_json({}))
+    controller.backend.synthetic = False
+    calls = scripted_output(controller, "unused")
+    with pytest.raises(IntegrityError, match="outline must request JSON"):
+        transport(context)(request(controller, kind="text"))
+    assert not calls and not controller.budget.summary()
 
 
 @pytest.mark.parametrize("cap", [0, -1, 250001, True, "10000"])
