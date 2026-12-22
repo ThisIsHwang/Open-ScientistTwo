@@ -178,3 +178,44 @@ def test_corrupt_experiment_result_is_not_reused_or_rerun(ledger, changes):
     with pytest.raises(IntegrityError):
         ledger.experiment("b", ledger.backend, "print(1)", {})
     assert ledger.backend.calls == ["experiment"]
+
+
+@pytest.mark.parametrize("message,elapsed,eligible", [
+    ("Codex invocation timed out. Response discarded.", 20.1, True),
+    ("Codex invocation timed out. Response discarded.", 10, False),
+    ("Codex invocation timeout. Response discarded.", 20.1, False),
+    ("Codex invocation timed out. CLI diagnostic categories auth. Response discarded.", 20.1, False),
+])
+def test_operator_confirmation_preserves_failed_record_and_retry_budget(ledger, message, elapsed, eligible):
+    from scientisttwo.revision.ledger import confirm_timeout
+
+    store = ledger.store
+    store.set("revision/input", store.put_json({"project": {"config": vars(ledger.config)}}))
+    key = "model/old/0"
+    # The earlier engine did not record effort for max-effort calls.
+    request = dict(model="fixture", role="paper_meta", inputs={}, schema=MetaVerdict.model_json_schema())
+    ledger.budget.reserve(key, "model", request)
+    store.set("request/" + key, store.put_json(request))
+    ledger.budget.finish(key, "failed", dict(retry=False, usage=None, reason_sha256=digest(message.encode())), elapsed)
+    before, = verify_operations(store)
+    deadline = store.get("live_deadline")
+    with pytest.raises(BackendError):
+        ledger.ask("old", "paper_meta", {}, MetaVerdict)
+    with pytest.raises(IntegrityError):
+        confirm_timeout(store, key + "1")
+    if not eligible:
+        with pytest.raises(IntegrityError):
+            confirm_timeout(store, key)
+        assert not ledger.backend.calls
+        return
+    confirm_timeout(store, key)
+    recovered = Ledger(store, ledger.config, ledger.backend)
+    with pytest.raises(IntegrityError, match="changed"):
+        recovered.ask("old", "paper_meta", {"changed": 1}, MetaVerdict)
+    result = recovered.ask("old", "paper_meta", {}, MetaVerdict)
+    assert Ledger(store, ledger.config, ledger.backend).ask("old", "paper_meta", {}, MetaVerdict) == result
+    first, second = verify_operations(store)
+    assert first == before and second["key"] == "model/old/1" and second["status"] == "success"
+    assert store.get("live_deadline") == deadline and ledger.backend.calls == ["paper_meta"]
+    with pytest.raises(IntegrityError):
+        confirm_timeout(store, key)

@@ -132,6 +132,38 @@ def _recorded(store, row, ref, config, *, legacy=False):
     return request, result
 
 
+def terminated_timeout(row, result, config):
+    """A discarded direct Codex timeout. The operator must still confirm local termination."""
+    return (row["kind"] == "model" and row["status"] == "failed"
+            and row["key"].split("/")[-1] in ("0", "1", "2")
+            and row["seconds"] >= config.get("model_seconds", math.inf)
+            and result == dict(retry=False, usage=None, reason_sha256=digest(
+                b"Codex invocation timed out. Response discarded.")))
+
+
+def retry_allowed(store, row, result, config):
+    if result["retry"]:
+        return True
+    if not terminated_timeout(row, result, config):
+        return False
+    decision = store.cached("revision/confirmed-timeout/" + row["key"], row)
+    if decision is None:
+        return False
+    if decision != {"local_termination_confirmed": True}:
+        raise IntegrityError("Invalid timeout confirmation")
+    return True
+
+
+def confirm_timeout(store, operation):
+    """While holding the campaign lock, bind an explicit confirmation to one failed call."""
+    rows = verify_operations(store)
+    config = store.json(store.get("revision/input"))["project"]["config"]
+    if (not rows or rows[-1]["key"] != operation
+            or not terminated_timeout(rows[-1], store.json(rows[-1]["result_ref"]), config)):
+        raise IntegrityError("Expected the most recent terminated model timeout with attempts remaining")
+    store.cache("revision/confirmed-timeout/" + operation, rows[-1], {"local_termination_confirmed": True})
+
+
 def verify_operations(store):
     """Inspect completed reservations without creating a budget, deadline or operation."""
     try:
@@ -167,7 +199,7 @@ def verify_operations(store):
                 signature = digest(canonical(normalized))
                 if (attempt != str(expected) or expected >= 4 or prior not in (None, signature)):
                     raise IntegrityError("Inconsistent revision model attempts: " + key)
-                retry = row["status"] != "failed" or result["retry"]
+                retry = row["status"] != "failed" or retry_allowed(store, row, result, config)
                 attempts[prefix] = (expected + 1 if retry else 4, signature)
         return rows
     except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError, sqlite3.Error) as exc:
@@ -199,6 +231,9 @@ class Ledger:
                 saved = dict(saved, reasoning_effort="max")
             if row["kind"] != kind or canonical(saved) != canonical(request):
                 raise IntegrityError("Recorded request changed on resume: " + operation)
+            if row["status"] == "failed" and kind == "model":
+                if not retry_allowed(self.store, dict(row), result, vars(self.config)):
+                    raise BackendError("Blocked Codex dispatch: " + operation)
             return row["status"], result
         if ref is not missing:
             raise IntegrityError("Unknown completion for a request without a reservation: " + operation)
@@ -236,9 +271,7 @@ class Ledger:
             if previous:
                 status, payload = previous
                 if status == "failed":
-                    if payload["retry"]:
-                        continue
-                    raise BackendError("Blocked Codex dispatch: " + operation)
+                    continue
                 result = AgentResult.model_validate(payload)
             else:
                 self.status("model", operation=operation, role=role, model=model, effort=effort)

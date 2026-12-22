@@ -130,3 +130,19 @@ Recovery reuses the same assessment and experiment protocol. It does not
 change search providers, rating thresholds, scientific criteria or the
 number of rebuttal rounds in the original discovery workflow. A completed
 threshold check and a meta-review decision remain separate observations.
+
+### Recover a terminated local Codex timeout
+
+If status reports `confirm_local_termination`, inspect the original timeout
+and verify that the local Codex process and its process group have exited.
+Only then append `--retry-terminated-timeout OPERATION` to the resume command,
+using the exact operation printed by status. This explicitly acknowledges
+that the discarded invocation may have consumed credits. Its usage remains
+unknown. The confirmation is bound to the original failed receipt under the
+campaign lock. The next invocation consumes an ordinary attempt and call,
+with the original deadline and request. Another timeout needs its own check.
+
+This option is restricted to a recorded, unqualified timeout at the full
+configured call duration with attempts remaining. It cannot resolve a running
+claim, a missing receipt, authentication errors, usage limits or a changed
+request. Never use it when termination is uncertain.

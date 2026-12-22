@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ..integrations.paperorchestra.cli import readonly_campaign
 from ..store import IntegrityError
-from .ledger import verify_operations
+from .ledger import retry_allowed, terminated_timeout, verify_operations
 from .workflow import sources
 
 
@@ -66,8 +66,14 @@ def inspect_run(inputs, output):
                 or tokens >= inputs.config.token_stop_threshold):
             state, action = "budget_reached", "inspect_budget"
         if rows and rows[-1]["kind"] == "model" and rows[-1]["status"] == "failed":
-            if not store.json(rows[-1]["result_ref"])["retry"] or rows[-1]["key"].endswith("/3"):
+            last = rows[-1]
+            result = store.json(last["result_ref"])
+            config = inputs.identity["config"]
+            if state != "budget_reached" and (last["key"].endswith("/3")
+                    or not retry_allowed(store, last, result, config)):
                 state, action = "blocked", "inspect_failed_call"
+                if terminated_timeout(last, result, config):
+                    action = "confirm_local_termination"
         verdicts = store.db.execute(
             "SELECT value FROM metadata WHERE key GLOB 'round-*/verdict'").fetchall()
         # This is a progress hint. Only the workflow can replay and validate the verdict.
@@ -76,4 +82,5 @@ def inspect_run(inputs, output):
         return dict(state=state, action=action, source_changed=changed, deadline=deadline,
                     verdicts=len(verdicts),
                     operations=counts, failed_operations=len(failed), observed_tokens=tokens,
-                    unknown_usage=sum(r["kind"] == "model" for r in failed))
+                    unknown_usage=sum(r["kind"] == "model" for r in failed),
+                    **({"operation": rows[-1]["key"]} if action == "confirm_local_termination" else {}))

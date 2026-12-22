@@ -117,3 +117,34 @@ def test_resume_requires_explicit_review_of_source_change_and_keeps_original_clo
     result = invoke("resume", *flags, "--resume-with-fix")
     assert result.exit_code == 0, result.output
     assert checks == ["openalex_s2", "quota", "worker", "resumed"]
+
+
+def test_retry_requires_exact_timeout_and_local_confirmation(inspect, project, monkeypatch):
+    from scientisttwo.research.paper import MetaVerdict
+    from scientisttwo.store import digest
+
+    output, invoke = inspect
+    key = "model/test/0"
+    with locked_store(output) as store:
+        workflow.bind(store, project, False)
+        ledger = Ledger(store, project.config, SimpleNamespace(synthetic=True))
+        request = dict(model=project.config.model, role="paper_meta", inputs={}, schema=MetaVerdict.model_json_schema())
+        ledger.budget.reserve(key, "model", request)
+        store.set("request/" + key, store.put_json(request))
+        ledger.budget.finish(key, "failed", dict(retry=False, usage=None, reason_sha256=digest(
+            b"Codex invocation timed out. Response discarded.")), project.config.model_seconds)
+    report = json.loads(invoke().stdout)
+    assert report["operation"] == key and report["action"] == "confirm_local_termination"
+    flags = ["--allow-live", "--allow-experiments", "--allow-literature-network"]
+    assert invoke("resume", *flags).exit_code == 2
+    assert invoke("resume", *flags, "--retry-terminated-timeout", "other").exit_code == 2
+    monkeypatch.setattr(cli, "run_process", lambda *_: SimpleNamespace(code=0, stdout="ChatGPT", stderr=""))
+    monkeypatch.setattr(cli, "require_search_credentials", lambda *_: None)
+    monkeypatch.setattr(cli, "check_allowance", lambda: None)
+    monkeypatch.setattr(cli, "Worker", lambda _: SimpleNamespace(check=lambda: None))
+    monkeypatch.setattr(cli, "CodexBackend", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(cli, "run", lambda *a, **kw: None)
+    result = invoke("resume", *flags, "--retry-terminated-timeout", key)
+    assert result.exit_code == 0, result.output
+    report = json.loads(invoke().stdout)
+    assert report["action"] == "resume" and report["failed_operations"] == report["unknown_usage"] == 1

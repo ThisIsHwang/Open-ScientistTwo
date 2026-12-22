@@ -11,11 +11,11 @@ from ..research.literature import require_search_credentials
 from ..research.live_pilot_cli import locked_store
 from ..research.writer_models import CODEX_WRITER_EFFORT, CODEX_WRITER_MODEL
 from ..store import IntegrityError, canonical, digest
-from .ledger import check_allowance
+from .ledger import check_allowance, confirm_timeout
 from .project import Inputs
 from .recovery import inspect_run
 from .sandbox import Worker
-from .workflow import run
+from .workflow import bind, run
 
 app = typer.Typer(no_args_is_help=True, help="Review, run supplementary experiments and revise a TeX project.")
 
@@ -49,11 +49,14 @@ def status(manifest: Path, output: Path):
 
 @app.command()
 def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experiments: bool = False,
-           allow_literature_network: bool = False, resume_with_fix: bool = False):
+           allow_literature_network: bool = False, resume_with_fix: bool = False,
+           retry_terminated_timeout: str | None = typer.Option(
+               None, help="Confirm the named timed-out local Codex process group is gone and retry once.")):
     """Continue an existing revision. Never start a campaign in a new directory."""
     if not (output / "campaign.sqlite").is_file():
         raise typer.BadParameter("An existing revision output directory is required")
-    until_accept(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix)
+    _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
+           retry_terminated_timeout)
 
 
 @app.command("until-accept")
@@ -61,6 +64,11 @@ def until_accept(manifest: Path, output: Path, allow_live: bool = False,
                  allow_experiments: bool = False, allow_literature_network: bool = False,
                  resume_with_fix: bool = False):
     """Start or resume until ScholarPeer >= 8/10 or a budget or evidence gate stops the run."""
+    _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix, None)
+
+
+def _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
+           retry_terminated_timeout):
     if not (allow_live and allow_experiments and allow_literature_network):
         raise typer.BadParameter("Requires --allow-live --allow-experiments --allow-literature-network")
     inputs = Inputs(manifest)
@@ -74,6 +82,11 @@ def until_accept(manifest: Path, output: Path, allow_live: bool = False,
             raise typer.BadParameter("This campaign is already running")
         if report["source_changed"] and not resume_with_fix:
             raise typer.BadParameter("Source changed. Review the fix before using --resume-with-fix.")
+        if retry_terminated_timeout is not None and (
+                report["action"] != "confirm_local_termination" or report.get("operation") != retry_terminated_timeout):
+            raise typer.BadParameter("Specify the exact eligible model timeout from revision status")
+        if report["state"] == "blocked" and retry_terminated_timeout is None:
+            raise typer.BadParameter("Blocked revision. Inspect revision status before continuing")
     login = run_process(["codex", "login", "status"], 30)
     if login.code or "ChatGPT" not in login.stdout + login.stderr:
         raise typer.BadParameter("Use a local Codex CLI session signed in via ChatGPT")
@@ -83,5 +96,8 @@ def until_accept(manifest: Path, output: Path, allow_live: bool = False,
     worker = Worker(inputs)
     worker.check()
     with locked_store(output) as store:
+        if retry_terminated_timeout is not None:
+            bind(store, inputs, resume_with_fix)
+            confirm_timeout(store, retry_terminated_timeout)
         backend = CodexBackend(store.root, inputs.config.model, allow_live=True, route_writing=True)
         run(store, inputs, backend, worker, resume_with_fix=resume_with_fix)
