@@ -712,16 +712,27 @@ class ResearchStages(PaperStages, DiagnosticStages):
         return decision.action == "ChangeMethod"
 
     def research_supplementary_plans(self, key, best, inputs, seeds, metrics):
-        from .contracts import RepeatHandoff, SupplementaryDesigns, paper_supplementary_schema
+        from .contracts import (
+            RepeatHandoff, SupplementaryDesigns, TypedReviewerTasks, paper_supplementary_schema,
+        )
         from ..live.supplementary import (
             Concern, MultiFileSupplementaryPlan, PaperSupplementaryPlans, ReviewerExperiment,
             SupplementaryPlan, SupplementaryPlans, negotiate,
         )
         original = Candidate.model_validate(best["candidate"])
         concerns = [Concern.model_validate(c) for c in inputs["concerns"]]
-        design_type = paper_supplementary_schema(self.config.workflow) if self.paper_mode else SupplementaryDesigns
+        design_type = SupplementaryDesigns
         plans_type = PaperSupplementaryPlans if self.paper_mode else SupplementaryPlans
         if self.paper_mode:
+            # Rebuild previously sealed requests from their original contract.
+            # The controller still compares both complete request hashes on replay.
+            planner_key = key + "/plans"
+            if self.store.get("contract_repair_manifest_ref"):
+                from .contract_repair import repair_invocation_key
+                planner_key = repair_invocation_key(self.store, planner_key, "rebuttal_planner")
+            raw = self.store.get("raw_request/" + planner_key)
+            recorded = self.store.json(raw)["schema"] if raw else None
+            design_type = paper_supplementary_schema(self.config.workflow, recorded_schema=recorded)
             parent = self.parent_input(best)[3]
             editable = {item["path"] for item in parent["files"]}
             inputs["instruction"] = (
@@ -752,6 +763,18 @@ class ResearchStages(PaperStages, DiagnosticStages):
                     " Choose the number of tasks needed for this review. Split large groups "
                     "across plans or dispositions to fit the per-item identifier and diagnostic "
                     "limits. Reusing the same matched run does not add independent repetitions."
+                )
+            if design_type is TypedReviewerTasks:
+                inputs["action_contract"]["metric_diagnostic_example"] = {
+                    "kind": "metric", "metric": metrics[0],
+                }
+                inputs["instruction"] += (
+                    " For kind=metric return only kind and metric, using one exact name from "
+                    "action_contract.metrics. Omit detail and parameters for metrics. "
+                    "Put rationale in the plan's purpose. "
+                    "Specify additional analyses as separate supported diagnostics. If the "
+                    "request cannot be fulfilled, explain it in unaddressed_concerns without "
+                    "substituting a simpler measurement."
                 )
 
         def compile_plan(plan):

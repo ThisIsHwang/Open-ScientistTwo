@@ -672,7 +672,7 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
     ):
         raise IntegrityError("Rebuttal plan differs from the peer review")
     record = store.json(store.get("supplementary/" + key))
-    schema = paper_supplementary_schema(workflow)
+    schema = paper_supplementary_schema(workflow, recorded_schema=request["schema"])
     # Early v2 campaigns also used the three-task schema. Replay the exact
     # contract in the hash-bound request, never a relaxed replacement.
     if request["schema"] == PaperSupplementaryDesigns.model_json_schema():
@@ -687,7 +687,7 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
     )
     contract = request["inputs"]["action_contract"]
     incumbent = request["inputs"]["incumbent"]
-    if schema is ReviewerTasks and (
+    if issubclass(schema, ReviewerTasks) and (
         contract["execution_kinds"] != ["repeat", "paired_control", "reviewer_experiment"]
         or contract["fresh_seeds"] != store.get("supplementary-seeds/" + key)
         or incumbent != store.cached("live-trial/" + incumbent["id"], {"key": incumbent["id"]})
@@ -768,7 +768,7 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
                 or source["command"] != parent["command"]
             ):
                 raise IntegrityError("Rebuttal coder differs from the approved reviewer task")
-            if failure and (schema is not ReviewerTasks
+            if failure and (not issubclass(schema, ReviewerTasks)
                             or rebuttal_rejection(store, code_key, corrections) != failure
                             or plan.candidate.model_dump() != incumbent["candidate"]):
                 raise IntegrityError("Rebuttal coding failure lacks a committed rejection")
