@@ -7,8 +7,10 @@ from pydantic import Field
 from ..models import Record
 from ..store import IntegrityError, canonical, digest
 from .dispatch import DiscardedProgram
+from .extension import ArchiveTransition, activate
 from .fit import fit, overflow
 from .ledger import publish
+from .numeric import NumericalMismatch, verify_draft
 from .project import public_text
 
 
@@ -125,6 +127,8 @@ def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, his
                   author_requirements=inputs.config.author_guidelines,
                   available_materials=inputs.catalog, previous_experiments=history,
                   all_paths=sorted(inputs.files))
+    if hasattr(inputs, "supplement"):
+        common["additional_materials"] = inputs.supplement
     plan = ask(key + "/plan", "rebuttal_planner", dict(
         **common, instruction=(
             "Design one to three new, decisive, feasible offline supplementary experiments addressing "
@@ -171,6 +175,15 @@ def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, his
                     ))
                 try:
                     source = ask(name + "/code", "rebuttal_coder", request, Program)
+                except ArchiveTransition:
+                    inputs, worker = activate(inputs, worker, ledger.extension)
+                    common.update(available_materials=inputs.catalog, all_paths=sorted(inputs.files),
+                                  additional_materials=inputs.supplement)
+                    files = ["SUPPLEMENT.md", *files]
+                    failure = dict(failure, archive_update=(
+                        "Read /src/SUPPLEMENT.md. Recheck earlier missing-data assumptions with the "
+                        "added files. Keep the original task and report provenance and any limitations."))
+                    continue
                 except DiscardedProgram:
                     use_edits = True
                     continue
@@ -192,7 +205,9 @@ def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, his
                     "supplied sources. Reject leakage, fabricated comparisons, implementation mistakes or "
                     "unjustified inferences. Negative or inconclusive results are valid. Request repairs only "
                     "for substantive defects. Explain the evidentiary limits.",
-                    task=task.model_dump(), files=inputs.excerpts(files), **failure), Judgment)
+                    task=task.model_dump(), files=inputs.excerpts(files),
+                    **({"additional_materials": inputs.supplement} if hasattr(inputs, "supplement") else {}),
+                    **failure), Judgment)
                 publish(folder / f"{stem.name}-check.json", canonical(verdict))
                 failure["critique"] = verdict.explanation
                 if verdict.valid:
@@ -213,8 +228,12 @@ def revise(ledger, inputs, worker, folder, key, tex, review, meta, evidence, lim
     feedback = {}
     cfg = inputs.config
     change = ""
+    if hasattr(inputs, "supplement"):
+        change = (" The experiment archive was expanded after the original plan. Verify availability "
+                  "claims against this inventory and the executed results. Do not report unperformed "
+                  "analyses. Archive description: " + inputs.supplement)
     if any(e["id"].startswith(key + "/method/") for e in evidence):
-        change = (
+        change += (
             " The method changed after meta-review. Redraft affected portions of the abstract, "
             "motivation, method, evaluation, tables, limitations and conclusions consistently. "
             "Distinguish the incumbent from the revised hypothesis and implementation. Explain the "
@@ -262,14 +281,22 @@ def revise(ledger, inputs, worker, folder, key, tex, review, meta, evidence, lim
             continue
         if error_path.exists():
             raise IntegrityError("Accepted edit conflicts with an earlier rejection")
+        try:
+            verify_draft(ledger, inputs, worker, folder, key, attempt, tex, candidate, pdf, evidence)
+        except NumericalMismatch as exc:
+            feedback = dict(edits=revision.model_dump(), problem=str(exc))
+            publish(error_path, canonical(ledger.store.cache(error_key, binding, feedback)))
+            continue
         return candidate, pdf
     if cfg.pages and overflow(feedback["problem"], cfg.pages):
         # Recover the last complete draft from the immutable edit receipt.
         # All previous scientific decisions and the page gate stay in force.
         draft = apply_edits(tex, revision, evidence)
         cfg.job(draft)
-        return fit(ledger, worker, folder, key, draft, tex, cfg, feedback["problem"], evidence,
-                   compile_once, visible)
+        fitted, pdf = fit(ledger, worker, folder, key, draft, tex, cfg, feedback["problem"], evidence,
+                          compile_once, visible)
+        verify_draft(ledger, inputs, worker, folder, key, "fit", tex, fitted, pdf, evidence)
+        return fitted, pdf
     raise RuntimeError("Manuscript corrections exhausted. No new review dispatched.")
 
 

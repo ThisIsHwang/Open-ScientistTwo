@@ -13,7 +13,9 @@ from ..research.scholarpeer.search import ScholarSearch
 from ..research.scholarpeer.workflow import CALLS, run_review
 from ..store import IntegrityError, canonical, digest, file_digest
 from .paths import method_name, result_name, verify_resolution
-from .ledger import Ledger, guarded_transport, publish, write
+from .ledger import Ledger, guarded_transport, publish, write, verify_operations
+from .extension import activate, verify_extension
+from .numeric import POLICY
 from .refinement import refine_method
 from .stages import compile_once, experiment_cycle, revise, visible
 
@@ -70,6 +72,12 @@ def bind(store, inputs, resume_with_fix):
         store.set("revision/schedule", schedule)
     if store.json(schedule)["policy"] != SCHEDULE:
         raise IntegrityError("Revision schedule changed")
+    if not store.get(POLICY):
+        if versions and "revision/numeric.py" in store.json(versions[-1]):
+            raise IntegrityError("Missing numerical verification policy")
+        historical = [r["key"].split("/")[0] for r in store.db.execute(
+            "SELECT key FROM metadata WHERE key GLOB 'round-???/revision' ORDER BY key")]
+        store.set(POLICY, store.put_json(dict(historical=historical)))
     if changed:
         store.set("revision/versions", versions + [store.put_json(files)])
     return store.json(schedule)
@@ -165,6 +173,7 @@ def run(store, inputs, backend, worker, *, resume_with_fix=False):
     schedule = bind(store, inputs, resume_with_fix)
     verify_resolution(store, inputs)
     ledger = Ledger(store, inputs.config, backend)
+    ledger.extension = verify_extension(store, inputs, verify_operations(store))
     ledger.replay = bool(store.get("revision/" + result_name(store)))
     history = []
     scores = []
@@ -236,6 +245,8 @@ def run(store, inputs, backend, worker, *, resume_with_fix=False):
         else:
             with offline(ledger) if saved else nullcontext():
                 evidence, limits = experiment_cycle(ledger, *args)
+            if ledger.extension and ledger.extension["round"] == key:
+                inputs, worker = activate(inputs, worker, ledger.extension)
             peer += 1
         with offline(ledger) if saved else nullcontext():
             new_tex, new_pdf = revise(ledger, inputs, worker, folder, key, tex, record["review"],

@@ -288,3 +288,56 @@ of the verified parent. The original parent is executed unchanged in the
 comparison. The new implementation must still pass full-set replication,
 a strict gain, controls and independent attribution checks. This option
 does not apply to an initial method with no verified implementation.
+
+### Check results after editing
+
+Before the next ScholarPeer review, the revision controller checks the
+compiled candidate, including the output of page fitting. A separate
+numerical auditor receives changed numerical lines, the candidate TeX and
+validated measurements. It links reported values to evidence IDs and JSON
+pointers, explains contextual numbers and flags discrepancies. The controller
+checks literal coverage including duplicates, finite numeric types, signs,
+unit conversions and rounding to within half a displayed unit. The report
+`numbers-<attempt>.json` binds the parent and candidate, PDF, archive and
+evidence hashes. Historical revisions sealed before this upgrade retain their
+original receipts. They are not retroactively certified.
+
+This is a consistency check within manuscript enhancement under
+[ScientistTwo §3.5](https://arxiv.org/html/2609.19644v1#S3.SS5).
+A mismatch consumes the existing edit attempt and supplies feedback.
+Exhaustion or failure of a final fitted draft stops before scoring. No
+additional votes, acceptance rules, rebuttal rounds or budget are granted.
+Selecting the right measurement and distinguishing background from new
+results still require judgment. The check does not extract raster figures,
+reproduce data collection or prove the validity of an experiment.
+
+For deterministic project checks, include a reviewed `verify_revision.py`
+at the root of the frozen materials. This reserved file runs as experimental
+code in the same isolated, offline worker on each compiled candidate.
+Define `verify(tex, measured)`, where measured maps evidence IDs to outputs.
+Return a JSON object with nonempty `results` and a nonempty `checks` map.
+All check values must be exactly true. Report actionable discrepancies in
+results on failure. On success the auditor may also reference these results
+as `project-protocol`. Use this hook to recompute named table cells,
+subgroup ranges or annotations from data, including unchanged rows.
+The worker output cap and ordinary experiment and model budgets apply.
+
+### Attach missing records to a discarded supplementary program
+
+After confirming the local process group has terminated, use
+`revision resume` with `--resume-with-fix --extend-after-discard FILE`
+and the usual live opt-ins. This one-time transition requires a discarded
+status-1 network-only Codex exit, no event error codes, the exact latest
+failed supplementary coder operation and a remaining program slot. Use
+the redacted two-field receipt described above. It never resolves an
+unknown completion, modifies an old result, or resets an attempt counter.
+
+Keep the original manifest and materials. Beside `materials/`, prepare
+`extended-materials/` with every original file byte-identical, additional
+shareable data and a new UTF-8 `SUPPLEMENT.md` (at most 12,000 bytes)
+describing provenance, coverage and limitations. Include no credentials.
+The ledger binds the expanded inventory and original operation prefix.
+Earlier calls replay against their original requests. The next program
+slot and subsequent experiments use the expanded read-only archive at
+`/src`. The scientific task, existing review and schedule stay fixed.
+Preserve both trees for subsequent resumes. Further changes fail closed.

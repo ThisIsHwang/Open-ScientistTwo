@@ -20,6 +20,7 @@ from ..research.literature import public_transport
 from ..research.writer_models import codex_effort, codex_model
 from ..store import IntegrityError, canonical, digest
 from .dispatch import DiscardedProgram, confirmed_limit, high_start, is_discarded
+from .extension import ArchiveTransition
 
 
 def write(path, content):
@@ -283,6 +284,7 @@ class Ledger:
             self.backend = copy(self.backend)
             self.backend.effort_for_request = lambda role, inputs: "high"
         self.replay = False
+        self.extension = None
         self.budget = Budget(store, config)
 
     def _claim(self, operation, kind, request):
@@ -302,6 +304,8 @@ class Ledger:
             if row["kind"] != kind or canonical(saved) != canonical(request):
                 raise IntegrityError("Recorded request changed on resume: " + operation)
             if row["status"] == "failed" and kind == "model":
+                if self.extension and operation == self.extension["operation"]:
+                    raise ArchiveTransition(operation)
                 if is_discarded(self.store, dict(row), saved, result, vars(self.config)):
                     raise DiscardedProgram(operation)
                 if not retry_allowed(self.store, dict(row), result, vars(self.config)):
@@ -385,6 +389,8 @@ class Ledger:
 
     def experiment(self, key, worker, code, task):
         request = dict(task=task, code=code, image=self.config.python_image)
+        if self.extension and hasattr(getattr(worker, "inputs", None), "supplement"):
+            request["materials"] = self.extension["materials"]
         operation = "experiment/" + key
         previous = self._claim(operation, "experiment", request)
         if previous:

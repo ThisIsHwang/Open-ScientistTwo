@@ -13,6 +13,7 @@ from ..research.writer_models import CODEX_WRITER_EFFORT, CODEX_WRITER_MODEL
 from ..store import IntegrityError, canonical, digest
 from .dispatch import confirm_discard, confirm_limit, confirm_network_discard, enable_high
 from .ledger import check_allowance, confirm_timeout, verify_operations
+from .extension import authorize_extension
 from .paths import authorize_resolution
 from .project import Inputs
 from .recovery import inspect_run
@@ -60,6 +61,8 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
            discard_network_rewrite: Path | None = typer.Option(
                None, help="Confirm termination with the final network failure receipt and use remaining edits."),
            resolve_annotated_paths: bool = typer.Option(False, "--resolve-annotated-paths"),
+           extend_after_discard: Path | None = typer.Option(
+               None, help="Confirm local termination with a network receipt and adopt extended-materials."),
            retry_after_limit: Path | None = typer.Option(
                None, help="After checking capacity, provide the exact redacted CLI limit receipt for one retry."),
            all_high: bool = typer.Option(False, "--all-high", help="Pin all future Codex roles to high reasoning.")):
@@ -68,7 +71,7 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
         raise typer.BadParameter("An existing revision output directory is required")
     _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite,
-           resolve_annotated_paths)
+           resolve_annotated_paths, extend_after_discard)
 
 
 @app.command("until-accept")
@@ -81,8 +84,9 @@ def until_accept(manifest: Path, output: Path, allow_live: bool = False,
 
 def _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite=None,
-           resolve_annotated_paths=False):
-    actions = [retry_after_limit, retry_terminated_timeout, discard_timed_out_rewrite, discard_network_rewrite]
+           resolve_annotated_paths=False, extend_after_discard=None):
+    actions = [retry_after_limit, retry_terminated_timeout, discard_timed_out_rewrite, discard_network_rewrite,
+               extend_after_discard]
     recovering = sum(a is not None for a in actions)
     if recovering + int(resolve_annotated_paths) > 1:
         raise typer.BadParameter("Specify one recovery action")
@@ -108,6 +112,8 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
             raise typer.BadParameter("Expected a stopped model call after a usage limit")
         if discard_network_rewrite is not None and report["action"] != "inspect_failed_call":
             raise typer.BadParameter("Expected a stopped model call after a network failure")
+        if extend_after_discard is not None and (not resume_with_fix or report["action"] != "inspect_failed_call"):
+            raise typer.BadParameter("Requires a discarded coder invocation and --resume-with-fix")
         if discard_timed_out_rewrite is not None and (
                 report["action"] != "confirm_discarded_rewrite" or report["operation"] != discard_timed_out_rewrite):
             raise typer.BadParameter("Specify the exact discarded rewrite operation")
@@ -133,6 +139,8 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
                 confirm_discard(store, rows, discard_timed_out_rewrite, inputs.identity["config"])
             if discard_network_rewrite is not None:
                 confirm_network_discard(store, rows, discard_network_rewrite)
+            if extend_after_discard is not None:
+                authorize_extension(store, inputs, rows, extend_after_discard)
             if all_high:
                 enable_high(store, rows)
         backend = CodexBackend(store.root, inputs.config.model, allow_live=True, route_writing=True)

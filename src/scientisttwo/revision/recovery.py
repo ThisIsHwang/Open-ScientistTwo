@@ -9,6 +9,7 @@ from ..store import IntegrityError, canonical
 from .paths import method_name, result_name, verify_resolution
 from .dispatch import discarded_rewrite, high_start, is_discarded
 from .ledger import retry_allowed, terminated_timeout, verify_operations
+from .extension import verify_extension
 from .workflow import SCHEDULE, sources
 
 
@@ -81,6 +82,7 @@ def inspect_run(inputs, output):
         if store.json(ref) != dict(protocol="existing-paper-v1", project=inputs.identity, threshold=8):
             raise IntegrityError("Project, protocol or budget changed on resume")
         rows = verify_operations(store)
+        extension = verify_extension(store, inputs, rows)
         _check_searches(store.root)
         versions = store.get("revision/versions", [])
         changed = bool(versions and store.json(versions[-1]) != sources())
@@ -101,7 +103,8 @@ def inspect_run(inputs, output):
             result = store.json(last["result_ref"])
             config = inputs.identity["config"]
             request = store.json(store.get("request/" + last["key"]))
-            discarded = is_discarded(store, last, request, result, config)
+            discarded = (extension and extension["operation"] == last["key"]) or is_discarded(
+                store, last, request, result, config)
             if state != "budget_reached" and not discarded and (last["key"].endswith("/3")
                     or not retry_allowed(store, last, result, config)):
                 state, action = "blocked", "inspect_failed_call"
