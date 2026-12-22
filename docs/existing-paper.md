@@ -94,3 +94,39 @@ requests cannot reuse existing completions. Use a separate run for a
 different project or scientific protocol. An exhausted budget, unavailable
 execution, repeated invalid revisions or an integrity failure stops the loop
 without declaring acceptance.
+
+### Inspect a stopped run
+
+Use the original manifest and output directory. The status command reads the
+local files and database without starting a model, container or search.
+It reports an active writer as `busy`. For a stopped run, it inspects
+the frozen inputs, request and result records, recorded attempts, source
+identity, elapsed budget and outstanding searches. The status report is a
+diagnostic. The workflow verifies each round again before advancing.
+
+```sh
+scientisttwo revision status project/project.json runs/revision
+scientisttwo revision resume project/project.json runs/revision \
+  --allow-live --allow-experiments --allow-literature-network
+```
+
+Use `resume` for an existing campaign. A misspelled output path fails before
+any dispatch. The same command with `--resume-with-fix` admits a reviewed
+implementation change. It still checks the original project and the exact
+inputs of recorded operations. Keep the original checkout available if
+the fix changes a recorded request.
+
+| Observation | Recovery |
+| --- | --- |
+| Another process holds the campaign lock | Wait for that process. Read its latest stage in `status.json`. |
+| The quota check fails before a search | Restore access or wait for the quota to reset, then resume. No search is charged to the request count until admission. A confirmed prior response leaves only the unused retries. |
+| A review finished before the meta-review | Replay the recorded review against its saved search results and continue the meta-review. |
+| A supplementary program failed or the critic rejected it | Reuse the execution record as feedback within the original attempt limit. Only verified results approved by the critic can support a revision. |
+| An edit was rejected or failed compilation | Replay its recorded feedback. Continue from the same parent manuscript with the remaining edit attempts. |
+| A request has no confirmed completion, or an artifact changed | Stop and inspect the original records. Do not erase claims, fabricate results, or change the budget to force a retry. |
+| The budget or attempt limit is exhausted | Retain the incomplete run and its scores. Resuming cannot grant extra attempts, extend the deadline, or promote a failed result. |
+
+Recovery reuses the same assessment and experiment protocol. It does not
+change search providers, rating thresholds, scientific criteria or the
+number of rebuttal rounds in the original discovery workflow. A completed
+threshold check and a meta-review decision remain separate observations.

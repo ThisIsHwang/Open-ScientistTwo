@@ -1,5 +1,6 @@
 """CLI for automatic revision of an existing paper."""
 import json
+import sqlite3
 from pathlib import Path
 
 import typer
@@ -9,9 +10,10 @@ from ..process import run_process
 from ..research.literature import require_search_credentials
 from ..research.live_pilot_cli import locked_store
 from ..research.writer_models import CODEX_WRITER_EFFORT, CODEX_WRITER_MODEL
-from ..store import canonical, digest
+from ..store import IntegrityError, canonical, digest
 from .ledger import check_allowance
 from .project import Inputs
+from .recovery import inspect_run
 from .sandbox import Worker
 from .workflow import run
 
@@ -32,6 +34,28 @@ def check(manifest: Path, check_containers: bool = False):
                                target=8, live_calls=0, containers=check_containers)))
 
 
+@app.command()
+def status(manifest: Path, output: Path):
+    """Inspect recovery state without starting containers, searches or model calls."""
+    try:
+        report = inspect_run(Inputs(manifest), output)
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, IntegrityError) as exc:
+        # Do not dump input excerpts, provider output or validation details.
+        reason = "unknown_completion" if str(exc).startswith(("Unknown completion", "Unresolved literature")) else "invalid_checkpoint"
+        typer.echo(json.dumps(dict(state="blocked", reason=reason, action="inspect_checkpoint")))
+        raise typer.Exit(2) from None
+    typer.echo(json.dumps(report))
+
+
+@app.command()
+def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experiments: bool = False,
+           allow_literature_network: bool = False, resume_with_fix: bool = False):
+    """Continue an existing revision. Never start a campaign in a new directory."""
+    if not (output / "campaign.sqlite").is_file():
+        raise typer.BadParameter("An existing revision output directory is required")
+    until_accept(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix)
+
+
 @app.command("until-accept")
 def until_accept(manifest: Path, output: Path, allow_live: bool = False,
                  allow_experiments: bool = False, allow_literature_network: bool = False,
@@ -44,6 +68,12 @@ def until_accept(manifest: Path, output: Path, allow_live: bool = False,
         raise typer.BadParameter("Place output outside the input directory")
     if output.exists() and any(output.iterdir()) and not (output / "campaign.sqlite").is_file():
         raise typer.BadParameter("Use an empty or previously initialized output directory")
+    if (output / "campaign.sqlite").exists():
+        report = inspect_run(inputs, output)
+        if report["state"] == "busy":
+            raise typer.BadParameter("This campaign is already running")
+        if report["source_changed"] and not resume_with_fix:
+            raise typer.BadParameter("Source changed. Review the fix before using --resume-with-fix.")
     login = run_process(["codex", "login", "status"], 30)
     if login.code or "ChatGPT" not in login.stdout + login.stderr:
         raise typer.BadParameter("Use a local Codex CLI session signed in via ChatGPT")

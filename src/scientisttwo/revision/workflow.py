@@ -1,4 +1,5 @@
 """Separate existing-paper entry point, with the original ScholarPeer schedule."""
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,6 +15,22 @@ from .ledger import Ledger, guarded_transport, publish, write
 from .stages import compile_once, experiment_cycle, revise, visible
 
 
+def sources():
+    files = implementation_identity()
+    files.update({"revision/" + p.name: file_digest(p) for p in Path(__file__).parent.glob("*.py")})
+    return files
+
+
+@contextmanager
+def offline(ledger):
+    previous = ledger.replay
+    ledger.replay = True
+    try:
+        yield
+    finally:
+        ledger.replay = previous
+
+
 def bind(store, inputs, resume_with_fix):
     identity = dict(protocol="existing-paper-v1", project=inputs.identity, threshold=8)
     if store.verify():
@@ -24,8 +41,7 @@ def bind(store, inputs, resume_with_fix):
         store.set("revision/input", store.put_json(identity))
     if store.json(store.get("revision/input")) != identity:
         raise IntegrityError("Project, protocol or budget changed on resume")
-    files = implementation_identity()
-    files.update({"revision/" + p.name: file_digest(p) for p in Path(__file__).parent.glob("*.py")})
+    files = sources()
     versions = store.get("revision/versions", [])
     if not versions or store.json(versions[-1]) != files:
         if versions and not resume_with_fix:
@@ -43,26 +59,34 @@ def review_submission(ledger, folder, key, tex, pdf):
         if validate_live_review_scale(review) or not 1 <= review.score <= 10:
             raise AgentOutputError("ScholarPeer requires a score out of 10")
 
-    with locked_store(folder / "search") as searches:
+    frozen = ledger.store.get(key + "/scholarpeer")
+    search_dir = folder / "search"
+    if search_dir.is_symlink() or (search_dir / "campaign.sqlite").is_symlink():
+        raise IntegrityError("Invalid search directory")
+    if ledger.replay and not frozen:
+        raise IntegrityError("Missing review trace")
+    if frozen and not (search_dir / "campaign.sqlite").is_file():
+        raise IntegrityError("Missing search checkpoint")
+    with locked_store(search_dir) as searches:
         if searches.verify():
             raise IntegrityError("Damaged search cache")
 
         def evaluate(replay):
             search = ScholarSearch(searches, job.cutoff_date, replay=replay, allow_network=not replay,
-                                   remaining=ledger.budget.remaining, provider=job.search_provider,
+                                   remaining=None if replay else ledger.budget.remaining, provider=job.search_provider,
                                    transport=guarded_transport if ledger.config.free_index_only else None,
                                    max_requests=200)
             return run_review(key, job, paper, tex, search, ledger.ask, validate, ref)[1]
 
-        trace = evaluate(False)
+        # A crash after review and before meta-review must not cause fresh
+        # search requests or a second opinion on an unchanged submission.
+        trace = ledger.store.json(frozen) if frozen else evaluate(False)
         count = len(ledger.budget.summary())
-        ledger.replay = True
-        try:
+        with offline(ledger):
             if evaluate(True) != trace or len(trace["calls"]) != CALLS or len(ledger.budget.summary()) != count:
                 raise IntegrityError("ScholarPeer review did not replay exactly")
-        finally:
-            ledger.replay = False
-    ledger.store.set(key + "/scholarpeer", ledger.store.put_json(trace))
+    if not frozen:
+        ledger.store.set(key + "/scholarpeer", ledger.store.put_json(trace))
     publish(folder / "scholarpeer.json", canonical(trace))
     verdict = ledger.ask(key + "/meta", "paper_meta", dict(
         instruction=PAPER_PROMPTS["paper_meta"], manuscript=dict(title=job.title, abstract=job.abstract,
@@ -78,7 +102,10 @@ def run(store, inputs, backend, worker, *, resume_with_fix=False):
     ledger = Ledger(store, inputs.config, backend)
     history = []
     scores = []
+    scores_path = store.root / "scores.json"
     tex = inputs.tex
+    if store.get("round-000/verdict") and not store.get("compiled/" + digest(tex.encode())):
+        raise IntegrityError("Missing original compile checkpoint")
     pdf = compile_once(ledger, worker, tex)
     index = 0
     while True:
@@ -97,6 +124,10 @@ def run(store, inputs, backend, worker, *, resume_with_fix=False):
         report_key = key + "/verdict"
         if store.get(report_key):
             record = store.json(store.get(report_key))
+            with offline(ledger):
+                expected = review_submission(ledger, folder, key, tex, pdf)
+            if canonical(record) != canonical(expected):
+                raise IntegrityError("Review or meta-review checkpoint changed")
         else:
             record = review_submission(ledger, folder, key, tex, pdf)
             store.set(report_key, store.put_json(record))
@@ -111,26 +142,30 @@ def run(store, inputs, backend, worker, *, resume_with_fix=False):
         publish(folder / "scholarpeer.json", canonical(trace))
         scores.append(dict(round=index, score=record["review"]["score"], meta=record["meta"]["decision"],
                            **record["binding"]))
-        write(store.root / "scores.json", scores)
+        # Reconstruct the prefix in memory. Do not truncate the published
+        # trajectory while replaying the first rounds of a long campaign.
+        if not store.get(f"round-{index + 1:03d}/verdict"):
+            write(scores_path, scores)
         if scores[-1]["score"] >= 8:
             ledger.status("fixture_complete" if backend.synthetic else "threshold_reached", scores=scores)
             return scores
         next_key = key + "/revision"
-        if not store.get(next_key):
+        saved = store.get(next_key)
+        with offline(ledger) if saved else nullcontext():
             evidence, limits = experiment_cycle(ledger, inputs, worker, folder, key, tex, record["review"],
                                                 record["meta"], history)
             new_tex, new_pdf = revise(ledger, inputs, worker, folder, key, tex, record["review"],
                                       record["meta"], evidence, limits)
-            if digest(pdf) == digest(new_pdf):
-                raise IntegrityError("Unchanged PDF")
-            checkpoint = dict(source=store.put(new_tex.encode(), "tex"), pdf=store.put(new_pdf, "pdf"),
-                              evidence=store.put_json(evidence), verdict=store.get(report_key))
+        if digest(pdf) == digest(new_pdf):
+            raise IntegrityError("Unchanged PDF")
+        checkpoint = dict(source=store.put(new_tex.encode(), "tex"), pdf=store.put(new_pdf, "pdf"),
+                          evidence=store.put_json(evidence), verdict=store.get(report_key))
+        if saved:
+            if store.json(saved) != checkpoint:
+                raise IntegrityError("Revision parent, evidence or compiled output changed")
+        else:
             store.set(next_key, store.put_json(checkpoint))
-        checkpoint = store.json(store.get(next_key))
-        if checkpoint["verdict"] != store.get(report_key):
-            raise IntegrityError("Revision parent changed")
         history.extend(dict(id=item["id"], question=item["question"], valid=item["valid"])
                        for item in store.json(checkpoint["evidence"]))
-        tex = store.read(checkpoint["source"]).decode()
-        pdf = store.read(checkpoint["pdf"])
+        tex, pdf = new_tex, new_pdf
         index += 1

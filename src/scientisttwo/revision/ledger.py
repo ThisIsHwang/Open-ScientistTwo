@@ -1,7 +1,10 @@
 """Durable, role-bound dispatch with a common campaign budget."""
 import json
+import math
 import os
 from pathlib import Path
+import re
+import sqlite3
 import time
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
@@ -55,19 +58,161 @@ def check_allowance():
     raise RuntimeError("Cannot verify remaining free OpenAlex allowance. Resume after reset.") from None
 
 
-def guarded_transport(url, **kwargs):
+def _preflight(url):
     if url.startswith("https://api.openalex.org/"):
         check_allowance()
+
+
+def guarded_transport(url, **kwargs):
     return public_transport(url, **kwargs)
+
+
+guarded_transport.preflight = _preflight
+
+
+def _model_tokens(result):
+    counts = [result.usage.get(key, 0 if result.synthetic else None)
+              for key in ("input_tokens", "output_tokens")]
+    if any(type(n) is not int or n < 0 for n in counts):
+        raise IntegrityError("Invalid model token accounting")
+    return sum(counts)
+
+
+def _check_model(request, row, result, config, legacy):
+    role, inputs, model = request["role"], request["inputs"], request["model"]
+    if (not isinstance(role, str) or not role or not isinstance(inputs, dict)
+            or not isinstance(model, str) or not model or not isinstance(request["schema"], dict)):
+        raise IntegrityError("Invalid recorded model request")
+    base = config.get("model", model)
+    effort = codex_effort(base, role, inputs)
+    old_writer = legacy and "reasoning_effort" not in request and effort != "max"
+    if (model != codex_model(base, role, inputs, legacy=old_writer)
+            or not old_writer and request.get("reasoning_effort", "max") != effort):
+        raise IntegrityError("Recorded model or effort changed")
+    if row["status"] == "failed":
+        if (set(result) != {"retry", "usage", "reason_sha256"}
+                or type(result["retry"]) is not bool or result["usage"] is not None
+                or not re.fullmatch(r"[a-f0-9]{64}", result["reason_sha256"]) or row["tokens"]):
+            raise IntegrityError("Invalid recorded model failure")
+    else:
+        response = AgentResult.model_validate(result, strict=True)
+        if response.model != model or _model_tokens(response) != row["tokens"]:
+            raise IntegrityError("Recorded model result or token count changed")
+
+
+def _check_experiment(request, row, result, config):
+    if (not isinstance(request["task"], dict) or not isinstance(request["code"], str)
+            or not isinstance(request["image"], str) or not request["image"]
+            or request["image"] != config.get("python_image", request["image"])
+            or result["source"] != digest(request["code"].encode()) or row["tokens"]
+            or result["ok"] is not (row["status"] == "success")):
+        raise IntegrityError("Experiment receipt differs from the recorded operation")
+    if result["ok"] and (not isinstance(result.get("output"), dict) or not result["output"]
+                         or result.get("code") or result.get("timeout") or result.get("truncated")):
+        raise IntegrityError("Invalid successful experiment receipt")
+
+
+def _recorded(store, row, ref, config, *, legacy=False):
+    operation, kind = row["key"], row["kind"]
+    if row["status"] == "running" or not row["result_ref"]:
+        raise IntegrityError("Unknown completion, refusing duplicate dispatch: " + operation)
+    if (not ref or kind not in ("model", "experiment") or not operation.startswith(kind + "/")
+            or row["status"] not in ("success", "failed")
+            or type(row["tokens"]) is not int or row["tokens"] < 0
+            or not math.isfinite(row["seconds"]) or row["seconds"] < 0):
+        raise IntegrityError("Invalid revision operation: " + operation)
+    request, result = store.json(ref), store.json(row["result_ref"])
+    if (not isinstance(request, dict) or not isinstance(result, dict)
+            or digest(canonical(request)) != row["request_hash"]):
+        raise IntegrityError("Recorded request or result changed: " + operation)
+    if kind == "model":
+        _check_model(request, row, result, config, legacy)
+    else:
+        _check_experiment(request, row, result, config)
+    return request, result
+
+
+def verify_operations(store):
+    """Inspect completed reservations without creating a budget, deadline or operation."""
+    try:
+        present = store.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_operations'"
+        ).fetchone()
+        rows = [dict(row) for row in store.db.execute(
+            "SELECT * FROM live_operations ORDER BY rowid"
+        )] if present else []
+        requests = {r["key"].removeprefix("request/") for r in store.db.execute(
+            "SELECT key FROM metadata WHERE key GLOB 'request/*'")}
+        if requests - {row["key"] for row in rows}:
+            raise IntegrityError("Unknown completion for a request without a reservation")
+        if not rows:
+            return []
+        deadline = store.get("live_deadline")
+        if type(deadline) not in (float, int) or not math.isfinite(deadline) or deadline <= 0:
+            raise IntegrityError("Missing or invalid revision deadline")
+        frozen = store.get("revision/input")
+        config = store.json(frozen)["project"]["config"] if frozen else {}
+        versions = store.get("revision/versions", [])
+        # An older revision can be inspected but cannot authorize a different live edit.
+        first = store.json(versions[0]) if versions else {}
+        legacy = "research/writer_models.py" in first and "research/writer_effort.py" not in first
+        attempts = {}
+        for row in rows:
+            key = row["key"]
+            request, result = _recorded(store, row, store.get("request/" + key), config, legacy=legacy)
+            if row["kind"] == "model":
+                prefix, _, attempt = key.rpartition("/")
+                expected, prior = attempts.get(prefix, (0, None))
+                normalized = dict(request, reasoning_effort=request.get("reasoning_effort", "max"))
+                signature = digest(canonical(normalized))
+                if (attempt != str(expected) or expected >= 4 or prior not in (None, signature)):
+                    raise IntegrityError("Inconsistent revision model attempts: " + key)
+                retry = row["status"] != "failed" or result["retry"]
+                attempts[prefix] = (expected + 1 if retry else 4, signature)
+        return rows
+    except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError, sqlite3.Error) as exc:
+        raise IntegrityError("Malformed revision operation ledger") from exc
 
 
 class Ledger:
     def __init__(self, store, config, backend):
+        verify_operations(store)
         self.store = store
         self.config = config
         self.backend = backend
         self.replay = False
         self.budget = Budget(store, config)
+
+    def _claim(self, operation, kind, request):
+        """Reconcile both sides of a checkpoint before allowing any new reservation."""
+        row = self.store.db.execute("SELECT * FROM live_operations WHERE key=?", (operation,)).fetchone()
+        missing = object()
+        ref = self.store.get("request/" + operation, missing)
+        if row is not None:
+            try:
+                saved, result = _recorded(self.store, row, None if ref is missing else ref,
+                                          vars(self.config))
+            except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
+                raise IntegrityError("Malformed revision operation: " + operation) from exc
+            if kind == "model" and request["reasoning_effort"] == "max" and "reasoning_effort" not in saved:
+                # Historical nonwriting calls always used max.
+                saved = dict(saved, reasoning_effort="max")
+            if row["kind"] != kind or canonical(saved) != canonical(request):
+                raise IntegrityError("Recorded request changed on resume: " + operation)
+            return row["status"], result
+        if ref is not missing:
+            raise IntegrityError("Unknown completion for a request without a reservation: " + operation)
+        if self.replay:
+            raise IntegrityError("No recorded invocation for offline replay: " + operation)
+        # An interrupt can also be caught by a caller that keeps this Ledger alive.
+        if self.store.db.execute(
+            "SELECT 1 FROM live_operations WHERE status='running' OR result_ref IS NULL LIMIT 1"
+        ).fetchone():
+            raise IntegrityError("Unknown completion, refusing further dispatch")
+        if self.budget.reserve(operation, kind, request) is not None:
+            raise IntegrityError("Concurrent revision reservation: " + operation)
+        self.store.set("request/" + operation, self.store.put_json(request))
+        return None
 
     def status(self, stage, **fields):
         ops = self.budget.summary()
@@ -87,32 +232,15 @@ class Ledger:
             raise ValueError("Reduce the submitted context")
         for attempt in range(4):
             operation = f"model/{key}/{attempt}"
-            ref = self.store.get("request/" + operation)
-            if self.replay and not ref:
-                raise IntegrityError("No recorded invocation for offline replay")
-            request = original
-            if ref:
-                saved = self.store.json(ref)
-                # Historical nonwriting calls always used max. Reuse their exact
-                # request hash without accepting an old manuscript edit as high.
-                if effort == "max" and "reasoning_effort" not in saved:
-                    request = {k: v for k, v in original.items() if k != "reasoning_effort"}
-                if canonical(saved) != canonical(request):
-                    raise IntegrityError("Recorded model request changed on resume")
-            previous = self.budget.reserve(operation, "model", request)
+            previous = self._claim(operation, "model", original)
             if previous:
-                if not previous["result_ref"]:
-                    raise IntegrityError("Unknown completion, refusing duplicate dispatch: " + operation)
-                if previous["status"] == "failed":
-                    failure = self.store.json(previous["result_ref"])
-                    if failure["retry"]:
+                status, payload = previous
+                if status == "failed":
+                    if payload["retry"]:
                         continue
                     raise BackendError("Blocked Codex dispatch: " + operation)
-                result = AgentResult.model_validate(self.store.json(previous["result_ref"]))
+                result = AgentResult.model_validate(payload)
             else:
-                if self.replay:
-                    raise IntegrityError("Missing operation during offline replay")
-                self.store.set("request/" + operation, self.store.put_json(original))
                 self.status("model", operation=operation, role=role, model=model, effort=effort)
                 self.backend.timeout = min(self.config.model_seconds, self.budget.remaining())
                 started = time.monotonic()
@@ -130,7 +258,7 @@ class Ledger:
                         raise
                     time.sleep(3 * (attempt + 1))
                     continue
-                tokens = sum(result.usage.get(k, 0) for k in ("input_tokens", "output_tokens"))
+                tokens = _model_tokens(result)
                 self.budget.finish(operation, "success", result, time.monotonic() - started, tokens)
             if result.model != model or result.synthetic != self.backend.synthetic:
                 raise IntegrityError("Response provenance mismatch")
@@ -148,15 +276,13 @@ class Ledger:
     def experiment(self, key, worker, code, task):
         request = dict(task=task, code=code, image=self.config.python_image)
         operation = "experiment/" + key
-        previous = self.budget.reserve(operation, "experiment", request)
+        previous = self._claim(operation, "experiment", request)
         if previous:
-            if not previous["result_ref"]:
-                raise IntegrityError("Experiment completion unknown")
-            return self.store.json(previous["result_ref"])
-        self.store.set("request/" + operation, self.store.put_json(request))
+            return previous[1]
         self.status("experiment", operation=operation, source=digest(code.encode()))
         started = time.monotonic()
         result = worker.experiment(code, min(self.config.experiment_seconds, self.budget.remaining()))
-        self.budget.finish(operation, "success" if result["ok"] else "failed",
-                           result, time.monotonic() - started)
+        status = "success" if result["ok"] else "failed"
+        _check_experiment(request, dict(status=status, tokens=0), result, vars(self.config))
+        self.budget.finish(operation, status, result, time.monotonic() - started)
         return result

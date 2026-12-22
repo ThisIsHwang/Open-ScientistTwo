@@ -1,0 +1,119 @@
+"""No provider, Docker daemon or subject-specific data needed to inspect checkpoints."""
+from contextlib import closing
+import json
+from types import SimpleNamespace
+
+import pytest
+from typer.testing import CliRunner
+
+from scientisttwo.research.live_pilot_cli import locked_store
+from scientisttwo.revision import cli, workflow
+from scientisttwo.revision.ledger import Ledger
+from scientisttwo.store import Store
+from test_existing_revision import project as project
+
+
+@pytest.fixture
+def inspect(project, tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unexpected external call")
+
+    for attr in ("check_allowance", "require_search_credentials", "run_process", "Worker"):
+        monkeypatch.setattr(cli, attr, forbidden)
+    output = tmp_path / "results"
+
+    def invoke(command="status", *options):
+        return CliRunner().invoke(cli.app, [command, str(project.root / "project.json"),
+                                            str(output), *options])
+    return output, invoke
+
+
+def test_status_and_resume_cannot_initialize_a_new_project(inspect):
+    output, invoke = inspect
+    assert invoke().exit_code == 2
+    assert invoke("resume", "--allow-live", "--allow-experiments", "--allow-literature-network").exit_code == 2
+    assert not output.exists()
+
+
+def test_inspect_does_not_reserve_operations_or_reset_deadline(project, inspect, monkeypatch):
+    output, invoke = inspect
+    with locked_store(output) as store:
+        workflow.bind(store, project, False)
+        assert json.loads(invoke().stdout) == {"state": "busy", "action": "wait"}
+        assert invoke("resume", "--allow-live", "--allow-experiments", "--allow-literature-network").exit_code == 2
+        ledger = Ledger(store, project.config, SimpleNamespace(synthetic=True))
+        ledger.budget.remaining()
+        deadline = store.get("live_deadline")
+    report = json.loads(invoke().stdout)
+    assert report["action"] == "resume" and report["deadline"] == deadline
+    assert report["operations"] == {"model": 0, "experiment": 0}
+    monkeypatch.setattr("scientisttwo.revision.recovery.sources", lambda: {"test": "changed"})
+    assert json.loads(invoke().stdout)["action"] == "review_source_change"
+    assert invoke("resume").exit_code == 2
+    with closing(Store(output)) as store:
+        assert store.get("live_deadline") == deadline
+        assert not store.db.execute("SELECT * FROM live_operations").fetchall()
+        store.set("live_deadline", 1)
+    assert json.loads(invoke().stdout)["state"] == "budget_reached"
+    assert not (output / "status.json").exists()
+
+
+@pytest.mark.parametrize("kind", ["model", "search", "changed_inputs"])
+def test_blocked_recovery_never_dispatches_or_echoes_payloads(project, inspect, kind):
+    output, invoke = inspect
+    with closing(Store(output)) as store:
+        workflow.bind(store, project, False)
+        if kind == "search":
+            with closing(Store(output / "round-000" / "search")) as cache:
+                cache.set("research/literature/request/opaque", {"started": "private text"})
+        elif kind == "model":
+            ledger = Ledger(store, project.config, SimpleNamespace(synthetic=True))
+            ledger.budget.reserve("model/unresolved/0", "model", {"input": "private text"})
+        else:
+            (project.data / "example.py").write_text("private text")
+    result = invoke()
+    assert result.exit_code == 2 and "private text" not in result.output
+    assert json.loads(result.stdout)["state"] == "blocked"
+    if kind != "changed_inputs":
+        assert json.loads(result.stdout)["reason"] == "unknown_completion"
+    assert invoke("resume", "--allow-live", "--allow-experiments", "--allow-literature-network",
+                  "--resume-with-fix").exit_code != 0
+
+
+
+def test_resume_requires_explicit_review_of_source_change_and_keeps_original_clock(
+        inspect, project, monkeypatch):
+    output, invoke = inspect
+    with locked_store(output) as store:
+        workflow.bind(store, project, False)
+        ledger = Ledger(store, project.config, SimpleNamespace(synthetic=True))
+        ledger.budget.remaining()
+        deadline = store.get("live_deadline")
+        old_versions = store.get("revision/versions")
+
+    changed = {"test-source": "updated"}
+    monkeypatch.setattr(workflow, "sources", lambda: changed)
+    monkeypatch.setattr("scientisttwo.revision.recovery.sources", lambda: changed)
+    flags = ["--allow-live", "--allow-experiments", "--allow-literature-network"]
+    assert invoke("resume", *flags).exit_code == 2
+    with closing(Store(output)) as store:
+        assert store.get("revision/versions") == old_versions
+
+    checks = []
+    monkeypatch.setattr(cli, "run_process", lambda *_: SimpleNamespace(code=0, stdout="ChatGPT", stderr=""))
+    monkeypatch.setattr(cli, "require_search_credentials", lambda provider: checks.append(provider))
+    monkeypatch.setattr(cli, "check_allowance", lambda: checks.append("quota"))
+    monkeypatch.setattr(cli, "Worker", lambda _: SimpleNamespace(check=lambda: checks.append("worker")))
+    monkeypatch.setattr(cli, "CodexBackend", lambda *a, **kw: SimpleNamespace())
+
+    def continue_run(store, inputs, backend, worker, *, resume_with_fix):
+        workflow.bind(store, inputs, resume_with_fix)
+        versions = store.get("revision/versions")
+        assert versions[:-1] == old_versions and store.json(versions[-1]) == changed
+        assert store.get("live_deadline") == deadline
+        checks.append("resumed")
+
+    monkeypatch.setattr(cli, "run", continue_run)
+    result = invoke("resume", *flags, "--resume-with-fix")
+    assert result.exit_code == 0, result.output
+    assert checks == ["openalex_s2", "quota", "worker", "resumed"]

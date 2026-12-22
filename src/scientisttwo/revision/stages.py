@@ -5,7 +5,7 @@ import re
 from pydantic import Field
 
 from ..models import Record
-from ..store import canonical, digest
+from ..store import IntegrityError, canonical, digest
 from .ledger import publish
 from .project import public_text
 
@@ -171,16 +171,31 @@ def revise(ledger, inputs, worker, folder, key, tex, review, meta, evidence, lim
             evidence=evidence, unavailable=limits, previous_attempt=feedback,
             manuscript="\n".join(f"{i} | {line}" for i, line in enumerate(tex.splitlines(), 1))), Revision)
         publish(folder / f"edits-{attempt}.json", canonical(revision))
+        # A rejected edit is feedback for the next attempt. Recover the exact
+        # diagnostic even when the compiler's output depends on temporary paths.
+        error_path = folder / f"edit-error-{attempt}.json"
+        error_key = f"{key}/edit-rejection/{attempt}"
+        binding = dict(parent=digest(tex.encode()), edits=revision.model_dump(mode="json"),
+                       evidence=digest(canonical(evidence)))
+        rejection = ledger.store.cached(error_key, binding)
+        if rejection is not None:
+            feedback = rejection
+            publish(error_path, canonical(feedback))
+            continue
         try:
             candidate = apply_edits(tex, revision, evidence)
             cfg.job(candidate)
-            if ledger.store.get("reviewed/" + digest(visible(candidate).encode())):
+            reviewed = ledger.store.get("reviewed/" + digest(visible(candidate).encode()))
+            following = f"round-{int(key.removeprefix('round-')) + 1:03d}"
+            if reviewed and not (ledger.replay and reviewed == following):
                 raise ValueError("A previous submission cannot be resubmitted")
             pdf = compile_once(ledger, worker, candidate)
         except ValueError as exc:
             feedback = dict(edits=revision.model_dump(), problem=str(exc)[:2800])
-            publish(folder / f"edit-error-{attempt}.json", canonical(feedback))
+            publish(error_path, canonical(ledger.store.cache(error_key, binding, feedback)))
             continue
+        if error_path.exists():
+            raise IntegrityError("Accepted edit conflicts with an earlier rejection")
         return candidate, pdf
     raise RuntimeError("Manuscript corrections exhausted. No new review dispatched.")
 
@@ -190,6 +205,8 @@ def compile_once(ledger, worker, tex):
     ref = ledger.store.get(key)
     if ref:
         return ledger.store.read(ref)
+    if ledger.replay:
+        raise IntegrityError("Missing compiled submission during offline replay")
     ledger.status("compiling", source=digest(tex.encode()))
     pdf = worker.compile(tex, min(180, ledger.budget.remaining()))
     ledger.store.set(key, ledger.store.put(pdf, "pdf", "compiled-manuscript"))

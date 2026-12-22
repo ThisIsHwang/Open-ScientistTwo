@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
+from inspect import getattr_static
 import json
 import os
 import re
@@ -385,8 +386,11 @@ class _Requests:
             return cached
         if self.replay_only:
             raise ValueError("Missing frozen literature request")
+        # Only opt in explicitly. Dynamic transports (including mocks) can
+        # otherwise synthesize a callable for any attribute name.
+        guarded = getattr_static(self.transport, "preflight", None) is not None
         pending = self.store.get(key)
-        if pending is not None:
+        if pending is not None and not (guarded and "retry_ready" in pending):
             result = {
                 "key": key,
                 "url": url,
@@ -396,9 +400,15 @@ class _Requests:
             self.receipts.append(result)
             return result
         provider = urlsplit(url).hostname
-        result: dict = {"key": key, "url": url}
-        for attempt in range(inputs["retries"] + 1):
-            # Outline workers share admission and provider pacing. External I/O stays outside.
+        result: dict = pending["retry_ready"] if pending else {"key": key, "url": url}
+        first_attempt = result.get("attempts", 0)
+        if pending and (result.get("key") != key or result.get("url") != url
+                        or type(first_attempt) is not int or not 1 <= first_attempt <= inputs["retries"]
+                        or result.get("status") == "transport_error"):
+            raise ValueError("Invalid literature retry checkpoint")
+        uncertain = False
+        for attempt in range(first_attempt, inputs["retries"] + 1):
+            # Outline workers share admission and provider pacing. Search I/O stays outside.
             with admission or nullcontext():
                 used = self.store.get("research/literature/request_count", 0)
                 if used >= self.config.max_requests:
@@ -413,6 +423,12 @@ class _Requests:
                 if wait:
                     time.sleep(wait)
                     self.waited += wait
+                if guarded:
+                    # A quota check can stop here without sending a search. Preserve
+                    # any definitive prior response and only its unused retries.
+                    if attempt > first_attempt and not uncertain:
+                        self.store.set(key, {"started": result["retrieved_at"], "retry_ready": result})
+                    self.transport.preflight(url)
                 if self.remaining and (admission is not None or retry_empty_openalex or writer_title):
                     self.remaining()
                 # Commit admission before external I/O. An interrupted admission is not retried.
@@ -467,6 +483,7 @@ class _Requests:
                 result.update(status="oversized")
                 break
             except (URLError, OSError, TimeoutError):
+                uncertain = True
                 result.update(status="transport_error")
                 retryable, delay = True, self.config.retry_backoff_seconds * (2**attempt)
             if url.startswith(vertex.SEARCH) and result["status"] != "rate_limited":
