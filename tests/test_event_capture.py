@@ -104,3 +104,36 @@ def test_observer_recovers_and_publishes_terminal_state_even_on_error(campaign):
     assert results[1]["audit"] == "checked"
     assert results[2]["state"] == results[3]["state"] == "controller_exited"
     assert "private detail" not in str(results)
+
+
+def test_observer_retries_liveness_and_publication_then_gets_fresh_exit_retries(campaign):
+    states = iter([None, True, True, True, False, False])
+    results, delays = [], []
+
+    def alive():
+        value = next(states)
+        if value is None:
+            raise FileNotFoundError("private pid path")
+        return value
+
+    def publish(data):
+        results.append(dict(data))
+        if 2 <= len(results) <= 5:
+            raise ValueError("private output")
+
+    end = observer.observe(campaign.store.root, alive, lambda: "checked", publish, sleep=delays.append)
+    assert results[0] == dict(controller=None, state="unavailable", liveness_error="FileNotFoundError")
+    assert end == results[-1] and end["controller"] is False and end["audit"] == "checked"
+    assert len(results) == 6 and delays == [1, 2, 4, 4, 4]
+    assert "private" not in str(results)
+
+
+def test_observer_limits_terminal_publication_retries(campaign):
+    delays = []
+
+    def broken(_):
+        raise OSError("private output")
+
+    end = observer.observe(campaign.store.root, lambda: False, lambda: None, broken, sleep=delays.append)
+    assert end["publish_error"] == "OSError" and delays == [1, 2, 4]
+    assert "private" not in str(end)

@@ -86,7 +86,11 @@ Keep the watcher process running for the duration of the pilot.
 Direct local paper campaigns already handle [temporary controller service
 failures](scientisttwo.md#local-controller-recovery) within the live CLI.
 An optional watcher can cover an exit of the CLI process itself. For these
-campaigns, pass `--paper --allow-live --allow-literature-network`. The
+campaigns, pass `--paper --allow-live --allow-literature-network`. In new
+version 2 CSV grid studies this network permission also allows the planner
+to [request public datasets](benchmark-grid.md#downloading-a-new-public-evaluation)
+from arbitrary public HTTPS hosts during rebuttal. The experiment container
+remains offline. Existing sealed requests keep their recorded scope. The
 watcher only considers a campaign last recorded as running with its lock
 released. It stops on cancellation, a blocked state, exhausted controller
 restarts or a failed relaunch.

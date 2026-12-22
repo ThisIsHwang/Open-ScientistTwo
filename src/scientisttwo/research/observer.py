@@ -38,24 +38,32 @@ def observe(root, alive, audit, publish, *, interval=12, sleep=time.sleep):
     The owning supervisor supplies liveness. Publish only exception types on
     failure because exception text can include private inputs or credentials.
     """
-    failures = 0
+    failures = terminal_failures = 0
     while True:
-        running = alive()
         try:
-            data = snapshot(root, alive=running)
+            running = bool(alive())
         except Exception as error:
-            data = dict(controller=running, state="unavailable", snapshot_error=type(error).__name__)
-        try:
-            if "snapshot_error" not in data:
-                data["audit"] = audit()
-        except Exception as error:
-            data["audit_error"] = type(error).__name__
+            running = None
+            data = dict(controller=None, state="unavailable", liveness_error=type(error).__name__)
+        else:
+            try:
+                data = snapshot(root, alive=running)
+            except Exception as error:
+                data = dict(controller=running, state="unavailable", snapshot_error=type(error).__name__)
+            else:
+                try:
+                    data["audit"] = audit()
+                except Exception as error:
+                    data["audit_error"] = type(error).__name__
+        failed = any(k in data for k in ("liveness_error", "snapshot_error", "audit_error"))
         try:
             publish(data)
-            failed = "audit_error" in data or "snapshot_error" in data
-        except OSError:
+        except Exception as error:
+            data["publish_error"] = type(error).__name__
             failed = True
         failures = failures + 1 if failed else 0
-        if not running and (not failed or failures >= 4):
+        # Give the terminal snapshot its own retries even after a long outage.
+        terminal_failures = terminal_failures + 1 if failed and running is False else 0
+        if running is False and (not failed or terminal_failures >= 4):
             return data
         sleep(min(interval, 2 ** min(failures - 1, 2)) if failed else interval)
