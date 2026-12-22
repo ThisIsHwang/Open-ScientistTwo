@@ -134,6 +134,29 @@ The accounting report lists `unknown_calls`. The campaign summary lists
 `usage_complete: false` and leave `total_tokens` null while any usage is
 unknown. Actual charges can exceed the observed-token threshold.
 
+### Correcting a rejected structured response
+
+A completed response can satisfy the provider's JSON schema and fail a
+domain rule. For eligible direct local text calls with output validation,
+the controller can use the existing `agent_output_retries` allowance for
+one correction. It verifies the original request and paid receipt, checks
+the single completed message against the saved response and reproduces
+the validation failure. The original call remains failed and charged.
+Its evidence is recorded under `validation-rejection/<request>`.
+
+The new `<request>/output-correction/1` request carries bounded field
+locations and fixed validation guidance. The rejected answer remains out
+of the prompt and the successful response cache. The correction consumes
+a separate call and tokens under the same limits. Resume verifies the
+same chain and cannot grant another correction. A missing receipt,
+ambiguous completion, refusal, invalid wire response or tool execution
+prevents this recovery path.
+
+For new v2 reviewer tasks, a metric diagnostic has only `kind` and `metric`
+on the wire. A separate diagnostic describes any additional analysis.
+Previously recorded planner requests retain their original schema and
+instructions during replay.
+
 ### Local controller recovery
 
 Direct local paper runs with Codex can also recover **between operations**.
