@@ -46,3 +46,33 @@ def test_fit_requires_real_overflow_and_successful_compilation(tmp_path):
         ledger.replay = True
         assert fit(*args) == (draft, pdf)
         assert len(compiles) == 2
+
+
+def test_underfilled_reductions_get_measured_targets_and_stable_replay(tmp_path):
+    prose = "Initial claim. " + "Explanation. " * 24 + "Result 12."
+    draft = "\n".join([r"\begin{document}", prose, r"\end{document}"])
+    shorter = prose.replace("Explanation. ", "", 2)
+    final = shorter.replace("Explanation. ", "", 7)
+    calls = []
+    def ask(key, role, data, schema):
+        calls.append(key)
+        if key.endswith("page-fit-1"):
+            target, = data["targets"]
+            assert target["text"] == shorter and target["target"] < len(shorter)
+            return Fit(alternatives=[Condensation(line=2, text=final)])
+        return Fit(alternatives=[Condensation(line=2, text=shorter)])
+    problem = "Compiled 11 pages, require 10. Rebalance the text."
+    def build(ledger, worker, tex):
+        if tex.splitlines()[1] != final:
+            assert not ledger.replay
+            raise ValueError(problem)
+        return b"ok"
+
+    with closing(Store(tmp_path / "ledger")) as store:
+        ledger = SimpleNamespace(store=store, replay=False, ask=ask)
+        cfg = SimpleNamespace(job=lambda candidate: None, author_guidelines="", pages=10)
+        args = (ledger, None, tmp_path, "round-000", draft, "parent", cfg, problem, [], build, visible)
+        result = fit(*args)
+        assert result[1] == b"ok" and calls == ["round-000/page-fit", "round-000/page-fit-1"]
+        ledger.replay = True
+        assert fit(*args) == result

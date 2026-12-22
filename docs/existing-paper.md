@@ -249,3 +249,10 @@ are never scored. The proposal, selected lines and document hashes are
 recorded. No passing build means no further review. This pass consumes the
 same model and time budgets. Mechanical checks cannot establish semantic
 equivalence. Authors should verify the wording of the condensed passages.
+
+If all applied reductions still produce a verified overflow, the editor
+can receive up to two further sets of per-line length targets. Each targets
+up to 48 paragraphs and uses the same batch size and compilation checks.
+The targets account for protected literals and the original paragraph
+length. A later pass cannot shrink a line below 45% of its original length.
+This backoff does not apply to a compiler error or an undersized document.

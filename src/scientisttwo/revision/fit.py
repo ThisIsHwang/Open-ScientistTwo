@@ -74,8 +74,64 @@ def fit(ledger, worker, folder, key, tex, parent, cfg, problem, evidence, compil
         evidence=digest(canonical(evidence)), eligible_lines=sorted(eligible(tex)),
         manuscript="\n".join(f"{i} | {line}" for i, line in enumerate(tex.splitlines(), 1))), Fit)
     publish(folder / "page-fit.json", canonical(plan))
+    original = tex
+    for attempt in range(3):
+        tag = "page-fit" if not attempt else f"page-fit-{attempt}"
+        if attempt:
+            targets = space_targets(tex, original)
+            if not targets:
+                break
+            plan = ledger.ask(f"{key}/{tag}", "draft_enhancer", dict(
+                instruction=(
+                    "The preceding prose reductions still overflowed. Use the per-line target lengths below. "
+                    "Rewrite the listed paragraphs much more concisely using the manuscript language. "
+                    "Aim for a reduction of at least a quarter of each paragraph. A few words per paragraph "
+                    "did not suffice. Combine redundant sentences and remove repeated explanations. "
+                    "Work through the list in order, one proposal per line. Keep the scientific content, "
+                    "definitions, negative findings, caveats, methods and scope. Always retain ALL numbers, "
+                    "math and TeX commands including arguments and citations verbatim and in order. "
+                    "Each edit is an independent full unnumbered replacement line beginning with a letter. "
+                    "No layout changes, comments, annotations, new macros or reference removal. "
+                    "Skip any unsafe reductions. Any prefix of the edits must read coherently."),
+                source=digest(tex.encode()), parent=digest(parent.encode()), problem=problem,
+                guidelines=cfg.author_guidelines, evidence=digest(canonical(evidence)),
+                excess_characters_vs_fitting_parent=len(tex)-len(parent), targets=targets), Fit)
+            publish(folder / f"{tag}.json", canonical(plan))
+        candidate, pdf, reason = _build(ledger, worker, folder, key, tex, parent, cfg, plan, tag,
+                                        compile_once, visible, original)
+        if pdf is not None:
+            return candidate, pdf
+        if not reason or not overflow(reason, cfg.pages):
+            break
+        tex, problem = candidate, reason
+    raise RuntimeError("No verified prose fit. No new review dispatched.")
+
+
+def space_targets(tex, original):
+    before = eligible(original)
+    targets = []
+    for i, text in eligible(tex).items():
+        if i not in before:
+            continue
+        fixed = sum(map(len, protected(text)))
+        free = len(text) - fixed
+        floor = max(int(len(before[i]) * 0.50), fixed + 25)
+        saving = min(int(free * 0.39), len(text) - floor)
+        if saving >= 30:
+            targets.append(dict(line=i, current=len(text), target=len(text)-saving, text=text))
+    targets.sort(key=lambda v: v["target"] - v["current"])
+    return targets[:48]
+
+
+def _build(ledger, worker, folder, key, tex, parent, cfg, plan, tag, compile_once, visible, original):
     changes = proposals(tex, plan)
+    if tag != "page-fit":
+        # Cumulative safeguards also apply across passes.
+        allowed = {item["line"] for item in space_targets(tex, original)}
+        changes = {i: line for i, line in changes.items() if i in allowed
+                   and len(line) >= 0.45 * len(original.splitlines()[i-1])}
     lines = tex.splitlines()
+    candidate, reason = tex, None
     for n, (line, replacement) in enumerate(changes.items(), 1):
         lines[line - 1] = replacement
         if n % 6 and n != len(changes):
@@ -88,9 +144,11 @@ def fit(ledger, worker, folder, key, tex, parent, cfg, problem, evidence, compil
         following = f"round-{int(key.removeprefix('round-')) + 1:03d}"
         if prior and prior != following:
             raise IntegrityError("Page fit cannot repeat a reviewed manuscript")
-        record = f"{key}/page-fit/{n}"
+        record = f"{key}/{tag}/{n}"
         binding = dict(source=digest(candidate.encode()), plan=digest(canonical(plan)), pages=cfg.pages)
-        if ledger.store.cached(record, binding) is not None:
+        rejected = ledger.store.cached(record, binding)
+        if rejected is not None:
+            reason = rejected["problem"]
             continue
         try:
             cfg.job(candidate)
@@ -98,9 +156,11 @@ def fit(ledger, worker, folder, key, tex, parent, cfg, problem, evidence, compil
         except ValueError as exc:
             if ledger.replay:
                 raise IntegrityError("Unrecorded fit failure") from exc
-            ledger.store.cache(record, binding, dict(problem=str(exc)[:2800]))
+            reason = str(exc)[:2800]
+            ledger.store.cache(record, binding, dict(problem=reason))
             continue
         publish(folder / "page-fit-selected.json", canonical(dict(
-            **binding, lines=list(changes)[:n], pdf=digest(pdf))))
-        return candidate, pdf
-    raise RuntimeError("No verified prose fit. No new review dispatched.")
+            **binding, lines=list(changes)[:n], pdf=digest(pdf),
+            **({"pass": tag, "parent": digest(tex.encode())} if tag != "page-fit" else {}))))
+        return candidate, pdf, None
+    return candidate, None, reason
