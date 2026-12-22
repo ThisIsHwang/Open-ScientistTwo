@@ -110,7 +110,11 @@ def test_unknown_reference_reaches_scholarpeer_and_must_be_fixed_before_release(
         assert (bad in original_tex) == (case != "comment")
         if case == "persistent":
             assert state["outcome"] == "paper_evidence_incomplete", state
-            assert len(edits) == 1 and len(reviews) == 2
+            from scientisttwo.research.paper import FINAL_STAGES, integrity_stages
+            assert len(edits) == 3 and len(reviews) == 4
+            assert integrity_stages(store) == list(FINAL_STAGES)
+            assert all(review["lookup"]["corrections"] for review in reviews)
+            assert all(store.get("manuscript/" + stage) for stage in FINAL_STAGES[1:])
             assert not store.get("research_final_bundle") and not store.get("paper/current_integrity")
             return
         assert state["outcome"] == "development_improvement", state

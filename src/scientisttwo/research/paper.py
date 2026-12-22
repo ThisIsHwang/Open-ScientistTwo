@@ -842,11 +842,14 @@ class PaperStages:
             # Old reviews are evidence, including their mistakes. Never change
             # their paid request or apply a new acceptance contract retroactively.
             key = stage + "/alignment"
-            legacy = self.store.get("request/" + key) and not self.store.get("alignment-map/" + key)
-            if not legacy:
-                self.store.set("alignment-map/" + key, 1)
+            # Without a reviewer retry allowance, keep the existing Writer
+            # handoff. review_error still bars approval of any unbound score.
+            check_map = self.store.get("alignment-map/" + key)
+            if check_map is None and not self.store.get("request/" + key):
+                check_map = self.config.agent_output_retries > 0
+                self.store.set("alignment-map/" + key, check_map)
             judgment = self.ask(key, "paper_alignment", alignment_inputs, AlignmentFinding,
-                                validator=None if legacy else validate_mapping)
+                                validator=validate_mapping if check_map else None)
             # Bind the reviewed inputs, including transformed and fixed sources,
             # before this verdict can authorize publication or a writer edit.
             from .audit import _agent
