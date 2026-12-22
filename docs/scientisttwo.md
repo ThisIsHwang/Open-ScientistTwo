@@ -136,26 +136,36 @@ unknown. Actual charges can exceed the observed-token threshold.
 
 ### Correcting a rejected structured response
 
-A completed response can satisfy the provider's JSON schema and fail a
-domain rule. For eligible direct local text calls with output validation,
-the controller can use the existing `agent_output_retries` allowance for
-one correction. It verifies the original request and paid receipt, checks
-the single completed message against the saved response and reproduces
-the validation failure. The original call remains failed and charged.
-Its evidence is recorded under `validation-rejection/<request>`.
+New local ScientistTwo studies created by the CLI default to three output
+corrections for eligible roles. Set `--agent-output-retries` from 0 to 3 when
+creating the study. Frozen specifications retain their recorded limit. Agent
+output correction, transport retries and timeouts share **three additional
+dispatches** per local paper invocation. For example, two transport retries
+leave room for one correction. Every physical call consumes budget. The
+one-action Engineer rule still prevents another output correction.
 
-The new `<request>/output-correction/1` request carries bounded field
-locations and fixed validation guidance. The rejected answer remains out
-of the prompt and the successful response cache. The correction consumes
-a separate call and tokens under the same limits. Resume verifies the
-same chain and cannot grant another correction. A missing receipt,
-ambiguous completion, refusal, invalid wire response or tool execution
-prevents this recovery path.
+A completed response can satisfy the wire schema and fail a domain rule.
+For eligible direct local text calls, the controller verifies the paid
+receipt and single completed message, then reproduces the validation
+failure. The original operation remains failed and charged. Its evidence
+is recorded under `validation-rejection/<request>`. Feedback contains
+bounded field locations and fixed guidance. The rejected response
+stays out of the prompt and the successful response cache. An ambiguous
+completion, refusal, malformed wire payload or tool execution prevents
+this recovery path.
+
+A parsed response can also fail an application rule, such as assigning
+one reviewer concern to both planned and unaddressed work. The controller
+records the rejection and supplies the parsed answer and validation
+feedback to the next correction. Corrections use distinct
+`<request>/output-correction/1` through `/3` keys. Restarting verifies
+previous receipts and preserves the remaining allowance.
 
 For new v2 reviewer tasks, a metric diagnostic has only `kind` and `metric`
 on the wire. A separate diagnostic describes any additional analysis.
-Previously recorded planner requests retain their original schema and
-instructions during replay.
+The planned and unaddressed concern sets must be disjoint and cover all
+supplied IDs. Previously recorded planner requests retain their original
+schema and instructions during replay.
 
 ### Local controller recovery
 
@@ -168,6 +178,10 @@ dispatch ledger. The same campaign directory, deadline and spending limits
 apply. The controller reuses committed results. If interrupted between a
 verified retryable failure and its next reservation, the model retry loop
 retains only its original remaining attempts.
+
+A replayed stage can reuse saved calls without starting new work. When the
+next real local dispatch begins, the controller records the previous stop
+by artifact reference and restores the running state.
 
 The journal records these restarts under `live/auto-resume/` in the
 `events` table. Unknown usage, unresolved calls, pending literature
