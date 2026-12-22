@@ -47,6 +47,13 @@ def record(store, code):
 def _replayable(store, row, allow_timeout_retries):
     if row["status"] == "success":
         return True
+    # A paid but invalid domain response is never repeated. The controller
+    # revalidates it before using the existing correction slot on resume.
+    if row["status"] == "failed":
+        from .output_recovery import PREFIX
+        key = row["key"].removeprefix("model/").rsplit("/", 1)[0]
+        if store.db.execute("SELECT 1 FROM calls WHERE key=?", (PREFIX + key,)).fetchone():
+            return True
     # A retry can be interrupted between a verified failure and the next
     # reservation. Only the original loop can spend its remaining allowance.
     # paper_dispatches independently verifies the failure against the wire.

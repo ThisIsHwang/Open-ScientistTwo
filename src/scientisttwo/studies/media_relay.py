@@ -728,6 +728,11 @@ class LocalService:
                     result["stdout"] = ""
                 else:
                     result["stdout"], event_error = safe_events(raw.stdout, paper_tools_enabled=use_tools, execution=execution)
+                    if (timeouts is not None and not event_error and usage_status == "known"
+                            and not (use_tools or use_diagram or execution or wave is not None)):
+                        from ..research.output_recovery import safe_metadata
+                        if not safe_metadata(raw):
+                            cli_diagnostics["validation_recovery_blocked"] = True
                     if use_diagram and not event_error:
                         try:
                             output, proof = diagram.resolve(self.state, output, raw.stdout, started)

@@ -168,10 +168,11 @@ def _verify_seed_collection(store, config, assessments):
                 else legacy_proposal_identity)
 
     limitations = _verified_limitations(store, config)
-    pending = {row[0].removeprefix("live-agent/").removesuffix("/generate")
-               for row in store.db.execute("SELECT key FROM calls WHERE key LIKE 'live-agent/seed/%/generate'")}
-    checked = {row[0].removeprefix("live-agent/").removesuffix("/novelty")
-               for row in store.db.execute("SELECT key FROM calls WHERE key LIKE 'live-agent/seed/%/novelty'")}
+    def seed_keys(step):
+        return {row[0].split("/", 1)[1].removesuffix("/" + step) for row in store.db.execute(
+            "SELECT key FROM calls WHERE key GLOB ? OR key GLOB ?",
+            ("live-agent/seed/*/" + step, "validation-rejection/seed/*/" + step))}
+    pending, checked = seed_keys("generate"), seed_keys("novelty")
     rejected = dict(_metadata(store, "paper/rejected/seed/"))
     require(checked == set(assessments), "unrecorded seed assessment")
     accepted, history = [], []
@@ -757,6 +758,9 @@ def _verify_search(store, config):
             "OR key GLOB 'live-agent/evolve/*' OR key GLOB 'live-agent/selection/*'"
         )
         actual = {row[0].removeprefix("live-agent/") for row in calls}
+        actual.update(row[0].split("/", 1)[1] for row in store.db.execute(
+            "SELECT key FROM calls WHERE key GLOB 'validation-rejection/search/*' "
+            "OR key GLOB 'validation-rejection/evolve/*' OR key GLOB 'validation-rejection/selection/*'"))
         for name in list(expected_calls):
             accepted = store.get("accepted-agent-output/" + name)
             if accepted:

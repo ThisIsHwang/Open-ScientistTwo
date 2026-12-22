@@ -242,19 +242,28 @@ class ResearchController(ResearchStages):
         # another turn without a new experiment and critique.
         search_repair = self.paper_mode and schema in {EngineeredCandidate, EngineeredPatch}
         corrections = 0 if search_repair else self.config.agent_output_retries
-        rejected, rejection = None, None
+        rejected, rejection, validation_feedback = None, None, None
         for correction in range(corrections + 1):
             call_key = key if correction == 0 else f"{key}/output-correction/{correction}"
             current_inputs = deepcopy(original_inputs)
             if correction:
-                current_inputs["output_correction"] = {
+                current_inputs["output_correction"] = validation_feedback or {
                     "attempt": correction,
                     "maximum_corrections": corrections,
                     "rejected_output": rejected,
                     "errors": [rejection],
                     "instruction": "Return a complete corrected artifact following the supplied contracts and validation feedback. Preserve the scientific intent; do not invent observations, widen edit scope or claim an unexecuted experiment.",
                 }
-            parsed = self._ask_once(call_key, role, current_inputs, schema)
+            try:
+                parsed = self._ask_once(call_key, role, current_inputs, schema)
+            except BackendError:
+                if not self.paper_attempts or correction or not corrections:
+                    raise
+                from .output_recovery import reject
+                validation_feedback = reject(self, key, schema)
+                if not validation_feedback:
+                    raise
+                continue
             row = self.store.db.execute(
                 "SELECT output_ref FROM calls WHERE key=?", ("live-agent/" + call_key,)
             ).fetchone()

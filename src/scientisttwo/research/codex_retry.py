@@ -546,15 +546,23 @@ def reconcile(store, policy, *, completed):
     logical = {name.removeprefix("model/").rsplit("/", 1)[0] for name in operations}
     calls = {row["key"].removeprefix("live-agent/"): row for row in store.db.execute(
         "SELECT * FROM calls WHERE key LIKE 'live-agent/%'")}
+    from .output_recovery import PREFIX, SUFFIX, verify_chain
+    rejected = {row[0].removeprefix(PREFIX) for row in store.db.execute(
+        "SELECT key FROM calls WHERE key GLOB ?", (PREFIX + "*",))}
     _require(calls.keys() <= logical, "cached response without a model operation")
+    _require(rejected <= logical - calls.keys(), "rejected response was cached or lost")
     for key in logical:
         request = store.json(store.get("request/" + key))
         rows = _attempt_rows(store, key)
         call = calls.get(key)
         if call:
             _require(call["input_hash"] == digest(canonical(request)), "cached request changed")
-        _check_rows(store, request, rows, output_ref=call["output_ref"] if call else None)
-        if completed:
+        proof = _check_rows(store, request, rows, output_ref=call["output_ref"] if call else None)
+        if key in rejected:
+            _require(not any(k.startswith(key + "/output-correction/") and k != key + SUFFIX
+                             for k in logical), "unexpected validation correction")
+            verify_chain(store, key, request, rows[-1], proof, completed=completed)
+        elif completed:
             _require(call, "unresolved model invocation")
         for row in rows:
             op = row["key"]
@@ -572,6 +580,11 @@ def reconcile_dispatch(store, policy, expected, claim, dispatch, response):
     request = store.json(store.get("request/" + key))
     proof = _proof(policy, operation, request, claim, dispatch, response)
     _require(store.cached("paper-dispatch/" + operation, request) == proof, "changed ledger receipt")
+    if proof["cli_success"]:
+        from .output_recovery import PREFIX, verified_wire_value
+        if store.cached(PREFIX + key, request):
+            _require(verified_wire_value(request, dispatch, response) is not None,
+                     "ineligible validation correction")
     return proof
 
 
