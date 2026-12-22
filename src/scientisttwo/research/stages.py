@@ -731,7 +731,8 @@ class ResearchStages(PaperStages, DiagnosticStages):
                 from .contract_repair import repair_invocation_key
                 planner_key = repair_invocation_key(self.store, planner_key, "rebuttal_planner")
             raw = self.store.get("raw_request/" + planner_key)
-            recorded = self.store.json(raw)["schema"] if raw else None
+            previous = self.store.json(raw) if raw else None
+            recorded = previous["schema"] if previous else None
             design_type = paper_supplementary_schema(self.config.workflow, recorded_schema=recorded)
             parent = self.parent_input(best)[3]
             editable = {item["path"] for item in parent["files"]}
@@ -776,6 +777,16 @@ class ResearchStages(PaperStages, DiagnosticStages):
                     "request cannot be fulfilled, explain it in unaddressed_concerns without "
                     "substituting a simpler measurement."
                 )
+                # Older paid requests did not expose this cross-list constraint.
+                # Only select the old template from the original sealed request.
+                if not previous or "concern_coverage" in previous["inputs"]["action_contract"]:
+                    inputs["action_contract"]["concern_coverage"] = (
+                        "The union of plans[].concern_ids and unaddressed_concerns[].concern_ids "
+                        "must equal the supplied concern IDs. Their intersection must be empty. "
+                        "An ID may occur in multiple plans. When only part of a concern can be "
+                        "tested, describe the limits of that test in purpose. Reserve "
+                        "unaddressed_concerns for IDs with no planned test."
+                    )
 
         def compile_plan(plan):
             paths = plan.change_plan.changed_files if plan.change_plan else []

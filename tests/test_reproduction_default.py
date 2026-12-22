@@ -35,7 +35,7 @@ def test_default_study(tmp_path, monkeypatch):
     assert config.workflow.paper == PROBLEM and config.call_seconds == 1800
     assert config.max_experiments == 180 and config.development.epsilon == 0
     assert config.workflow.writer_backend == "paperorchestra" and config.workflow.require_pdf
-    assert config.workflow.version == 2
+    assert config.workflow.version == 2 and config.agent_output_retries == 3
     assert config.workflow.paperorchestra_max_calls is None
     assert config.workflow.paperorchestra_reflections == 3
     assert config.workflow.paperorchestra_plotting == "paperbanana"
@@ -94,3 +94,15 @@ def test_only_subset_reproduced_and_distinct_published_target(tmp_path):
         assert report["gain_source"] == "synthetic"
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2, 3, 4, -1])
+def test_freeze_output_corrections_limit(tmp_path, monkeypatch, limit):
+    app, args, output = prepare(tmp_path, monkeypatch)
+    (tmp_path / "problem.json").write_text(PROBLEM.model_dump_json())
+    result = CliRunner().invoke(app, [*args, "--agent-output-retries", str(limit)])
+    if limit < 0 or limit > 3:
+        assert result.exit_code == 2 and not output.exists()
+        return
+    assert result.exit_code == 0, result.exception
+    assert LiveSpec.model_validate_json(output.read_text()).agent_output_retries == limit

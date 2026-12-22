@@ -62,7 +62,10 @@ def create(
     max_experiments: int | None = typer.Option(None, help="Experiment limit. Default 180, or 480 for H100."),
     call_seconds: float | None = typer.Option(None, help="Per-model-call timeout. Default 1800."),
     token_stop_threshold: int | None = None,
-    agent_output_retries: int = typer.Option(0, min=0, max=1, help="Bounded correction of completed outputs with invalid citation/seed contracts; uses the same budgets."),
+    agent_output_retries: int = typer.Option(
+        3, min=0, max=3,
+        help="Correct invalid structured outputs within the existing call, time and token limits.",
+    ),
     supplementary_seed_count: int = typer.Option(2, min=1, max=32, help="Maximum exact fresh seed count offered to each supplementary batch; requests are never silently shortened."),
     model: str = "gpt-6.3-astra",
     paper_problem: Path | None = typer.Option(None, "--problem", "--paper-problem",
@@ -233,11 +236,15 @@ def _freeze(
             allow_insecure_http=allow_insecure_http),
         mode=mode,
         **limits,
-        agent_output_retries=agent_output_retries,
         supplementary_seed_count=supplementary_seed_count,
         implementation=implementation_identity(),
     )
-    config = config.model_copy(update=profile_updates(workflow_profile, problem=problem))
+    # Apply the correction policy with its final workflow. Only v2 paper
+    # studies can opt into a second or third correction.
+    config = config.model_copy(update={
+        **profile_updates(workflow_profile, problem=problem),
+        "agent_output_retries": agent_output_retries,
+    })
     if problem:
         config.max_prompt_chars = 1_000_000
     else:

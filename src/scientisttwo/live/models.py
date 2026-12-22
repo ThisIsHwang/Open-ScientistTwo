@@ -270,7 +270,7 @@ class LiveSpec(Record):
     model_retries: int = Field(default=1, ge=0, le=3)
     # Semantic correction is distinct from transport retries and engineering.
     # It is off unless explicitly configured, charged to the existing budgets.
-    agent_output_retries: int = Field(default=0, ge=0, le=1)
+    agent_output_retries: int = Field(default=0, ge=0, le=3, strict=True)
     engineering_retries: int = Field(default=1, ge=0, le=2)
     search_rounds: int = Field(default=2, ge=1, le=4)
     limitation_rounds: int = Field(default=1, ge=1, le=16)
@@ -290,6 +290,10 @@ class LiveSpec(Record):
         from ..providers.config import assert_credential_free
         assert_credential_free(self.provider, self.model_dump(mode="json"))
         from ..research.policy import LOCAL_PAPER_MAX_TOKENS, PAPER_PROFILE, profile_updates
+        if self.agent_output_retries > 1 and (
+            self.workflow.profile != PAPER_PROFILE or self.workflow.version != 2
+        ):
+            raise ValueError("Only ScientistTwo v2 supports more than one output correction")
         if self.workflow.profile == PAPER_PROFILE:
             problem = self.workflow.paper
             if not problem:

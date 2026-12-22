@@ -38,6 +38,7 @@ def test_billed_planner_replays_original_schema_and_inputs_without_redispatch(ca
     def respond(role, inputs):
         calls.append(role)
         assert "metric_diagnostic_example" not in inputs["action_contract"]
+        assert "concern_coverage" not in inputs["action_contract"]
         assert "Omit detail and parameters" not in inputs["instruction"]
         return {"plans": [], "unaddressed_concerns": []}
 
@@ -99,6 +100,7 @@ def test_full_feedback_multifile_execution_and_draft_enhancer(campaign):
         "kind": "metric", "metric": "mse"
     }
     assert "Omit detail and parameters for metrics" in planner[0]["instruction"]
+    assert "intersection must be empty" in planner[0]["action_contract"]["concern_coverage"]
     peer_ref = store.get("paper/peer/method/0/review/0")
     verdict = store.json(peer_ref)["review"]
     assert verdict["questions"] == ["More tests?"]
