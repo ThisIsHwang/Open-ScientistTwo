@@ -26,7 +26,8 @@ def campaign(project, tmp_path, monkeypatch):
     monkeypatch.setattr(workflow, "guarded_transport", transport)
     monkeypatch.setattr("scientisttwo.research.literature.time.sleep", lambda _: None)
     state = SimpleNamespace(root=tmp_path / "revision", project=project, stop=None,
-                            issue=None, calls=[], dispatches=[], compiles=[], experiments=[])
+                            issue=None, calls=[], dispatches=[], compiles=[], experiments=[],
+                            peer_scores=[6, 8])
     first = state.root / "round-000"
     publish = stages.publish
     status = Ledger.status
@@ -52,8 +53,7 @@ def campaign(project, tmp_path, monkeypatch):
         def invoke(self, role, inputs, schema):
             state.calls.append(role)
             if role == "paper_meta":
-                # The raw peer score determines when to stop, independently of the meta decision.
-                payload = dict(decision="Refine", reason="Synthetic limitation")
+                payload = dict(decision="Accept", reason="Synthetic limitation")
             elif role == "rebuttal_planner":
                 payload = dict(tasks=[dict(question="Compare the groups?", design="Check the totals",
                                            files=["example.py"])], limitations="Synthetic fixture")
@@ -89,7 +89,7 @@ def campaign(project, tmp_path, monkeypatch):
             else:
                 payload = controller.backend.responder(role, inputs)
                 if role == "peer_review":
-                    payload["score"] = 6 if state.calls.count(role) == 1 else 8
+                    payload["score"] = state.peer_scores[state.calls.count(role) - 1]
             return AgentResult(payload=schema.model_validate(payload).model_dump(mode="json"),
                                model=project.config.model, backend="fixture", synthetic=True,
                                usage={"input_tokens": 2})
@@ -124,6 +124,7 @@ def campaign(project, tmp_path, monkeypatch):
 
 def test_resume_after_review_before_meta_reuses_frozen_search(campaign, monkeypatch):
     c = campaign
+    c.peer_scores = [8]
     c.stop = c.root / "round-000/scholarpeer.json"
     with pytest.raises(KeyboardInterrupt):
         c.run()
@@ -148,7 +149,7 @@ def test_unvalidated_experiments_cannot_advance_to_editing_or_rescoring(campaign
             c.run()
         assert len(c.experiments) == 4
         assert c.calls.count("experiment_critic") == 3
-        assert c.calls.count("peer_review") == c.calls.count("paper_meta") == 1
+        assert c.calls.count("peer_review") == 1 and "paper_meta" not in c.calls
         assert "draft_enhancer" not in c.calls
         assert c.dispatches == c.calls
 
@@ -172,10 +173,10 @@ def test_resume_after_experiment_and_edit_failures(campaign, issue):
     with pytest.raises(KeyboardInterrupt):
         c.run()
     assert c.calls[-4:] == ["rebuttal_coder", "experiment", "experiment_critic", "draft_enhancer"]
-    assert c.calls.count("peer_review") == 1 and c.calls.count("paper_meta") == 1
+    assert c.calls.count("peer_review") == 1 and "paper_meta" not in c.calls
     scores = c.run()
-    assert [(s["score"], s["meta"]) for s in scores] == [(6, "Refine"), (8, "Refine")]
-    assert c.calls.count("peer_review") == c.calls.count("paper_meta") == 2
+    assert [(s["score"], s["meta"]) for s in scores] == [(6, None), (8, "Accept")]
+    assert c.calls.count("peer_review") == 2 and c.calls.count("paper_meta") == 1
     assert sum(role.startswith("peer_") for role in c.calls) == 40
     assert len(c.experiments) == 2 and len(c.compiles) == (3 if issue == "compile" else 2)
     assert c.dispatches == c.calls
@@ -198,7 +199,7 @@ def test_resume_rejects_swapped_revision_inputs_before_new_review(campaign, chan
     with closing(Store(c.root)) as store:
         if changed in {"published_review", "verdict"}:
             record = store.json(store.get("round-000/verdict"))
-            record["meta"]["reason"] = "An unrelated evaluation"
+            record["review"]["summary"] = "An unrelated evaluation"
             if changed == "published_review":
                 (c.root / "round-000/review.json").write_bytes(canonical(record))
             else:

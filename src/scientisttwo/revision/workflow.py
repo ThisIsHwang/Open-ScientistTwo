@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from ..live.adapters import implementation_identity
 from ..live.output_contracts import AgentOutputError
+from ..models import Profile
 from ..research.live_pilot_cli import locked_store
 from ..research.paper import MetaVerdict, PAPER_PROMPTS
 from ..research.reviews import validate_live_review_scale
@@ -12,7 +13,14 @@ from ..research.scholarpeer.search import ScholarSearch
 from ..research.scholarpeer.workflow import CALLS, run_review
 from ..store import IntegrityError, canonical, digest, file_digest
 from .ledger import Ledger, guarded_transport, publish, write
+from .refinement import refine_method
 from .stages import compile_once, experiment_cycle, revise, visible
+
+
+PAPER = Profile.named("paper")
+SCHEDULE = dict(version="existing-paper-review-v2", threshold=PAPER.review_threshold,
+                peer_rounds=PAPER.peer_rounds, meta_rounds=PAPER.meta_rounds,
+                ablation_rounds=PAPER.ablation_rounds)
 
 
 def sources():
@@ -43,13 +51,30 @@ def bind(store, inputs, resume_with_fix):
         raise IntegrityError("Project, protocol or budget changed on resume")
     files = sources()
     versions = store.get("revision/versions", [])
-    if not versions or store.json(versions[-1]) != files:
-        if versions and not resume_with_fix:
-            raise IntegrityError("Source changed. Use the previous version or an explicit --resume-with-fix.")
+    changed = not versions or store.json(versions[-1]) != files
+    if changed and versions and not resume_with_fix:
+        raise IntegrityError("Source changed. Use the previous version or an explicit --resume-with-fix.")
+    # The input identity stays fixed. On an explicit v1 upgrade, retain old
+    # intermediate meta calls and any rebuttals already started, exactly once.
+    schedule = store.get("revision/schedule")
+    if not schedule:
+        if versions and (not resume_with_fix or "revision/refinement.py" in store.json(versions[-1])):
+            raise IntegrityError("Missing revision schedule")
+        def started(stage):
+            return sorted(row["key"].split("/")[2] for row in store.db.execute(
+                "SELECT key FROM metadata WHERE key GLOB ?", (f"request/model/round-*/{stage}/0",))
+                if len(row["key"].split("/")) == 5)
+        schedule = store.put_json(dict(policy=SCHEDULE, prior_meta=started("meta"),
+                                       prior_rebuttals=started("plan")))
+        store.set("revision/schedule", schedule)
+    if store.json(schedule)["policy"] != SCHEDULE:
+        raise IntegrityError("Revision schedule changed")
+    if changed:
         store.set("revision/versions", versions + [store.put_json(files)])
+    return store.json(schedule)
 
 
-def review_submission(ledger, folder, key, tex, pdf):
+def review_submission(ledger, folder, key, tex, pdf, *, final_peer, historical_meta):
     job = ledger.config.job(tex)
     paper = SimpleNamespace(title=job.title, abstract=SimpleNamespace(text=job.abstract))
     binding = dict(tex=digest(tex.encode()), pdf=digest(pdf), submission=digest(canonical(job)))
@@ -88,18 +113,57 @@ def review_submission(ledger, folder, key, tex, pdf):
     if not frozen:
         ledger.store.set(key + "/scholarpeer", ledger.store.put_json(trace))
     publish(folder / "scholarpeer.json", canonical(trace))
-    verdict = ledger.ask(key + "/meta", "paper_meta", dict(
-        instruction=PAPER_PROMPTS["paper_meta"], manuscript=dict(title=job.title, abstract=job.abstract,
-                                                                 format="existing LaTeX", **binding),
-        review=trace["review"], scholarpeer_ref=ledger.store.put_json(trace),
-        authoritative_manuscript=dict(latex=tex, binding=binding)), MetaVerdict)
-    return dict(binding=binding, review=trace["review"], meta=verdict.model_dump(),
+    meta = None
+    if historical_meta or final_peer or trace["review"]["score"] >= PAPER.review_threshold:
+        verdict = ledger.ask(key + "/meta", "paper_meta", dict(
+            instruction=PAPER_PROMPTS["paper_meta"], manuscript=dict(title=job.title, abstract=job.abstract,
+                                                                     format="existing LaTeX", **binding),
+            review=trace["review"], scholarpeer_ref=ledger.store.put_json(trace),
+            authoritative_manuscript=dict(latex=tex, binding=binding)), MetaVerdict)
+        meta = verdict.model_dump()
+    return dict(binding=binding, review=trace["review"], meta=meta,
                 offline_replay=True, calls=CALLS, synthetic=ledger.backend.synthetic)
 
 
+def finish(ledger, scores, key, outcome):
+    """Keep the last reviewed submission, including a non-accepting decision."""
+    store = ledger.store
+    result = dict(outcome=outcome, submission=scores[-1], verdict=store.get(key + "/verdict"),
+                  schedule=store.get("revision/schedule"), refinement=store.get(key + "/method"),
+                  synthetic=ledger.backend.synthetic)
+    ref = store.put_json(result)
+    if store.get("revision/result") not in (None, ref):
+        raise IntegrityError("Terminal revision outcome changed")
+    publish(store.root / "result.json", canonical(result))
+    store.set("revision/result", ref)
+    ledger.status("fixture_complete" if ledger.backend.synthetic else outcome, outcome=outcome, scores=scores)
+    return scores
+
+
+def refine(ledger, inputs, worker, folder, key, tex, review, meta, history, *, saved):
+    """Seal the comparison and attribution results before a method redraft."""
+    store = ledger.store
+    previous = store.get(key + "/method")
+    if (saved or store.get("revision/result")) and not previous:
+        raise IntegrityError("Missing method comparison")
+    with offline(ledger) if previous else nullcontext():
+        evidence, limits = refine_method(ledger, inputs, worker, folder, key, tex, review, meta, history)
+    if evidence and not all(item["valid"] for item in evidence):
+        raise IntegrityError("Unverified method evidence")
+    decision = dict(verdict=store.get(key + "/verdict"), evidence=evidence, limits=limits,
+                    promoted=bool(evidence))
+    if previous and store.json(previous) != decision:
+        raise IntegrityError("Method comparison changed")
+    publish(folder / "method-checkpoint.json", canonical(decision))
+    if not previous:
+        store.set(key + "/method", store.put_json(decision))
+    return evidence, limits
+
+
 def run(store, inputs, backend, worker, *, resume_with_fix=False):
-    bind(store, inputs, resume_with_fix)
+    schedule = bind(store, inputs, resume_with_fix)
     ledger = Ledger(store, inputs.config, backend)
+    ledger.replay = bool(store.get("revision/result"))
     history = []
     scores = []
     scores_path = store.root / "scores.json"
@@ -107,7 +171,7 @@ def run(store, inputs, backend, worker, *, resume_with_fix=False):
     if store.get("round-000/verdict") and not store.get("compiled/" + digest(tex.encode())):
         raise IntegrityError("Missing original compile checkpoint")
     pdf = compile_once(ledger, worker, tex)
-    index = 0
+    index = peer = methods = 0
     while True:
         inputs.check()
         key = f"round-{index:03d}"
@@ -122,14 +186,16 @@ def run(store, inputs, backend, worker, *, resume_with_fix=False):
             raise IntegrityError("Cannot rescore a prior submission")
         store.set(identity, key)
         report_key = key + "/verdict"
+        final_peer = peer >= PAPER.peer_rounds and key not in schedule["prior_rebuttals"]
+        options = dict(final_peer=final_peer, historical_meta=key in schedule["prior_meta"])
         if store.get(report_key):
             record = store.json(store.get(report_key))
             with offline(ledger):
-                expected = review_submission(ledger, folder, key, tex, pdf)
+                expected = review_submission(ledger, folder, key, tex, pdf, **options)
             if canonical(record) != canonical(expected):
                 raise IntegrityError("Review or meta-review checkpoint changed")
         else:
-            record = review_submission(ledger, folder, key, tex, pdf)
+            record = review_submission(ledger, folder, key, tex, pdf, **options)
             store.set(report_key, store.put_json(record))
         if (record["binding"]["tex"] != digest(tex.encode()) or record["binding"]["pdf"] != digest(pdf)
                 or record["synthetic"] != backend.synthetic or not record["offline_replay"]
@@ -140,32 +206,55 @@ def run(store, inputs, backend, worker, *, resume_with_fix=False):
         if trace["review"] != record["review"]:
             raise IntegrityError("ScholarPeer verdict changed")
         publish(folder / "scholarpeer.json", canonical(trace))
-        scores.append(dict(round=index, score=record["review"]["score"], meta=record["meta"]["decision"],
+        score = record["review"]["score"]
+        at_meta = final_peer or score >= PAPER.review_threshold
+        verdict = record["meta"]["decision"] if record["meta"] else None
+        scores.append(dict(round=index, score=score, meta=verdict, peer_round=peer,
+                           method_round=methods, meta_for_decision=at_meta,
                            **record["binding"]))
         # Reconstruct the prefix in memory. Do not truncate the published
         # trajectory while replaying the first rounds of a long campaign.
         if not store.get(f"round-{index + 1:03d}/verdict"):
             write(scores_path, scores)
-        if scores[-1]["score"] >= 8:
-            ledger.status("fixture_complete" if backend.synthetic else "threshold_reached", scores=scores)
-            return scores
         next_key = key + "/revision"
         saved = store.get(next_key)
+        args = (inputs, worker, folder, key, tex, record["review"], record["meta"], history)
+        if at_meta:
+            if verdict == "Accept":
+                return finish(ledger, scores, key, "meta_accepted")
+            if verdict != "Refine":
+                raise IntegrityError("Expected a final meta-review")
+            if methods >= PAPER.meta_rounds:
+                return finish(ledger, scores, key, "refinement_limit")
+            evidence, limits = refine(ledger, *args, saved=saved)
+            if not evidence:
+                return finish(ledger, scores, key, "retained_incumbent")
+            methods += 1
+            peer = 0
+        else:
+            with offline(ledger) if saved else nullcontext():
+                evidence, limits = experiment_cycle(ledger, *args)
+            peer += 1
         with offline(ledger) if saved else nullcontext():
-            evidence, limits = experiment_cycle(ledger, inputs, worker, folder, key, tex, record["review"],
-                                                record["meta"], history)
             new_tex, new_pdf = revise(ledger, inputs, worker, folder, key, tex, record["review"],
                                       record["meta"], evidence, limits)
         if digest(pdf) == digest(new_pdf):
             raise IntegrityError("Unchanged PDF")
         checkpoint = dict(source=store.put(new_tex.encode(), "tex"), pdf=store.put(new_pdf, "pdf"),
                           evidence=store.put_json(evidence), verdict=store.get(report_key))
+        if at_meta:
+            checkpoint["method"] = store.get(key + "/method")
         if saved:
             if store.json(saved) != checkpoint:
                 raise IntegrityError("Revision parent, evidence or compiled output changed")
         else:
             store.set(next_key, store.put_json(checkpoint))
-        history.extend(dict(id=item["id"], question=item["question"], valid=item["valid"])
-                       for item in store.json(checkpoint["evidence"]))
+        if at_meta:
+            # A later rebuttal must be able to run the promoted method, even
+            # though the original frozen archive predates that implementation.
+            history.extend(evidence)
+        else:
+            history.extend(dict(id=item["id"], question=item["question"], valid=item["valid"])
+                           for item in evidence)
         tex, pdf = new_tex, new_pdf
         index += 1

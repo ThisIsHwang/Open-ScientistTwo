@@ -15,7 +15,7 @@ from .ledger import check_allowance, confirm_timeout
 from .project import Inputs
 from .recovery import inspect_run
 from .sandbox import Worker
-from .workflow import bind, run
+from .workflow import SCHEDULE, bind, run
 
 app = typer.Typer(no_args_is_help=True, help="Review, run supplementary experiments and revise a TeX project.")
 
@@ -31,7 +31,8 @@ def check(manifest: Path, check_containers: bool = False):
     typer.echo(json.dumps(dict(project=digest(canonical(inputs.identity)), files=len(inputs.files),
                                model=inputs.config.model, writer=CODEX_WRITER_MODEL,
                                writer_effort=CODEX_WRITER_EFFORT,
-                               target=8, live_calls=0, containers=check_containers)))
+                               target=SCHEDULE["threshold"], schedule=SCHEDULE,
+                               live_calls=0, containers=check_containers)))
 
 
 @app.command()
@@ -63,7 +64,7 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
 def until_accept(manifest: Path, output: Path, allow_live: bool = False,
                  allow_experiments: bool = False, allow_literature_network: bool = False,
                  resume_with_fix: bool = False):
-    """Start or resume until ScholarPeer >= 8/10 or a budget or evidence gate stops the run."""
+    """Run bounded rebuttal and meta-refinement. Only a final meta Accept signals acceptance."""
     _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix, None)
 
 

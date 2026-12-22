@@ -1,14 +1,43 @@
 # Revise an existing paper
 
-`scientisttwo revision until-accept` is an optional extension for an existing
-manuscript. It uses the ScholarPeer v2 review workflow, Codex role selection,
-experiment and model budgets, and the paper meta-review prompt. It leaves the
-published discovery profile and its two rebuttal rounds unchanged. Each new
-round needs a successful supplementary execution, an affirmative experiment
-critique and a changed, compiled paper. The stop criterion is the first raw
-ScholarPeer score of at least 8/10. Each meta-review is reported separately.
-Repeated adaptation introduces selection bias. These scores cannot estimate
-conference acceptance or independent held-out performance.
+`scientisttwo revision until-accept` continues a supplied TeX manuscript using
+the review and method refinement schedule from [ScientistTwo §§3.5–3.6 and
+Appendix A.2](https://arxiv.org/html/2609.19644v1#S3.SS5). It shares the
+`paper` profile's limits. The discovery pipeline remains unchanged.
+
+1. ScholarPeer reviews the submitted version. Below 8/10 the controller plans,
+   runs and critiques supplementary experiments. It edits and recompiles the
+   paper using verified evidence and repeats the review. Each method gets an
+   initial review and at most two rebuttals.
+2. At a score of 8 or higher, or after the second rebuttal, the meta-reviewer
+   judges the last reviewed manuscript and its actual review. Only its
+   `Accept` ends the workflow with `meta_accepted`. A low score remains visible
+   even if the final meta-review accepts after both rebuttals.
+3. A `Refine` decision can trigger one method change per campaign. Before
+   execution the planner specifies a hypothesis, incumbent, objective,
+   direction, full evaluation population and protocol. The worker compares
+   both methods using the frozen materials. A strict measured gain and
+   favorable checks are required. The controller then plans matched component
+   removals and runs the same implementation for each control. The intact
+   result must reproduce. Attribution requires a measured loss on removal
+   and support from the ablation critic. Under [§3.4](https://arxiv.org/html/2609.19644v1#S3.SS4),
+   an ablation critique can request one further change within that method
+   cycle. It must strictly improve on the previous candidate, then undergo
+   a new ablation plan and evaluation. This does not reset the meta budget.
+4. A verified method change gets a new draft based on the existing source and
+   a fresh peer cycle, including its own final meta-review. An infeasible
+   comparison, tie, regression, invalid result or unsupported attribution
+   keeps the last reviewed manuscript (`retained_incumbent`). A second
+   `Refine` ends with `refinement_limit`. Neither outcome is acceptance.
+
+This adaptation preserves the supplied title and template and runs offline
+Python on a frozen archive. It cannot collect new observations. A descriptive
+study may have no defensible optimization objective. The controller checks
+arm sizes, unit digests, finite measured differences and code identity. The
+generated program reports these measurements. Model reviewers assess the
+meaning of the objective, data coverage and validity of the implementation.
+Independent scientific verification is still needed. Repeated adaptation
+introduces selection bias. Scores cannot estimate conference acceptance.
 
 ## Inputs
 
@@ -78,12 +107,17 @@ The manuscript editor uses `gpt-6.3-astra` with `high` reasoning. The
 
 Read `status.json` for the active operation and `scores.json` for the
 full trajectory. Each round contains the submitted TeX and PDF, ScholarPeer
-trace, review and meta decision. Below threshold it also retains the plan,
-generated Python, execution receipts, critique, evidence and proposed edits
-for the next round. Original data, reports, failed attempts and unfavorable
-results remain available. Budgets include failed dispatches. Tokens are an
-observed stop threshold, not a hard spending cap. Failed calls can have
-unknown usage.
+trace and review. Intermediate peer rounds have `meta: null`. The flag
+`meta_for_decision` identifies final meta-reviews. Plans, generated Python,
+execution receipts, critiques, evidence and edits remain in the parent
+round. Method comparisons and ablations use separate `method-*` files.
+`result.json` records the terminal outcome and the exact retained submission.
+An interruption or resource limit can leave a run without this file.
+Failed dispatches consume the original budget. Tokens are an observed stop
+threshold. A verified cancelled local Codex turn with no output can use the
+remaining retries. Such a call may incur charges of unknown size. An old
+timeout receipt without proof of cancellation requires the explicit
+termination check described below.
 
 Run the same command with the same input and output directories to resume.
 Recorded model and experiment results are reused. Unresolved in-flight calls
@@ -94,6 +128,16 @@ requests cannot reuse existing completions. Use a separate run for a
 different project or scientific protocol. An exhausted budget, unavailable
 execution, repeated invalid revisions or an integrity failure stops the loop
 without declaring acceptance.
+
+On the first explicit upgrade from the former score-only workflow, the
+controller freezes the historical meta calls and started rebuttals in the
+revision schedule. Existing intermediate meta-reviews remain attached to
+their manuscripts and their original downstream requests. They do not
+consume the final method refinement. The workflow replays the recorded
+prefix and counts prior rebuttals before making new calls. A saved score
+of 8 with a final `Refine` now continues to the method comparison within
+the original budget. Review the version change before using
+`--resume-with-fix`.
 
 ### Inspect a stopped run
 

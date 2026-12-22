@@ -12,7 +12,10 @@ for the method.
 Use [manuscript revision](docs/existing-paper.md) for a TeX manuscript and
 a shareable reproduction package. The optional `scientisttwo revision until-accept`
 command runs ScholarPeer, budgeted supplementary experiments, evidence checks,
-manuscript editing and re-review. Its stopping score is internal.
+manuscript editing and re-review. A score of 8/10 or two rebuttals leads
+to meta-review. A `Refine` decision allows one measured method change
+with matched ablation and re-review. Only a final meta `Accept` qualifies
+as internal acceptance.
 
 ## Run a study
 

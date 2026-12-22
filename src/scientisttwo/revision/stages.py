@@ -155,6 +155,15 @@ def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, his
 def revise(ledger, inputs, worker, folder, key, tex, review, meta, evidence, limits):
     feedback = {}
     cfg = inputs.config
+    change = ""
+    if any(e["id"].startswith(key + "/method/") for e in evidence):
+        change = (
+            " The method changed after meta-review. Redraft affected portions of the abstract, "
+            "motivation, method, evaluation, tables, limitations and conclusions consistently. "
+            "Distinguish the incumbent from the revised hypothesis and implementation. Explain the "
+            "matched comparison, all component removals and any adverse findings. Limit attribution "
+            "to the supported controls. Preserve the original study's scope and unaffected text."
+        )
     for attempt in range(4):
         revision = ledger.ask(f"{key}/write/{attempt}", "draft_enhancer", dict(
             instruction=(
@@ -166,7 +175,7 @@ def revise(ledger, inputs, worker, folder, key, tex, review, meta, evidence, lim
                 "report its relevant measured findings and limitations in the body. Never add internal IDs, "
                 "feedback, scores or reviewer-facing instructions to the paper. Never invent evidence or "
                 "citations. Keep negative findings and unresolved limitations. Address prior edit or TeX "
-                "errors by returning the complete corrected set of edits against the original."
+                "errors by returning the complete corrected set of edits against the original." + change
             ), guidelines=cfg.author_guidelines, pages=cfg.pages, review=review, meta_review=meta,
             evidence=evidence, unavailable=limits, previous_attempt=feedback,
             manuscript="\n".join(f"{i} | {line}" for i, line in enumerate(tex.splitlines(), 1))), Revision)

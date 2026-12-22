@@ -5,9 +5,9 @@ import time
 from pathlib import Path
 
 from ..integrations.paperorchestra.cli import readonly_campaign
-from ..store import IntegrityError
+from ..store import IntegrityError, canonical
 from .ledger import retry_allowed, terminated_timeout, verify_operations
-from .workflow import sources
+from .workflow import SCHEDULE, sources
 
 
 def existing(output: Path):
@@ -30,6 +30,35 @@ def _check_searches(root):
                 AND NOT EXISTS (SELECT 1 FROM calls WHERE calls.key = metadata.key)""")
             if any("retry_ready" not in json.loads(row["value"]) for row in pending):
                 raise IntegrityError("Unresolved literature request. Refusing duplicate search")
+
+
+def _outcome(store, terminal, count, schedule):
+    last = f"round-{count - 1:03d}"
+    ref = store.get(last + "/verdict")
+    path = store.root / "result.json"
+    if (not ref or not schedule or terminal["schedule"] != schedule or terminal["verdict"] != ref
+            or path.is_symlink() or path.read_bytes() != canonical(terminal)):
+        raise IntegrityError("Invalid terminal outcome")
+    submission = terminal["submission"]
+    verdict = store.json(ref)
+    meta = verdict["meta"]["decision"]
+    method = store.get(last + "/method")
+    if (submission["round"] != count - 1 or submission["meta_for_decision"] is not True
+            or submission["score"] != verdict["review"]["score"] or submission["meta"] != meta
+            or terminal["synthetic"] != verdict["synthetic"] or terminal["refinement"] != method
+            or any(submission[k] != v for k, v in verdict["binding"].items())):
+        raise IntegrityError("Terminal result does not match the last review")
+    if meta == "Accept" and not method:
+        expected = "meta_accepted"
+    elif meta == "Refine" and method and store.json(method)["promoted"] is False:
+        expected = "retained_incumbent"
+    elif meta == "Refine" and not method and submission["method_round"] == SCHEDULE["meta_rounds"]:
+        expected = "refinement_limit"
+    else:
+        raise IntegrityError("Unconfirmed final decision")
+    if terminal["outcome"] != expected:
+        raise IntegrityError("Outcome conflicts with the meta-review")
+    return expected
 
 
 def inspect_run(inputs, output):
@@ -75,12 +104,17 @@ def inspect_run(inputs, output):
                 if terminated_timeout(last, result, config):
                     action = "confirm_local_termination"
         verdicts = store.db.execute(
-            "SELECT value FROM metadata WHERE key GLOB 'round-*/verdict'").fetchall()
-        # This is a progress hint. Only the workflow can replay and validate the verdict.
-        if any(store.json(json.loads(row["value"]))["review"]["score"] >= 8 for row in verdicts):
-            state, action = "threshold_recorded", "inspect_scores"
+            "SELECT count(*) FROM metadata WHERE key GLOB 'round-*/verdict'").fetchone()[0]
+        # A peer score of eight closes a peer cycle, not the campaign. Only
+        # workflow replay can establish the underlying scientific decision.
+        schedule = store.get("revision/schedule")
+        if schedule and store.json(schedule)["policy"] != SCHEDULE:
+            raise IntegrityError("Revision schedule changed")
+        result = store.get("revision/result")
+        if result:
+            state, action = _outcome(store, store.json(result), verdicts, schedule), "inspect_result"
         return dict(state=state, action=action, source_changed=changed, deadline=deadline,
-                    verdicts=len(verdicts),
+                    verdicts=verdicts,
                     operations=counts, failed_operations=len(failed), observed_tokens=tokens,
                     unknown_usage=sum(r["kind"] == "model" for r in failed),
                     **({"operation": rows[-1]["key"]} if action == "confirm_local_termination" else {}))

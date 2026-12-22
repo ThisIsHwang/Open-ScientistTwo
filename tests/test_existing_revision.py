@@ -98,7 +98,8 @@ def test_real_review_repair_revision_rereview_and_replay(project, tmp_path, monk
             effort = "high" if role == "draft_enhancer" else "max"
             assert request["reasoning_effort"] == status["effort"] == effort
             if role == "paper_meta":
-                payload = dict(decision="Refine", reason="Fixture")
+                assert calls.count("peer_review") == 2
+                payload = dict(decision="Accept", reason="Fixture")
             elif role == "rebuttal_planner":
                 payload = dict(tasks=[dict(question="Which?", design="Test", files=["example.py"])],
                                limitations="No external data")
@@ -133,7 +134,9 @@ def test_real_review_repair_revision_rereview_and_replay(project, tmp_path, monk
             assert [s["score"] for s in scores] == [6, 8]
             assert len(experiments) == 2 and calls.count("peer_review") == 2
             assert sum(role.startswith("peer_") for role in calls) == 40
-            assert calls.count("draft_enhancer") == 1 and calls.count("paper_meta") == 2
+            assert calls.count("draft_enhancer") == 1 and calls.count("paper_meta") == 1
+            assert [s["meta"] for s in scores] == [None, "Accept"]
+            assert store.json(store.get("revision/result"))["outcome"] == "meta_accepted"
             count = len(calls)
             assert scores == workflow.run(store, project, Backend(), FakeWorker())
             assert len(calls) == count and len(experiments) == 2

@@ -1,4 +1,5 @@
 """Durable, role-bound dispatch with a common campaign budget."""
+from copy import copy
 import json
 import math
 import os
@@ -9,10 +10,12 @@ import time
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
-from ..backends import BackendError
+from ..backends import BackendError, CodexBackend, failure_diagnostic, jsonl_lines, strict_json_loads
 from ..live.output_contracts import AgentOutputError
 from ..live.runtime import Budget
 from ..models import AgentResult
+from ..process import run_process
+from ..research.codex_retry import timeout_evidence
 from ..research.literature import public_transport
 from ..research.writer_models import codex_effort, codex_model
 from ..store import IntegrityError, canonical, digest
@@ -78,6 +81,52 @@ def _model_tokens(result):
     return sum(counts)
 
 
+class _CancelledTurn(BackendError):
+    def __init__(self, pgid):
+        self.pgid = pgid
+        super().__init__(f"Verified cancellation of empty local Codex turn (group {pgid})")
+
+
+def _empty_turn(raw, reaped, output):
+    """Accept only an empty, response-only turn killed and reaped by our local runner."""
+    if (len(reaped) != 1 or type(reaped[0]) is not int or reaped[0] <= 0
+            or raw.stderr not in ("", "Reading prompt from stdin...\n")):
+        return False
+    try:
+        output.lstat()  # Includes symlinks and partial or empty response files.
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    else:
+        return False
+    try:
+        marker = timeout_evidence(raw, reaped, failure_diagnostic(raw.stdout, raw.stderr),
+                                  tools=False, response_only=True)
+        if not marker or marker["observed_tokens"] is not None:
+            return False
+        if "response_only_notices" in marker:
+            return True  # Strictly recognized transport notices on one empty turn.
+        events = list(map(strict_json_loads, jsonl_lines(raw.stdout)))
+        if len(events) == 2:
+            start = events.pop(0)
+            if (start.get("type") != "thread.started" or set(start) - {"type", "thread_id"}
+                    or "thread_id" in start and not re.fullmatch(
+                        r"[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}", start["thread_id"], re.I)):
+                return False
+        return events == [{"type": "turn.started"}]
+    except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
+        return False
+
+
+def _local_execution(argv, timeout, *, stdin):
+    reaped = []
+    raw = run_process(argv, timeout, stdin=stdin, on_timeout_reaped=reaped.append)
+    if raw.timed_out and _empty_turn(raw, reaped, Path(argv[argv.index("--output-last-message") + 1])):
+        raise _CancelledTurn(reaped[0])
+    return raw
+
+
 def _check_model(request, row, result, config, legacy):
     role, inputs, model = request["role"], request["inputs"], request["model"]
     if (not isinstance(role, str) or not role or not isinstance(inputs, dict)
@@ -90,7 +139,14 @@ def _check_model(request, row, result, config, legacy):
             or not old_writer and request.get("reasoning_effort", "max") != effort):
         raise IntegrityError("Recorded model or effort changed")
     if row["status"] == "failed":
-        if (set(result) != {"retry", "usage", "reason_sha256"}
+        fields = {"retry", "usage", "reason_sha256"}
+        if "cancelled_group" in result:
+            fields.add("cancelled_group")
+            pgid = result["cancelled_group"]
+            if (type(pgid) is not int or pgid <= 0 or result["retry"] is not True
+                    or result["reason_sha256"] != digest(str(_CancelledTurn(pgid)).encode())):
+                raise IntegrityError("Invalid cancellation receipt")
+        if (set(result) != fields
                 or type(result["retry"]) is not bool or result["usage"] is not None
                 or not re.fullmatch(r"[a-f0-9]{64}", result["reason_sha256"]) or row["tokens"]):
             raise IntegrityError("Invalid recorded model failure")
@@ -212,6 +268,10 @@ class Ledger:
         self.store = store
         self.config = config
         self.backend = backend
+        if type(backend) is CodexBackend and backend.executor is run_process and not backend.paper_harness:
+            # Do not change other users of this backend, including relays or tool runs.
+            self.backend = copy(backend)
+            self.backend.executor = _local_execution
         self.replay = False
         self.budget = Budget(store, config)
 
@@ -285,8 +345,12 @@ class Ledger:
                     retry = message.startswith(("Codex reported a failed turn", "Missing or invalid structured"))
                     retry = retry and not any(x in message for x in (
                         "rate_or_usage_limit", "model_unavailable", '"auth"', "tools_or_sandbox"))
-                    self.budget.finish(operation, "failed", dict(retry=retry, usage=None,
-                                       reason_sha256=digest(message.encode())), time.monotonic() - started)
+                    receipt = dict(retry=retry, usage=None, reason_sha256=digest(message.encode()))
+                    if isinstance(exc, _CancelledTurn):
+                        # Historical error hashes alone never establish successful cancellation.
+                        retry = True
+                        receipt.update(retry=True, cancelled_group=exc.pgid)
+                    self.budget.finish(operation, "failed", receipt, time.monotonic() - started)
                     if not retry or attempt == 3:
                         raise
                     time.sleep(3 * (attempt + 1))
