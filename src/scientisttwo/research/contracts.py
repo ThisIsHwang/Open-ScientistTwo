@@ -1,10 +1,11 @@
 """Structured scientific actions; descriptive prose does not authorize execution."""
 from typing import Literal
 from pydantic import Field, StrictInt, model_validator
+from pydantic.json_schema import SkipJsonSchema
 from ..models import CriticDecision, Record
 from ..live.parent_edits import MethodChange, ParentChangePlan, ParentPatch
 from ..live.models import Candidate, Hypothesis
-from ..live.supplementary import SupplementaryDiagnostic, ConcernDisposition
+from ..live.supplementary import ConcernDisposition, SupplementaryDiagnostic
 
 
 class BaselinePlan(Record):
@@ -261,5 +262,37 @@ class ReviewerTasks(PaperSupplementaryBatch):
     plans: list[ReviewerTask]
 
 
-def paper_supplementary_schema(workflow):
-    return ReviewerTasks if workflow.version == 2 else PaperSupplementaryDesigns
+class MetricDiagnostic(SupplementaryDiagnostic):
+    """Request one declared evaluator metric. Put rationale in the plan's purpose."""
+
+    kind: Literal["metric"]
+    metric: str = Field(pattern=r"\S", description="One exact name from action_contract.metrics.")
+    # No prose or parameters slot on the closed wire object. Keep the same
+    # domain defaults, validators and serialized handoff as every existing plan.
+    detail: SkipJsonSchema[None] = None
+    parameters: SkipJsonSchema[dict] = Field(default_factory=dict)
+
+
+class AnalysisDiagnostic(SupplementaryDiagnostic):
+    """Use only supported analyses. An 'other' request must describe its requirements in detail."""
+
+    kind: Literal["orientation_consistency", "paired_interval", "paired_differences",
+                  "classification", "regression_residuals", "timing_distribution", "input_consistency", "other"]
+
+
+class TypedReviewerTask(ReviewerTask):
+    # The provider supports anyOf. Disjoint kind values ensure a metric can
+    # never escape through a branch that permits prose or analysis parameters.
+    diagnostics: list[MetricDiagnostic | AnalysisDiagnostic] = Field(min_length=1, max_length=8)
+
+
+class TypedReviewerTasks(ReviewerTasks):
+    plans: list[TypedReviewerTask]
+
+
+def paper_supplementary_schema(workflow, *, recorded_schema=None):
+    if workflow.version != 2:
+        return PaperSupplementaryDesigns
+    if recorded_schema is not None and recorded_schema == ReviewerTasks.model_json_schema():
+        return ReviewerTasks
+    return TypedReviewerTasks

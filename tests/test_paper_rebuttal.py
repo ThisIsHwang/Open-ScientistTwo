@@ -9,7 +9,7 @@ from scientisttwo.live.models import Candidate
 from scientisttwo.live.output_contracts import AgentOutputError
 from scientisttwo.live.parent_audit import audit_parent_edits
 from scientisttwo.live.supplementary import PaperSupplementaryPlans, SupplementaryNegotiation
-from scientisttwo.research.contracts import PaperSupplementaryDesigns, SupplementaryDesigns
+from scientisttwo.research.contracts import PaperSupplementaryDesigns, ReviewerTasks, SupplementaryDesigns
 from scientisttwo.research.paper_audit import verify_paper
 from scientisttwo.research.score_replay import reported_observations
 from scientisttwo.store import IntegrityError
@@ -24,6 +24,39 @@ def campaign(tmp_path, monkeypatch):
         yield controller, store, roles
     finally:
         store.close()
+
+
+def test_billed_planner_replays_original_schema_and_inputs_without_redispatch(campaign, monkeypatch):
+    controller, store, _ = campaign
+    key = "method/0/rebuttal/0"
+    best = {"candidate": {"command": ["python", "train.py"], "description": "Fixture",
+                          "files": [{"path": "train.py", "content": "pass"}]}}
+    parent = {"files": best["candidate"]["files"], "new_files": []}
+    monkeypatch.setattr(controller, "parent_input", lambda _: (None, None, None, parent))
+    calls = []
+
+    def respond(role, inputs):
+        calls.append(role)
+        assert "metric_diagnostic_example" not in inputs["action_contract"]
+        assert "Omit detail and parameters" not in inputs["instruction"]
+        return {"plans": [], "unaddressed_concerns": []}
+
+    def request(seeds):
+        contract = controller.supplementary_contract(seeds)
+        inputs = {"concerns": [], "action_contract": contract}
+        return controller.research_supplementary_plans(key, best, inputs, seeds, contract["metrics"])
+
+    controller.backend.responder = respond
+    with monkeypatch.context() as patch:
+        patch.setattr("scientisttwo.research.contracts.paper_supplementary_schema",
+                      lambda *args, **kwargs: ReviewerTasks)
+        original = request([11])
+    raw = store.get("raw_request/" + key + "/plans")
+    assert store.json(raw)["schema"] == ReviewerTasks.model_json_schema()
+    assert request([11]) == original
+    with pytest.raises(IntegrityError, match="raw request changed"):
+        request([12])
+    assert calls == ["rebuttal_planner"]
 
 
 def test_full_feedback_multifile_execution_and_draft_enhancer(campaign):
@@ -62,6 +95,10 @@ def test_full_feedback_multifile_execution_and_draft_enhancer(campaign):
     assert state["outcome"] == "development_improvement", state
     assert len(planner) == 1
     assert planner[0]["action_contract"]["editable_existing_files"] == ["custom.py", "train.py"]
+    assert planner[0]["action_contract"]["metric_diagnostic_example"] == {
+        "kind": "metric", "metric": "mse"
+    }
+    assert "Omit detail and parameters for metrics" in planner[0]["instruction"]
     peer_ref = store.get("paper/peer/method/0/review/0")
     verdict = store.json(peer_ref)["review"]
     assert verdict["questions"] == ["More tests?"]

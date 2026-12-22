@@ -21,6 +21,7 @@ from scientisttwo.models import CriticDecision, Record, Refinement
 from scientisttwo.research.contracts import (
     AblationDesigns, BaselinePlan, ControlReview, FullSetHandoff, MethodDisposition,
     SelectionReview, SupplementaryDesigns, PaperSupplementaryDesigns, PaperSupplementaryBatch, RepeatHandoff,
+    ReviewerTasks, TypedReviewerTasks,
     EngineeredCandidate, EngineeredPatch, FullSetEngineering, PaperScalingHandoff, ResultComparison, SeedProposal,
 )
 from scientisttwo.research.agent_execution import ExecutionReceipt
@@ -62,7 +63,8 @@ ROLE_SCHEMAS = {
     "initial_drafter": [ManuscriptRecord], "writing_critic": [WritingCriticReview],
     "draft_enhancer": [ManuscriptRecord], "scientific_review": [ScientificReview],
     "rebuttal_coder": [ParentPatch, RepeatHandoff],
-    "rebuttal_planner": [SupplementaryDesigns, PaperSupplementaryDesigns, PaperSupplementaryBatch],
+    "rebuttal_planner": [SupplementaryDesigns, PaperSupplementaryDesigns, PaperSupplementaryBatch,
+                         ReviewerTasks, TypedReviewerTasks],
     "paperorchestra_model": [PaperOrchestraResponse],
     "paperorchestra_bindings": [PaperOrchestraBindings],
 }
@@ -117,6 +119,54 @@ print(json.dumps({{'type':'turn.completed','usage':{{'input_tokens':7,'output_to
 
 def test_all_current_research_roles_have_an_explicit_schema_test():
     assert set(ROLE_SCHEMAS) == set(PROMPTS)
+
+
+def test_planner_wire_disallows_prose_and_parameters_for_metrics_only(tmp_path):
+    codec = StructuredOutputCodec(TypedReviewerTasks.model_json_schema())
+    metric = dict(kind="metric", metric="accuracy", detail=None, parameters={})
+    analysis = dict(kind="paired_interval", metric="accuracy", detail="Use matched seeds",
+                    parameters={"confidence": 0.9})
+    plan = dict(id="check", concern_ids=["r1"], purpose="Measure variability", seed_count=3,
+                execution_kind="paired_control", evaluation_split="development",
+                change_plan={"changed_files": ["train.py"], "reason": "Remove auxiliary component"},
+                diagnostics=[metric, analysis])
+    payload = dict(plans=[plan], unaddressed_concerns=[])
+    wire = deepcopy(payload)
+    diagnostics = wire["plans"][0]["diagnostics"]
+    wire_metric = {"kind": "metric", "metric": "accuracy"}
+    diagnostics[0] = wire_metric
+    diagnostics[1]["parameters"] = json.dumps(analysis["parameters"])
+    # The CLI writes canonical, sorted JSON. The two object alternatives have
+    # distinct first keys even after sorting.
+    definitions = json.loads(canonical(codec.wire_schema))["$defs"]
+    assert list(definitions["MetricDiagnostic"]["properties"]) == ["kind", "metric"]
+    assert next(iter(definitions["AnalysisDiagnostic"]["properties"])) == "detail"
+    parsed = TypedReviewerTasks.model_validate(codec.decode_json(json.dumps(wire)))
+    assert parsed.model_dump() == payload
+    assert ReviewerTasks.model_validate(parsed.model_dump()).model_dump() == payload
+    assert TypedReviewerTasks.model_validate(payload) == parsed
+    cli, _ = fake_cli(tmp_path, json.dumps(wire))
+    backend = CodexBackend(tmp_path / "unused", "fake-model", executable=cli, allow_live=True)
+    result = backend.invoke("rebuttal_planner", {"purpose": "Fixture"}, TypedReviewerTasks)
+    assert result.payload == payload
+    assert backend.events[-1]["validated_payload_sha256"] == hashlib.sha256(canonical(payload)).hexdigest()
+    for invalid in ({"detail": "Also compute confidence intervals"}, {"metric": None},
+                    {"parameters": {"confidence": 0.9}}, {"parameters": "{}"}):
+        diagnostics[0] = dict(wire_metric, **invalid)
+        with pytest.raises(ValueError, match="union alternative"):
+            codec.decode_json(json.dumps(wire))
+        plan["diagnostics"][0] = diagnostics[0]
+        with pytest.raises(ValidationError):
+            TypedReviewerTasks.model_validate(payload)
+    plan["diagnostics"][0] = dict(metric, metric="   ")
+    with pytest.raises(ValidationError):
+        TypedReviewerTasks.model_validate(payload)
+    diagnostics[0] = wire_metric
+    for missing in ("detail", "parameters"):
+        broken = deepcopy(wire)
+        del broken["plans"][0]["diagnostics"][1][missing]
+        with pytest.raises(ValueError, match="union alternative"):
+            codec.decode_json(json.dumps(broken))
 
 
 @pytest.mark.parametrize("role,model", [(role, model) for role, models in ROLE_SCHEMAS.items() for model in models])
