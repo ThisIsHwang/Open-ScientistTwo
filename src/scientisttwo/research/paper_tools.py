@@ -126,7 +126,7 @@ def catalog(schema):
         _tool("list_files", "List supplied sources, diagnostics and staged paths.", {}, []),
         _tool(
             "read_file",
-            "Read a virtual file by path. Offset counts characters from zero.",
+            "Read by zero-based character offset. Stop when eof is true and next_offset is null.",
             {"path": text, "offset": {"type": "integer", "minimum": 0}},
             ["path"],
         ),
@@ -461,9 +461,12 @@ class Workspace:
             offset = args.get("offset", 0)
             if type(offset) is not int or offset < 0:
                 raise ValueError("Expected a nonnegative offset")
-            value = files[args["path"]][offset : offset + 16000]
+            source = files[args["path"]]
+            value = source[offset : offset + 16000]
             self.inspected |= bool(value) and (not self.sources or args["path"] in self.sources)
-            return {"text": value, "next_offset": offset + len(value)}
+            end = offset + len(value)
+            eof = end >= len(source)
+            return {"text": value, "next_offset": None if eof else end, "eof": eof}
         if tool == "search_text":
             query = args["query"]
             if not isinstance(query, str) or not 0 < len(query) <= 512:

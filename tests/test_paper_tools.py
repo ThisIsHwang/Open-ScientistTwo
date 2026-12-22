@@ -569,3 +569,28 @@ def test_pinned_parser_recovery_is_scoped_to_official_content_refinement():
     assert json.loads(_parse_refinement(raw))["json"] == {"error": "Invalid JSON format returned"}
     with pytest.raises(ValueError, match="complete LaTeX"):
         _parse_enhancement(raw.replace("{", "{}"))
+
+
+@pytest.mark.parametrize("size", [0, 15999, 16000, 16001, 32000, 32002])
+def test_read_file_terminates_at_eof(size):
+    workspace = tools.Workspace.__new__(tools.Workspace)
+    workspace.execution = workspace.inspected = False
+    workspace.staged = {}
+    workspace.original = {"note": "한" * size}
+    workspace.sources = {"note"}
+    offset = 0
+    while True:
+        chunk = workspace.call("read_file", {"path": "note", "offset": offset})
+        end = min(size, offset + 16000)
+        assert chunk["text"] == "한" * (end - offset)
+        assert chunk["eof"] is (end == size)
+        if chunk["eof"]:
+            assert chunk["next_offset"] is None
+            break
+        assert chunk["next_offset"] == end > offset
+        offset = end
+    assert workspace.inspected is bool(size)
+    for offset in (size, size + 1):
+        assert workspace.call("read_file", {"path": "note", "offset": offset}) == {
+            "text": "", "next_offset": None, "eof": True,
+        }
