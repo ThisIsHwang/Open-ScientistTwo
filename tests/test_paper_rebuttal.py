@@ -532,7 +532,8 @@ def test_unresolved_final_alignment_retains_review_but_cannot_certify_result(cam
     controller.backend.responder = respond
     state = controller.run()
     assert state["status"] == "blocked" and state["outcome"] == "paper_evidence_incomplete"
-    assert roles.count("paper_alignment") == 2
+    assert roles.count("paper_alignment") == 4
+    assert roles.count("paper_references") == 4
     assert roles.index("peer_summary") < roles.index("paper_meta") < roles.index("paper_alignment")
     assert store.get("paper/current_submission") and not store.get("paper/result")
     assert not store.get("paper/current_integrity") and not store.get("live_frozen")
@@ -573,4 +574,66 @@ def test_rebuttal_repeat_rejects_a_changed_command(campaign):
     assert not record["executions"] and not any(c["observation_ids"] for c in record["coverage"])
     assert not any(row["kind"] == "experiment" and key in row["key"]
                    for row in controller.budget.summary())
+    assert verify_paper(store, controller.config)[0]["verified_reviews"] == 2
+
+
+def test_final_edits_resume_from_last_audited_bundle_and_replay_every_step(campaign):
+    from scientisttwo.research.paper import FINAL_STAGES, integrity_stages
+    from scientisttwo.live.models import Draft
+
+    controller, store, roles = campaign
+    scripted = controller.backend.responder
+    draft = controller.draft
+
+    class Interruption(BaseException):
+        pass
+
+    def interrupt(key, *args, **kwargs):
+        if key == FINAL_STAGES[2]:
+            raise Interruption()
+        return draft(key, *args, **kwargs)
+
+    def respond(role, inputs):
+        output = scripted(role, inputs)
+        if role == "paper_alignment" and roles.count(role) <= 3:
+            output.update(supported=False, corrections=[f"Check claim {roles.count(role)}."])
+        return output
+
+    controller.backend.responder = respond
+    controller.draft = interrupt
+    with pytest.raises(Interruption):
+        controller.run()
+    assert integrity_stages(store) == list(FINAL_STAGES[:2])
+    controller.draft = draft
+    reviewed = store.json(store.get("paper/current_submission"))["bundle_ref"]
+    latest = Draft.model_validate(store.json(store.get("live_draft")))
+    controller.paper_final_review(controller.best, controller.downstream_evidence, latest)
+    assert roles.count("paper_alignment") == roles.count("paper_references") == 4
+    assert roles.count("paper_meta") == roles.count("rebuttal_coder") == 1
+    assert integrity_stages(store) == list(FINAL_STAGES)
+    from scientisttwo.research.scholarpeer.workflow import _verify_final_handoff
+    _verify_final_handoff(store, "method/0/review/1", reviewed)
+    store.set("paper/integrity/" + FINAL_STAGES[1], store.get("paper/integrity/" + FINAL_STAGES[0]))
+    with pytest.raises(IntegrityError):
+        _verify_final_handoff(store, "method/0/review/1", reviewed)
+
+
+def test_invalid_derivation_is_returned_to_reviewer_before_writer(campaign):
+    controller, store, roles = campaign
+    scripted = controller.backend.responder
+    controller.config.agent_output_retries = 3
+
+    def respond(role, inputs):
+        output = scripted(role, inputs)
+        if role == "paper_alignment":
+            if roles.count(role) == 1:
+                output["other_numbers"][0]["kind"] = "derived"
+            else:
+                assert "output_correction" in inputs
+        return output
+
+    controller.backend.responder = respond
+    state = controller.run()
+    assert state["outcome"] == "development_improvement", state
+    assert roles.count("paper_alignment") == 2 and roles.count("paper_references") == 1
     assert verify_paper(store, controller.config)[0]["verified_reviews"] == 2

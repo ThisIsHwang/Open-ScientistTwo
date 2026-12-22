@@ -387,8 +387,18 @@ includes a compliance check immediately after execution. A violating
 candidate cannot progress. After the final meta decision the retained
 submission undergoes a reference check against retrieved records and a
 coding-agent review against its actual implementation. The Writer can
-address findings once and the original checks run again. This placement and
-the one-edit bound are implementation choices for unspecified details.
+address outstanding findings in up to three successive edits, each based on
+the latest audited manuscript. Each edit is compiled and checked again.
+The paper leaves this bound unspecified. Each step retains its own source,
+feedback, tool receipts and verdict. The accepted method, data, original
+ScholarPeer review and measurements remain fixed throughout recovery.
+
+The coding agent checks the number index when staging an alignment report.
+Derived statistics need input observation IDs. Other non-score categories
+require an empty ID list. An incomplete or duplicate mapping is returned to
+the auditor for correction within the same tool session or the existing
+output-correction allowance. The validator never assigns evidence by value.
+A failed scientific finding still requires the Writer and a new review.
 Unresolved findings prevent delivery. ScholarPeer's original review remains
 attached to the exact manuscript it assessed.
 
@@ -447,7 +457,7 @@ and identified historical observations are in scope. Only archived manuscripts
 without this index use the conservative numeric search through history.
 
 `coe_report_refs` preserves the review before any Writer correction and
-the follow-up report when a correction occurred. `result_stands` requires a
+each follow-up report in order. `result_stands` requires a
 `pass` for score verification, specification compliance, reference
 verification and method-code alignment in `coe_checks`. Missing, failed and
 unverified dimensions leave the verdict false. This post-hoc assessment does

@@ -876,13 +876,7 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
 
 def _verify_final_handoff(store, key, reviewed_ref):
     """Keep the exact ScholarPeer submission even when the final Writer fixes it."""
-    from ..audit import _agent
-    from ..manuscript import read_manuscript, legacy_draft_view
-    from ..paper import (FINAL_CORRECTION, FINAL_REVIEW, final_writer_revision,
-                         finding_cleared, reference_packet)
-    from ...integrations.paperorchestra.citations import compiled_bibliography
-    from ...integrations.paperorchestra.manuscript_binding import verify_writer_bundle
-    from ...store import canonical
+    from ..paper import integrity_stages
 
     submission_ref = store.get("paper/current_submission")
     submission = store.json(submission_ref)
@@ -891,7 +885,10 @@ def _verify_final_handoff(store, key, reviewed_ref):
     final = store.json(final_ref)
     integrity_ref = store.get("paper/current_integrity")
     integrity = store.json(integrity_ref)
-    stage = FINAL_CORRECTION if final_ref != reviewed_ref else FINAL_REVIEW
+    stages = integrity_stages(store)
+    if not stages:
+        raise IntegrityError("Missing final review reports")
+    stage = stages[-1]
     fields = ("ledger_ref", "manuscript_ref", "latex_ref", "pdf_ref")
     if (submission_ref != store.get("paper/submission/" + key.replace("/review/", "/draft/"))
             or submission_ref != store.get("paper/meta_submission/" + key.split("/review/")[0] + "/meta")
@@ -905,26 +902,66 @@ def _verify_final_handoff(store, key, reviewed_ref):
                 "candidate_id", "ledger_ref", "evidence_ids", "observed", "screens", "specification",
                 "attribution", "comparisons_ref"))):
         raise IntegrityError("ScholarPeer submission differs from final review provenance")
-    if stage == FINAL_REVIEW:
-        return
+    previous = reviewed_ref
+    if len(stages) > 1:
+        from ..audit import _agent
+        first, _ = _agent(store, stages[0] + "/alignment")
+        last, _ = _agent(store, stage + "/alignment")
+        if not _same_alignment_evidence(first, last):
+            raise IntegrityError("Final correction changed the audited method or measurements")
+    for index, successor_stage in enumerate(stages[1:]):
+        successor = store.json(store.get("paper/integrity/" + successor_stage))["bundle_ref"]
+        verify_correction_step(store, submission_ref, previous, successor, index)
+        previous = successor
+    if previous != final_ref:
+        raise IntegrityError("Final manuscript differs from the correction chain")
 
-    # The editor receives the original source and the two actual findings,
-    # never a reconstruction from a later submission or unrelated codebase.
-    prior = store.json(store.get("paper/integrity/" + FINAL_REVIEW))
+
+def _same_alignment_evidence(first, last):
+    return all(first["inputs"].get(k) == last["inputs"].get(k) for k in (
+        "implementation", "public_sources", "problem", "published_target", "evidence",
+        "historical_measurements", "attribution"))
+
+
+def verify_correction_step(store, submission_ref, previous, successor, index):
+    """Verify one immutable report and the editor's exact input and output."""
+    from ..audit import _agent
+    from ..manuscript import read_manuscript, legacy_draft_view
+    from ..paper import (FINAL_STAGES, final_writer_revision,
+                         finding_cleared, reference_packet)
+    from ...integrations.paperorchestra.citations import compiled_bibliography
+    from ...integrations.paperorchestra.manuscript_binding import verify_writer_bundle
+    from ...store import canonical
+
+
+    submission = store.json(submission_ref)
+    reviewed = store.json(previous)
+    final = store.json(successor)
+    stage, next_stage = FINAL_STAGES[index:index + 2]
+    prior = store.json(store.get("paper/integrity/" + stage))
+    dynamic = ("bundle_ref", "manuscript_ref", "latex_ref", "pdf_ref")
+    if (prior.get("reviewed_submission_ref") != submission_ref
+            or prior.get("reviewed_bundle_ref") != submission["bundle_ref"]
+            or (not index and previous != submission["bundle_ref"])
+            or any(prior[k] != value for k, value in submission.items() if k not in dynamic)
+            or prior["bundle_ref"] != previous
+            or any(prior[k] != reviewed[k] for k in dynamic[1:])
+            or not reviewed["ledger_ref"] == submission["ledger_ref"] == final["ledger_ref"]):
+        raise IntegrityError("Correction changed the reviewed evidence or predecessor")
     ledger = store.json(reviewed["ledger_ref"])
     latex = store.read(reviewed["latex_ref"]).decode()
     bib = store.read(reviewed["bibliography_ref"]).decode()
     writer = store.json(reviewed["manifest_ref"])["writer"]
     compiled, issues = compiled_bibliography(store.json(writer["runtime_ref"]), ledger, allow_repair=True)
     packet = reference_packet(latex, bib, ledger["sources"], compiled)
-    reference, finding = _agent(store, FINAL_REVIEW + "/references")
+    reference, finding = _agent(store, stage + "/references")
     inputs = reference["inputs"]
     lookup = inputs["lookup"]
-    citations = {**lookup, "review": finding, "review_key": FINAL_REVIEW + "/references",
+    citations = {**lookup, "review": finding, "review_key": stage + "/references",
                  "corrections": [*lookup["corrections"], *finding["corrections"], *issues]}
-    alignment, judgment = _agent(store, FINAL_REVIEW + "/alignment")
+    alignment, judgment = _agent(store, stage + "/alignment")
     sent = alignment["inputs"]
-    current, _ = _agent(store, integrity["alignment_key"])
+    current, _ = _agent(store, FINAL_STAGES[0] + "/alignment")
     source = sent["authoritative_manuscript"]
     from ..score_claims import review_error, review_index
     score_issue = None
@@ -932,8 +969,7 @@ def _verify_final_handoff(store, key, reviewed_ref):
         score_issue = review_error(store, prior)
         if prior["score_review_error"] != score_issue or sent.get("score_numbers") != review_index(latex):
             raise IntegrityError("Prior numerical alignment differs from the submitted source")
-    if (any(prior[k] != value for k, value in submission.items())
-            or prior["alignment_key"] != FINAL_REVIEW + "/alignment"
+    if (prior["alignment_key"] != stage + "/alignment"
             or prior["citations"] != citations or prior["alignment"] != judgment
             or (not citations["corrections"] and finding_cleared(judgment) and not score_issue)
             or reference["role"] != "paper_references" or inputs["latex"] != latex
@@ -943,9 +979,7 @@ def _verify_final_handoff(store, key, reviewed_ref):
             or sent["manuscript"] != store.json(reviewed["manuscript_ref"])
             or source["latex"] != latex or source["binding"] != writer
             or any(source[k] != reviewed[k] for k in ("latex_ref", "pdf_ref", "manifest_ref"))
-            or any(sent.get(k) != current["inputs"].get(k) for k in (
-                "implementation", "public_sources", "problem", "published_target", "evidence",
-                "historical_measurements", "attribution"))):
+            or not _same_alignment_evidence(current, alignment)):
         raise IntegrityError("Final correction differs from the original integrity findings")
     manuscript = read_manuscript(store.json(reviewed["manuscript_ref"]))
     draft = legacy_draft_view(manuscript, ledger).model_copy(update={"manuscript_ref": reviewed["manuscript_ref"]})
@@ -956,7 +990,7 @@ def _verify_final_handoff(store, key, reviewed_ref):
     if (store.read(files["initial_manuscript.tex"]["ref"]) != latex.encode()
             or store.read(files["revision_feedback.txt"]["ref"]) != canonical({"manuscript_revision": revision})
             or store.json(final["manuscript_ref"])["concern_responses"] != sent["manuscript"]["concern_responses"]
-            or store.get("manuscript/" + FINAL_CORRECTION) != final["manuscript_ref"]
+            or store.get("manuscript/" + next_stage) != final["manuscript_ref"]
             or final["latex_ref"] == reviewed["latex_ref"]):
         raise IntegrityError("Final writer edit is not linked to the reviewed manuscript and findings")
 

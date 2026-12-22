@@ -254,6 +254,18 @@ FINAL_REVIEW = "paper/final-review"
 FINAL_CORRECTION = FINAL_REVIEW + "/integrity-correction"
 
 
+# Stable legacy keys for the first two reports. Every subsequent edit has
+# distinct writer, PDF, citation and alignment receipts.
+FINAL_STAGES = (FINAL_REVIEW, FINAL_CORRECTION, FINAL_CORRECTION + "-2", FINAL_CORRECTION + "-3")
+
+
+def integrity_stages(store):
+    stages = [k for k in FINAL_STAGES if store.get("paper/integrity/" + k)]
+    if stages != list(FINAL_STAGES[:len(stages)]):
+        raise IntegrityError("Gap in the final review history")
+    return stages
+
+
 def final_writer_revision(draft, ledger, latex, report, compiled_keys, issues):
     """A reproducible handoff of the precise final findings and retrieved alternatives."""
     from ..integrations.paperorchestra.controller_writer import _citation_feedback, _unknown_keys
@@ -262,6 +274,14 @@ def final_writer_revision(draft, ledger, latex, report, compiled_keys, issues):
     feedback = {"alignment": report["alignment"], "citations": citations}
     if report.get("score_review_error"):
         feedback["score_review_error"] = report["score_review_error"]
+    if report["alignment_key"] != FINAL_REVIEW + "/alignment":
+        feedback["repair_scope"] = (
+            "Work from the latest audited TeX. Address every outstanding finding including appendices, "
+            "captions, tables and source annotations. Where exact support is missing, remove or narrow "
+            "the claim. Distinguish author calculations from independently verified measurements. "
+            "Do not claim new experiments, evidence or verification. Keep unaffected figures unchanged. "
+            "The auditor owns the number-to-evidence map. Do not change valid measurements to fix its metadata."
+        )
     if citations["corrections"]:
         repair = _citation_feedback(ledger, citations, _unknown_keys(latex, ledger, compiled_keys), issues)
         feedback.update({key: repair[key] for key in ("unknown_keys", "compiler_issues", "retrieved_alternatives")})
@@ -735,11 +755,11 @@ class PaperStages:
         reviewed_ref = self.store.get("paper/current_submission")
         reviewed = self.store.json(reviewed_ref)
         peer = self.store.json(self.store.get("paper/current_peer"))
-        if (reviewed["bundle_ref"] != self.store.get("research_manuscript_bundle")
-                or reviewed["bundle_ref"] != peer["bundle_ref"]
+        active = self.store.get("research_manuscript_bundle")
+        if (reviewed["bundle_ref"] != peer["bundle_ref"]
                 or reviewed["candidate_id"] != best["id"]
                 or reviewed["evidence_ids"] != [obs.id for obs in evidence]
-                or reviewed["manuscript_ref"] != draft.manuscript_ref
+                or self.store.json(active)["manuscript_ref"] != draft.manuscript_ref
                 or reviewed["attribution"] != self.store.get("paper/current_attribution")):
             raise IntegrityError("Final review must retain the method and submission reviewed by ScholarPeer")
         material = [*self.baselines.values(), *evidence]
@@ -753,8 +773,30 @@ class PaperStages:
                 or approved_screen(self.store, obs) != reviewed["screens"][key]
                 for key, obs in originals.items())):
             raise IntegrityError("Final review evidence differs from the original submission")
-        for attempt in range(2):
-            stage = FINAL_REVIEW if not attempt else FINAL_CORRECTION
+        start = 0
+        if active != reviewed["bundle_ref"]:
+            from .scholarpeer.workflow import verify_correction_step
+
+            # A resumed controller may already point at an edited manuscript.
+            # Authenticate every handoff before skipping any paid work.
+            previous = reviewed["bundle_ref"]
+            for index, prior_stage in enumerate(integrity_stages(self.store)):
+                if index + 1 >= len(FINAL_STAGES):
+                    break
+                next_stage = FINAL_STAGES[index + 1]
+                manuscript_ref = self.store.get("manuscript/" + next_stage)
+                if not manuscript_ref:
+                    break
+                successor = self.store.get("paperorchestra-rendered/" + manuscript_ref)
+                verify_correction_step(self.store, reviewed_ref, previous, successor, index)
+                previous = successor
+                if previous == active:
+                    start = index + 1
+                    break
+            if not start:
+                raise IntegrityError("Current manuscript has no verified correction chain")
+        for attempt in range(start, len(FINAL_STAGES)):
+            stage = FINAL_STAGES[attempt]
             rendered = self.store.json(self.store.get("research_manuscript_bundle"))
             if (rendered["ledger_ref"] != reviewed["ledger_ref"]
                     or draft.manuscript_ref != rendered["manuscript_ref"]):
@@ -790,7 +832,21 @@ class PaperStages:
                 "attribution": self.store.json(self.store.get("paper/current_attribution")),
             }
             expected = canonical(alignment_inputs)
-            judgment = self.ask(stage + "/alignment", "paper_alignment", alignment_inputs, AlignmentFinding)
+            from .paper_tools import mapping_error
+
+            def validate_mapping(value):
+                error = mapping_error(alignment_inputs, value.model_dump())
+                if error:
+                    raise AgentOutputError(error)
+
+            # Old reviews are evidence, including their mistakes. Never change
+            # their paid request or apply a new acceptance contract retroactively.
+            key = stage + "/alignment"
+            legacy = self.store.get("request/" + key) and not self.store.get("alignment-map/" + key)
+            if not legacy:
+                self.store.set("alignment-map/" + key, 1)
+            judgment = self.ask(key, "paper_alignment", alignment_inputs, AlignmentFinding,
+                                validator=None if legacy else validate_mapping)
             # Bind the reviewed inputs, including transformed and fixed sources,
             # before this verdict can authorize publication or a writer edit.
             from .audit import _agent
@@ -816,14 +872,18 @@ class PaperStages:
             }
             report["score_review_error"] = review_error(self.store, report)
             ref = self.store.put_json(report, "paper-integrity")
+            if self.store.get("paper/integrity/" + stage) not in (None, ref):
+                raise IntegrityError("Final review changed during recovery")
             self.store.set("paper/integrity/" + stage, ref)
             if (finding_cleared(report["alignment"]) and not report["score_review_error"] and not citations["corrections"]
                     and checks["status"] == "pass" and report["specification"] and rendered["pdf_ref"]):
                 self.store.set("paper/current_integrity", ref)
                 return draft
-            if not attempt:
+            if attempt + 1 < len(FINAL_STAGES):
                 revision = final_writer_revision(draft, ledger, latex, report, compiled_keys, issues)
-                draft = self.draft(FINAL_CORRECTION, best, evidence, manuscript_revision=revision)
+                draft = self.draft(FINAL_STAGES[attempt + 1], best, evidence, manuscript_revision=revision)
+                if self.store.json(self.store.get("research_manuscript_bundle"))["latex_ref"] == rendered["latex_ref"]:
+                    raise EvidenceUnavailable("Writer returned unchanged source after an integrity finding")
         raise EvidenceUnavailable("Unresolved paper integrity findings after final correction")
 
     def paper_extract(self, best):

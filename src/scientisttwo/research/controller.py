@@ -2019,7 +2019,7 @@ class ResearchController(ResearchStages):
             if self.paper_mode:
                 # §§3.5–3.6 return the selected method and manuscript. Review
                 # the retained version even after a rejected meta refinement.
-                reviewed = self.store.get("research_manuscript_bundle")
+                reviewed = self.store.json(self.store.get("paper/current_submission"))["bundle_ref"]
                 self.paper_final_review(best, self.downstream_evidence, self.downstream_draft)
                 final = self.store.get("research_manuscript_bundle")
                 self.store.set("research_final_bundle", final)

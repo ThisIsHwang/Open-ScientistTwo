@@ -594,3 +594,31 @@ def test_read_file_terminates_at_eof(size):
         assert workspace.call("read_file", {"path": "note", "offset": offset}) == {
             "text": "", "next_offset": None, "eof": True,
         }
+
+
+def test_alignment_mapping_error_allows_restaging_within_one_turn(tmp_path):
+    inputs = {
+        "score_numbers": [[0], [1]],
+        "evidence": [{"id": "a", "status": "success"}],
+        "historical_measurements": {"b": {}},
+        "implementation": {"files": [{"path": "x.py", "content": "pass"}]},
+    }
+    report = dict(score_claims=[dict(positions=[0], observation_id="a")],
+                  other_numbers=[dict(positions=[1], kind="derived", reason="difference", observation_ids=[])])
+    data = dict(inputs=inputs, schema={"properties": dict.fromkeys(report)})
+    (tmp_path / "workspace.json").write_text(json.dumps(data))
+    workspace = tools.Workspace(tmp_path)
+    workspace.call("read_file", {"path": "x.py"})
+    with pytest.raises(ValueError, match="input observations"):
+        workspace.call("stage_artifact", report)
+    assert not (tmp_path / "staged.json").exists()
+    report["other_numbers"][0]["observation_ids"] = ["a", "bogus"]
+    with pytest.raises(ValueError, match="Unknown"):
+        workspace.call("stage_artifact", report)
+    report["other_numbers"][0]["observation_ids"] = ["a", "b"]
+    report["other_numbers"][0]["positions"] = [0]
+    with pytest.raises(ValueError, match="Repeated"):
+        workspace.call("stage_artifact", report)
+    report["other_numbers"][0]["positions"] = [1]
+    assert workspace.call("stage_artifact", report)["artifact_sha256"]
+    assert json.loads((tmp_path / "staged.json").read_text()) == report

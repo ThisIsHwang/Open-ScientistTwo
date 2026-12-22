@@ -103,6 +103,12 @@ def catalog(schema):
     text = {"type": "string"}
     submission = "Submit the complete role result for a receipt. Replaces any earlier submission."
     fields = schema["properties"]
+    if {"score_claims", "other_numbers"} <= fields.keys():
+        submission += (
+            " Cover each score_numbers ID once. For derived values list every source observation ID. "
+            "For other non-score categories use an empty list. Never invent IDs or relabel values to "
+            "pass validation. Flag unsupported text for correction. Restage after a mapping error."
+        )
     if {"files", "edits", "patch"}.intersection(fields):
         submission += (
             " When proposing code, supply self-contained, reproducible scripts within the "
@@ -349,6 +355,41 @@ def read_failure_reasons(directory, *, record=None):
         return []
 
 
+def mapping_error(inputs, alignment):
+    """Catch malformed index bookkeeping while the reviewer can still fix it.
+
+    Never choose a classification or a source on the reviewer's behalf.
+    A real discrepancy between the text and a measurement belongs to the Writer.
+    """
+    numbers = inputs["score_numbers"]
+    valid = {o["id"] for o in inputs["evidence"] if o.get("status") == "success"}
+    valid.update(inputs.get("historical_measurements", {}))
+    errors = []
+    seen = set()
+    for group in alignment["other_numbers"]:
+        ids = group["observation_ids"]
+        if (group["kind"] == "derived") != bool(ids) or not group["reason"].strip():
+            errors.append(f"IDs {group['positions'][:4]} need a reason and input observations "
+                          "for derived statistics only")
+        elif not set(ids) <= valid:
+            errors.append(f"Unknown input observations at IDs {group['positions'][:4]}")
+    for group in alignment["score_claims"]:
+        if group["observation_id"] not in valid:
+            errors.append(f"Unknown measurement at IDs {group['positions'][:4]}")
+    for group in (*alignment["score_claims"], *alignment["other_numbers"]):
+        for i in group["positions"]:
+            if type(i) is not int or not 0 <= i < len(numbers) or i in seen:
+                errors.append(f"Repeated or invalid number ID {i}")
+            else:
+                seen.add(i)
+    missing = sorted(set(range(len(numbers))) - seen)
+    if missing:
+        errors.append(f"Unclassified number IDs {missing[:12]}")
+    if errors:
+        return "Fix the alignment map. Keep all scientific findings. " + ". ".join(errors[:5])
+    return None
+
+
 class Workspace:
     def __init__(self, directory):
         self.directory = directory
@@ -375,6 +416,11 @@ class Workspace:
         raw = encode(artifact)
         if len(raw) > MAX_ARTIFACT:
             raise ValueError("Structured output exceeds the relay limit")
+        if ("score_numbers" in self.inputs and "evidence" in self.inputs
+                and "score_claims" in artifact and "other_numbers" in artifact):
+            error = mapping_error(self.inputs, artifact)
+            if error:
+                raise ValueError(error)
         if "revised_hypothesis" in artifact and not revises_hypothesis(
             self.inputs, artifact["revised_hypothesis"]
         ):

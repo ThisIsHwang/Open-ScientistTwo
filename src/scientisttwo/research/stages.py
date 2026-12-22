@@ -971,7 +971,15 @@ class ResearchStages(PaperStages, DiagnosticStages):
             # A refused method change may already have added trials to the
             # live history. Repair only the evidence and method actually reviewed.
             submission = self.store.json(self.store.get("paper/current_submission"))
-            if (submission["manuscript_ref"] != manuscript_revision["previous_draft"]["manuscript_ref"]
+            from .paper import FINAL_STAGES
+            index = FINAL_STAGES.index(key)
+            if not index:
+                raise IntegrityError("Initial review is not an edit")
+            prior = self.store.json(self.store.get("paper/integrity/" + FINAL_STAGES[index - 1]))
+            if (prior["reviewed_submission_ref"] != self.store.get("paper/current_submission")
+                    or prior["bundle_ref"] != self.store.get("research_manuscript_bundle")
+                    or prior["ledger_ref"] != submission["ledger_ref"]
+                    or prior["manuscript_ref"] != manuscript_revision["previous_draft"]["manuscript_ref"]
                     or submission["candidate_id"] != best["id"]
                     or submission["evidence_ids"] != [obs.id for obs in evidence]):
                 raise IntegrityError("Correction must retain the reviewed method and observations")
