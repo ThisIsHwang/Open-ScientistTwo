@@ -64,10 +64,10 @@ def campaign(tmp_path, monkeypatch):
     runner = SimpleNamespace(budget=Budget(store, config))
 
     def run(*, inputs=None, role="verify_limitations", key=KEY, schema=Answer,
-            executable=None, allow_timeout_retries=False):
+            executable=None, allow_timeout_retries=False, validator=None):
         def one_role(self):
             self.store.set("live_spec_ref", self.store.put_json(self.config))
-            return self.ask(key, role, inputs or {"evidence": "same"}, schema)
+            return self.ask(key, role, inputs or {"evidence": "same"}, schema, validator=validator)
 
         monkeypatch.setattr(ResearchController, "run", one_role)
         return live_pilot.run_prepared_live(
