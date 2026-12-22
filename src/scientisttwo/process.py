@@ -122,6 +122,10 @@ class BoundedOutputCapture:
         self.stream = tempfile.TemporaryFile(mode="w+b")
         self.error = None
 
+    @property
+    def raw_bytes(self):
+        return self.total
+
     def append(self, block):
         self.total += len(block)
         head = min(len(block), self.head_limit - self.head_size)
@@ -255,10 +259,13 @@ def run_process(
     poll_interval: float = 0.1,
     on_timeout_reaped: Callable[[int], None] | None = None,
     experiment_wait: ExperimentWait | None = None,
+    stdout_capture: Callable[[int], BoundedOutputCapture] = BoundedOutputCapture,
 ) -> ProcessResult:
     """Run argv with bounded capture and process-group cancellation.
 
-    max_output_bytes caps each stdout/stderr spool's raw bytes. Truncated output
+    max_output_bytes caps each default spool. A trusted stdout collector may
+    project records into a separately bounded spool and report the original
+    byte count via raw_bytes. Stderr always uses the default. Truncated output
     retains its head and tail with separate flags; structured consumers must reject
     truncation. Quota/monitor checks run at most every 0.5 seconds and at completion.
     Quota violation is distinct from timeout, even when a fast process exits first.
@@ -292,7 +299,7 @@ def run_process(
     initial = check_limits()
     if initial:
         return ProcessResult(-1, "", "", time.monotonic() - started, limit_exceeded=initial)
-    captures = [BoundedOutputCapture(max_output_bytes), BoundedOutputCapture(max_output_bytes)]
+    captures = [stdout_capture(max_output_bytes), BoundedOutputCapture(max_output_bytes)]
     proc, threads = None, []
     timed_out, limit_exceeded, killed = False, None, False
     try:
@@ -355,9 +362,9 @@ def run_process(
             captures[1].text(),
             time.monotonic() - started,
             timed_out=timed_out,
-            stdout_truncated=captures[0].total > max_output_bytes,
+            stdout_truncated=captures[0].total > captures[0].limit,
             stderr_truncated=captures[1].total > max_output_bytes,
-            stdout_bytes=captures[0].total,
+            stdout_bytes=captures[0].raw_bytes,
             stderr_bytes=captures[1].total,
             limit_exceeded=limit_exceeded,
         )

@@ -672,6 +672,15 @@ class LocalService:
                 reaped = []
                 options = ({"on_timeout_reaped": reaped.append}
                            if timeouts is not None and self.executor is run_process else {})
+                captures = []
+                if use_tools and self.executor is run_process:
+                    from ..research.event_capture import ToolEventCapture
+                    def capture(limit):
+                        stream = ToolEventCapture(limit)
+                        captures.append(stream)
+                        return stream
+
+                    options["stdout_capture"] = capture
                 # The claim is durable and the CLI is ready. A figure still owns
                 # its wave mutex and uses its own controller's SQLite connection.
                 if timeouts is not None and on_dispatch is not None:
@@ -704,6 +713,19 @@ class LocalService:
                     "jsonl": jsonl_diagnostic,
                     "agent_messages": structured_message_diagnostic(raw.stdout),
                 }
+                if captures:
+                    cli_diagnostics["tool_capture"] = {
+                        "version": 1, "projected_bytes": captures[0].total,
+                        "limit": captures[0].limit,
+                    }
+                    if raw.stdout_truncated:
+                        # Never infer the bill from a stitched head and tail.
+                        observed_tokens = None
+                        overflow = captures[0].overflow()
+                        if (overflow and not execution and not raw.code and not raw.timed_out
+                                and not raw.limit_exceeded and not raw.stderr_truncated):
+                            cli_diagnostics["workspace_overflow"] = overflow
+                            observed_tokens = sum(overflow["usage"].values())
                 if use_tools and not execution and (failures := paper_tools.read_failure_reasons(directory)):
                     sideband["workspace_read_failures"] = failures
                 if delivered is not None:
@@ -713,6 +735,8 @@ class LocalService:
                 if observed_tokens is None:
                     usage_status = "unknown"
                 result = asdict(raw)
+                if "workspace_overflow" in cli_diagnostics:
+                    result.update(code=125, limit_exceeded=RESPONSE_OVERFLOW)
                 if raw.limit_exceeded:
                     # As with stderr, preserve the original reason by digest only.
                     result["limit_exceeded"] = "Local process limit or capture failure"

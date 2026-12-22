@@ -118,3 +118,19 @@ development/final boundary, and any operator intervention. A budget-exhausted
 attempt can contain valid development measurements while failing the campaign's
 completion contract. Current live end-to-end and full 13-slot acceptance remain
 unverified; see [validation status](validation.md).
+
+### Observing direct tool runs
+
+The local paper relay strips MCP arguments and result bodies as each JSONL
+record arrives. Every tool event retains its type, server, name and status.
+The 4 MiB artifact limit remains separate from the 14 MiB projected event
+log and 16 MiB individual input record bound. A discarded overflow can use
+the existing three-retry allowance only for an isolated workspace call with
+a clean process exit, recognized events and exactly one final usage report.
+The experiment executor cannot be retried through this path. A stitched log
+is never a valid answer or a source of usage.
+
+`research.observer.observe` reads status independently of detailed verification.
+It publishes degraded health and retries failed reads, including foreground
+controller exit. Observing a failed call with unknown usage never authorizes a
+new dispatch.

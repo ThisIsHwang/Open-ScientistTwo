@@ -419,6 +419,29 @@ def _timeout(dispatch, process, output, request=None):
 
 def _retryable(dispatch, process, request):
     info = dispatch.get("cli_diagnostics") or {}
+    if "workspace_overflow" in info:
+        from . import paper_tools
+        from .event_capture import ToolEventCapture
+
+        marker = info["workspace_overflow"]
+        raw, capture, usage = info["original_process"], info["tool_capture"], marker["usage"]
+        _require(
+            paper_tools.enabled(request["role"], request["inputs"])
+            and request["role"] != paper_tools.EXECUTION_ROLE
+            and not raw["code"] and not raw["timed_out"] and not raw["limit_exceeded"]
+            and raw["stdout_truncated"] and not raw["stderr_truncated"]
+            and process["code"] == 125 and process["stdout_truncated"] and not process["timed_out"]
+            and process["limit_exceeded"] == relay.RESPONSE_OVERFLOW and not process["stdout"]
+            and capture["projected_bytes"] == marker["projected_bytes"]
+            and marker["projected_bytes"] > marker["limit"] == capture["limit"] == ToolEventCapture.COMPACT_LIMIT
+            and marker["records"] > marker["workspace_calls"] > 0
+            and set(usage) == {"input_tokens", "output_tokens"}
+            and all(type(v) is int and v >= 0 for v in usage.values())
+            and sum(usage.values()) == dispatch["observed_tokens"] > 0
+            and not {"paper_execution", "paper_transient", "paper_timeout", "paper_harness"}.intersection(info),
+            "invalid workspace capture overflow",
+        )
+        return True
     marker = info.get("paper_transient")
     if not marker:
         return False
@@ -606,7 +629,11 @@ def _check_rows(store, request, rows, *, output_ref=None):
                      "successful receipt does not match model output")
         else:
             _require(result.get("dispatch_id") == proof["request_id"]
-                     and (row["tokens"] is not None or proof["timeout"])
+                     # A settled failure can have no trustworthy usage. It
+                     # is observable without granting permission to spend.
+                     and (row["tokens"] is not None or proof["timeout"]
+                          or row["status"] == "failed" and not proof["cli_success"]
+                          and not proof["retryable"] and proof["output_sha256"] is None)
                      and result.get("usage_known") is (row["tokens"] is not None)
                      and result["observed_tokens"] == row["tokens"]
                      and result.get("timeout") is proof["timeout"]
