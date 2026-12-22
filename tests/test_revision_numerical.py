@@ -189,3 +189,53 @@ def test_fitted_numbers_require_distinct_verified_correction(project, tmp_path, 
             assert calls.count("numerical_auditor") == (3 if case == "wrong" else 1)
         assert before == calls
         assert not json.loads((store.root / "numbers-fit.json").read_text())["passed"]
+
+
+@pytest.mark.parametrize("bad", [False, True])
+def test_last_overflow_refits_with_independent_numeric_audit(project, tmp_path, bad):
+    from scientisttwo.revision.numeric import NumericalMismatch
+    from scientisttwo.revision.stages import correct_fitted
+
+    project.config = project.config.model_copy(update={"pages": 1})
+    calls = []
+    long = "This finding is measured with care. " * 6
+    short = "This finding is measured with care. " * 4
+    fitted = project.tex.replace("Initial missing evidence.", "\\section{Test}\n" + long + "0.543")
+    result = "0.111" if bad else "0.345"
+    def invoke(role, inputs, schema):
+        calls.append(role)
+        if "blocks" in inputs:
+            assert inputs["blocks"][0]["text"] == long + result
+            payload = dict(alternatives=[dict(line=6, text=short + result)])
+        elif role == "draft_enhancer":
+            value = result if inputs["previous_attempt"] else "0.999"
+            payload = dict(edits=[dict(start_line=6, end_line=6, replacement=long + value)],
+                           evidence_used=["result"], response_to_review="test")
+        else:
+            assert role == "numerical_auditor"
+            payload = dict(links=[link(line=6, literal=result)], context_only=[], issues=[])
+        return AgentResult(model=project.config.model, synthetic=True, backend="test", payload=payload, usage={})
+
+    def compile_paper(tex, seconds):
+        if long in tex:
+            raise ValueError("Compiled 2 pages, require 1. Rebalance the text.")
+        return tex.encode()
+
+    with closing(Store(tmp_path / "campaign")) as store:
+        bind(store, project, False, verify_numbers=True)
+        saved = store.root / "page-fit-selected.json"
+        saved.write_text("original")
+        for replay in (False, True):
+            ledger = Ledger(store, project.config, SimpleNamespace(invoke=invoke, synthetic=True))
+            ledger.replay = replay
+            args = (ledger, project, SimpleNamespace(compile=compile_paper), store.root, "round-000",
+                    project.tex, fitted, fitted.encode(), [dict(id="result", valid=True, measured={"results": [.34512]})],
+                    ["mismatch"])
+            if bad:
+                with pytest.raises(NumericalMismatch):
+                    correct_fitted(*args)
+            else:
+                assert short + result in correct_fitted(*args)[0]
+            assert (store.root / "correction-page-fit-selected.json").exists()
+            assert saved.read_text() == "original"
+        assert calls == ["draft_enhancer"] * 3 + ["numerical_auditor"]

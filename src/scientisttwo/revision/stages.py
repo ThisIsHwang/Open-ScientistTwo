@@ -8,7 +8,7 @@ from ..models import Record
 from ..store import IntegrityError, canonical, digest
 from .dispatch import DiscardedProgram
 from .extension import ArchiveTransition, activate
-from .fit import fit, overflow
+from .fit import fit, overflow, section_fit
 from .ledger import publish
 from .numeric import NumericalMismatch, changed_numbers, verify_draft
 from .project import public_text
@@ -369,7 +369,18 @@ def correct_fitted(ledger, inputs, worker, folder, key, parent, fitted, pdf, evi
         if rejected is not None:
             raise IntegrityError("Post-fit correction conflicts with earlier rejection")
         return corrected, compiled
-    raise RuntimeError("Post-fit numerical corrections exhausted. No new review dispatched.")
+    if previous["kind"] == "edit" and overflow(previous["problem"], cfg.pages):
+        # The last correction is already sealed. Refit its prose exactly once,
+        # without another correction attempt or a second vote on the old PDF.
+        draft = apply_edits(fitted, proposal, evidence, correction=True)
+        cfg.job(draft)
+        candidate, compiled = section_fit(ledger, worker, folder, key, draft, draft, parent,
+                                          cfg, evidence, compile_once, visible, prefix="correction-")
+        if visible(candidate) in seen or compiled == pdf or not changed_numbers(parent, candidate):
+            raise IntegrityError("Refit must retain a distinct correction with measurable findings")
+        verify_draft(ledger, inputs, worker, folder, key, "correction-refit", parent, candidate, compiled, evidence)
+        return candidate, compiled
+    raise RuntimeError("Post-fit numerical corrections exhausted. No new review dispatched.") from None
 
 
 def compile_once(ledger, worker, tex):

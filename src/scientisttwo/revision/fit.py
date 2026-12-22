@@ -292,7 +292,8 @@ def prose_blocks(tex):
             if sum(len(lines[j-1]) for j in indexes) >= 100}
 
 
-def section_fit(ledger, worker, folder, key, tex, original, parent, cfg, evidence, compile_once, visible):
+def section_fit(ledger, worker, folder, key, tex, original, parent, cfg, evidence, compile_once, visible,
+                *, prefix=""):
     """One bounded pass over disjoint paragraphs; never move across structural TeX."""
     from .numeric import literals
 
@@ -314,7 +315,7 @@ def section_fit(ledger, worker, folder, key, tex, original, parent, cfg, evidenc
         ids = ranked[chunk*32:(chunk+1)*32]
         if not ids:
             break
-        tag = f"section-fit-{chunk}"
+        tag = f"{prefix}section-fit-{chunk}"
         request = dict(
             instruction=(
                 "The manuscript still exceeds its page limit after line edits. Each block contains "
@@ -368,6 +369,7 @@ def section_fit(ledger, worker, folder, key, tex, original, parent, cfg, evidenc
                     raise IntegrityError("Unrecorded section fit failure") from exc
                 ledger.store.cache(record, binding, dict(problem=str(exc)[:2800]))
                 continue
-            publish(folder / "page-fit-selected.json", canonical({**binding, "pass": tag, "pdf": digest(pdf)}))
+            publish(folder / (prefix + "page-fit-selected.json"),
+                    canonical({**binding, "pass": tag, "pdf": digest(pdf)}))
             return candidate, pdf
     raise RuntimeError("No verified section fit. No new review dispatched.")

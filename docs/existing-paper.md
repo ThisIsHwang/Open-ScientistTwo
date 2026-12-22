@@ -369,7 +369,10 @@ corrections against the fitted text. The original rejection remains in
 `numbers-fit.json`. A distinct correction must compile within the page
 limit and pass the same check against the original parent and evidence.
 The controller retains separate `numbers-fit-fix-<attempt>.json` receipts
-for checked corrections. Exhaustion stops before scoring. This grants
+for checked corrections. If the last correction only overflows the page
+limit, it can use the same bounded section fitter once with separate
+`correction-` receipts. The resulting text must clear the original
+numerical check. Failure stops before scoring. This grants
 no additional votes, acceptance rules, rebuttal rounds or campaign budget.
 Selecting the right measurement and distinguishing background from new
 results still require judgment. The check does not extract raster figures,
