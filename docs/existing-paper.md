@@ -279,3 +279,12 @@ replace an absent source, revise the hypothesis, change the target or
 repeat an empirical decision. No earlier score is regenerated. The original
 result and failed proposal remain on disk. The linked continuation writes
 `method-resolved-*` receipts and `result-resolved.json` under the same limits.
+
+For a subsequent method refinement with a fully executed incumbent,
+`--discard-timed-out-rewrite` can also abandon a confirmed terminated
+full-source request before all transport retries are used. This forfeits
+the entire implementation slot. The next slot starts from numbered lines
+of the verified parent. The original parent is executed unchanged in the
+comparison. The new implementation must still pass full-set replication,
+a strict gain, controls and independent attribution checks. This option
+does not apply to an initial method with no verified implementation.

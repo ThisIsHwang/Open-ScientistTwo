@@ -56,7 +56,7 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
            retry_terminated_timeout: str | None = typer.Option(
                None, help="Confirm the named timed-out local Codex process group is gone and retry once."),
            discard_timed_out_rewrite: str | None = typer.Option(
-               None, help="Confirm termination of an exhausted full rewrite and use remaining edits only."),
+               None, help="Confirm termination of a full rewrite and spend remaining program slots on edits only."),
            discard_network_rewrite: Path | None = typer.Option(
                None, help="Confirm termination with the final network failure receipt and use remaining edits."),
            resolve_annotated_paths: bool = typer.Option(False, "--resolve-annotated-paths"),
@@ -110,7 +110,7 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
             raise typer.BadParameter("Expected a stopped model call after a network failure")
         if discard_timed_out_rewrite is not None and (
                 report["action"] != "confirm_discarded_rewrite" or report["operation"] != discard_timed_out_rewrite):
-            raise typer.BadParameter("Specify the exact exhausted rewrite operation")
+            raise typer.BadParameter("Specify the exact discarded rewrite operation")
         if report["state"] == "blocked" and not recovering:
             raise typer.BadParameter("Blocked revision. Inspect revision status before continuing")
     login = run_process(["codex", "login", "status"], 30)

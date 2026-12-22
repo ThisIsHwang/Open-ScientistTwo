@@ -59,12 +59,19 @@ def campaign(project, tmp_path):
                 else:
                     assert inputs["materials"] == {"example.py": "x = 1"}
                     payload = dict(proposal=state.plan, limitations="Only these units")
+            elif role == "full_set_engineer" and "numbered_source" in inputs:
+                assert inputs["source"] == digest(script.encode())
+                assert inputs["numbered_source"] == "1 | " + script
+                payload = dict(edits=[dict(start_line=1, end_line=1, replacement=adjusted)], rationale="Adjusted")
             elif role == "full_set_engineer":
                 assert inputs["files"] == {"example.py": "x = 1"}
                 if "incumbent_source" in inputs:
                     assert inputs["incumbent_source"] == script
                     assert inputs["plan"] == dict(state.plan, incumbent=state.plan["hypothesis"],
                                                   **state.change)
+                    if state.failure == "refinement_timeout":
+                        from scientisttwo.backends import BackendError
+                        raise BackendError("Codex invocation timed out. Response discarded.")
                     body = adjusted
                 else:
                     assert inputs["plan"] == state.plan
@@ -330,3 +337,30 @@ def test_ablation_refinement_cannot_lower_the_bar_or_extend_the_schedule(campaig
         c.repeat = output(1, "ablated", 0)
     assert not c.run()[0]
     assert len(c.trials) == executions and c.calls.count("method_disposition") == 2
+
+
+def test_terminated_method_rewrite_use_next_slot_and_replay(campaign, project, tmp_path):
+    from scientisttwo.backends import BackendError
+    from scientisttwo.revision.dispatch import confirm_discard
+    from scientisttwo.revision.ledger import verify_operations
+
+    project.config = project.config.model_copy(update={"model_seconds": 0})
+    c = campaign
+    c.judgments = ["Refine", "Good"]
+    c.failure = "refinement_timeout"
+    with closing(Store(tmp_path / "store")) as store:
+        store.set("revision/input", store.put_json(dict(project=dict(config=project.config.model_dump()))))
+    with pytest.raises(BackendError, match="timed out"):
+        c.run()
+    with pytest.raises(BackendError, match="Blocked"):
+        c.run()
+    with closing(Store(tmp_path / "store")) as store:
+        rows = verify_operations(store)
+        confirm_discard(store, rows, rows[-1]["key"], vars(project.config))
+    evidence, reason = c.run()
+    assert evidence and len(c.trials) == 4
+    assert (c.folder / "method-refinement-1-comparison-1-edits.json").exists()
+    c.replay = True
+    assert c.run() == (evidence, reason)
+    with closing(Store(tmp_path / "store")) as store:
+        assert verify_operations(store)[:len(rows)] == rows

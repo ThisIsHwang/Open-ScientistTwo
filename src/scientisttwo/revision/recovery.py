@@ -105,10 +105,10 @@ def inspect_run(inputs, output):
             if state != "budget_reached" and not discarded and (last["key"].endswith("/3")
                     or not retry_allowed(store, last, result, config)):
                 state, action = "blocked", "inspect_failed_call"
-                if terminated_timeout(last, result, config):
-                    action = "confirm_local_termination"
-                elif discarded_rewrite(last, request, result, config):
+                if discarded_rewrite(last, request, result, config):
                     action = "confirm_discarded_rewrite"
+                elif terminated_timeout(last, result, config):
+                    action = "confirm_local_termination"
         verdicts = store.db.execute(
             "SELECT count(*) FROM metadata WHERE key GLOB 'round-*/verdict'").fetchone()[0]
         # A peer score of eight closes a peer cycle, not the campaign. Only

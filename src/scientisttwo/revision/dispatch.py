@@ -104,7 +104,10 @@ def _repairable_rewrite(row, request):
 
 
 def discarded_rewrite(row, request, result, config):
-    return (_repairable_rewrite(row, request) and row["seconds"] >= config["model_seconds"]
+    method = (re.fullmatch(r"model/round-\d{3}/method/refinement-\d+/comparison-[0-2]/code/[0-3]", row["key"])
+              and row["kind"] == "model" and row["status"] == "failed"
+              and request["role"] == "full_set_engineer" and bool(request["inputs"].get("incumbent_source")))
+    return ((method or _repairable_rewrite(row, request)) and row["seconds"] >= config["model_seconds"]
             and result == dict(retry=False, usage=None, reason_sha256=digest(
                 b"Codex invocation timed out. Response discarded.")))
 

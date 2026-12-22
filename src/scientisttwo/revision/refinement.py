@@ -11,10 +11,11 @@ from ..research.contracts import ResultComparison
 from ..research.paper import Attribution
 from ..store import IntegrityError, canonical, digest
 from .paths import INVALID_PLAN, MARKER, method_name
+from .dispatch import DiscardedProgram
 from .ledger import Ledger, publish
 from .project import public_text
 from .sandbox import Worker
-from .stages import Judgment, Program
+from .stages import Judgment, Program, ProgramEdits, edit_program
 
 
 Text = Annotated[str, Field(pattern=r"\S", max_length=4000)]
@@ -144,10 +145,11 @@ def _candidate(cycle, inputs, common, proposal, parent):
     files = proposal.files
     incumbent = {} if parent is None else dict(incumbent_source=parent["implementation"])
     previous = {}
+    edit_base = None
     for attempt in range(4):
         name = f"comparison-{attempt}"
         excerpts = inputs.excerpts(files)
-        program = cycle.ledger.ask(f"{cycle.prefix}/{name}/code", "full_set_engineer", dict(
+        request = dict(
             **common, **incumbent, plan=plan, files=excerpts, previous=previous, instruction=(
                 "Implement the fixed proposal. Define evaluate(method, omit) in Python. The controller "
                 "calls it for ('revised', None) and ('incumbent', None), then in a separate run for "
@@ -165,7 +167,36 @@ def _candidate(cycle, inputs, common, proposal, parent):
                 "rows together below 40000 JSON characters. Execution uses python -I -B - in /work, "
                 "read-only /src, CPU, <2 GiB. Request essential additional_files with a comment in code "
                 f"or provide the full implementation with []. Time limit {inputs.config.experiment_seconds}s."
-            )), Program)
+            ))
+        if edit_base is None:
+            try:
+                program = cycle.ledger.ask(f"{cycle.prefix}/{name}/code", "full_set_engineer", request, Program)
+            except DiscardedProgram:
+                if not parent:
+                    raise IntegrityError("Missing method implementation for verified edits")
+                edit_base = parent["implementation"]
+                continue
+        else:
+            edits = cycle.ask(name + "-edits", "full_set_engineer", dict(
+                plan=plan, problem=previous, source=digest(edit_base.encode()),
+                incumbent_source=digest(parent["implementation"].encode()),
+                numbered_source="\n".join(f"{i} | {line}" for i, line in enumerate(edit_base.split("\n"), 1)),
+                instruction=(
+                    "Implement the frozen refinement as a small set of independent nonoverlapping edits "
+                    "against numbered_source. Use inclusive 1-based line numbers. Return full replacement "
+                    "lines with exact Python indentation and without prefixes. Empty text deletes lines. "
+                    "The controller runs the original intact incumbent before your revised program. "
+                    "Your edited source must also work alone for the new component removals. Preserve "
+                    "the matched evaluator, all seeds, coverage checks, data, scoring and diagnostics. "
+                    "Keep unchanged code intact. Do not reference _parent_arm. No external tools, printing, "
+                    "file requests or additional output. Implement the following contract via edits only. "
+                    + request["instruction"].split(" Request essential additional_files")[0]
+                    + f" Time limit {inputs.config.experiment_seconds}s.")), ProgramEdits)
+            try:
+                program = edit_program(edit_base, edits)
+            except ValueError as exc:
+                previous = dict(reason=str(exc))
+                continue
         if program.additional_files:
             files = program.additional_files + files
             previous = dict(reason="Requested excerpts supplied where available.")
@@ -178,7 +209,11 @@ def _candidate(cycle, inputs, common, proposal, parent):
                                                    parent=parent["source"] if parent else None))
         if execution["ok"]:
             break
-        previous = dict(code=code, execution=execution)
+        if edit_base is not None:
+            edit_base = body
+            previous = dict(execution=execution)
+        else:
+            previous = dict(code=code, execution=execution)
     else:
         raise _Retain("No executable full-set comparison within the implementation budget.")
 
