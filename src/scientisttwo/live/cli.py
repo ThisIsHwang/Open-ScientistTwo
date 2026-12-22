@@ -6,7 +6,7 @@ import shutil
 
 import typer
 
-from ..research.writer_models import routed_config
+from ..research.writer_models import routed_config, routed_effort_config
 from ..backends import CodexBackend
 from ..research.live_pilot_cli import app as pilot_app
 from ..process import run_process
@@ -483,6 +483,7 @@ def execute(config, output, allow_live, allow_literature_network=False, *, execu
                 backend = CodexBackend(
                     output / "agent", config.model, allow_live=True, timeout=config.call_seconds,
                     route_writing=routed_config(config),
+                    legacy_writer=routed_config(config) and not routed_effort_config(config),
                 )
                 state = LiveController(store, config, adapter, backend, runner, budget=budget,
                                        allow_network_literature=allow_literature_network).run()

@@ -25,7 +25,7 @@ from ..store import IntegrityError, canonical, digest, file_digest
 from ..studies import media_relay as relay
 from .literature import LiteratureConfig, SourceRecord
 from .policy import LOCAL_PAPER_MAX_TOKENS, PAPER_PROFILE, ResearchPolicy
-from .writer_models import codex_model, routed_config, writer_models
+from .writer_models import codex_effort, codex_model, routed_config, routed_effort_config, writer_models
 from . import codex_retry, controller_resume, paper_tools
 from ..providers.config import ModelProvider
 
@@ -35,16 +35,22 @@ INHERITED_ACCOUNTING_VERSION = "scientisttwo-inherited-model-accounting-v1"
 
 class LocalPilotPolicy(relay.RelayPolicy):
     """Local pilots may use the exact writer pair or a historical single model."""
+    legacy_writer = False
 
     def __post_init__(self):
         super().__post_init__()
-        if self.allowed_models not in ((self.model,), writer_models(self.model)):
+        if self.allowed_models not in ((self.model,), writer_models(self.model, legacy=self.legacy_writer)):
             raise relay.RelayError("Invalid direct pilot model policy")
 
     def model_for_request(self, role, inputs):
-        if self.allowed_models == writer_models(self.model):
-            return codex_model(self.model, role, inputs)
+        if self.allowed_models == writer_models(self.model, legacy=self.legacy_writer):
+            return codex_model(self.model, role, inputs, legacy=self.legacy_writer)
         return self.model
+
+    def effort_for_request(self, role, inputs):
+        if self.allowed_models == writer_models(self.model, legacy=self.legacy_writer):
+            return codex_effort(self.model, role, inputs, legacy=self.legacy_writer)
+        return super().effort_for_request(role, inputs)
 
 
 class LocalPaperPolicy(LocalPilotPolicy):
@@ -52,20 +58,34 @@ class LocalPaperPolicy(LocalPilotPolicy):
     MAX_TOKEN_THRESHOLD = LOCAL_PAPER_MAX_TOKENS
 
 
+class _LegacyPilotPolicy(LocalPilotPolicy):
+    legacy_writer = True
+
+
+class _LegacyPaperPolicy(LocalPaperPolicy):
+    legacy_writer = True
+
+
 def direct_policy_type(config):
+    # The base and writer can coincide. Their allowlist alone cannot identify the epoch.
     if config.workflow.profile == PAPER_PROFILE:
-        return LocalPaperPolicy
-    return LocalPilotPolicy if routed_config(config) else relay.RelayPolicy
+        return LocalPaperPolicy if routed_effort_config(config) else _LegacyPaperPolicy
+    if not routed_config(config):
+        return relay.RelayPolicy
+    return LocalPilotPolicy if routed_effort_config(config) else _LegacyPilotPolicy
 
 
 def direct_models(config):
-    return writer_models(config.model) if routed_config(config) else (config.model,)
+    if routed_config(config):
+        return writer_models(config.model, legacy=not routed_effort_config(config))
+    return (config.model,)
 
 
 def direct_policy_from_mapping(config, value):
     """Recover the policy under the source epoch that authorized these calls."""
     policy = direct_policy_type(config).from_mapping(value)
-    if policy.model != config.model or policy.allowed_models != direct_models(config):
+    if (policy.model != config.model or policy.allowed_models != direct_models(config)
+            or policy.source_sha256 != digest(canonical(config.implementation))):
         raise IntegrityError("Direct pilot models differ from the frozen implementation")
     return policy
 
@@ -119,6 +139,7 @@ def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=N
         if (claim.get("request_sha256") != identity or receipt.get("request_sha256") != identity
                 or receipt.get("status") != "completed" or not (known or unknown)
                 or receipt.get("synthetic") is not False or receipt.get("model") != request["model"]
+                or receipt.get("reasoning_effort") != policy.effort_for_wire(request)
                 or receipt.get("returncode") != process["code"]
                 or receipt.get("source_sha256", policy.source_sha256) != policy.source_sha256
                 or receipt.get("relay_sha256", policy.relay_sha256) != policy.relay_sha256
@@ -441,7 +462,7 @@ class DirectPilotExecutor:
         directory = Path(argv[argv.index("--cd") + 1])
         model = argv[argv.index("--model") + 1]
         images = [argv[index + 1] for index, value in enumerate(argv[:-1]) if value == "--image"]
-        if model not in self.policy.allowed_models or argv != relay.cli_argv("codex", directory, model, images=images):
+        if model not in self.policy.allowed_models:
             raise relay.RelayError("Direct pilot argv differs from the fixed local transport")
         relay.private_directory(directory)
         schema = relay.read_json(directory / "response-schema.json", relay.SCHEMA_LIMIT, private=False)
@@ -449,6 +470,9 @@ class DirectPilotExecutor:
         role = prompt["role"]
         if model != self.policy.model_for_request(role, prompt["inputs"]):
             raise relay.RelayError("Direct pilot model differs from the frozen policy for its role")
+        effort = self.policy.effort_for_request(role, prompt["inputs"])
+        if argv != relay.cli_argv("codex", directory, model, images=images, effort=effort):
+            raise relay.RelayError("Direct pilot argv differs from the fixed local transport")
         if role == paper_tools.EXECUTION_ROLE:
             from . import agent_execution
             if (self.accounting_store is None or file_digest(Path(agent_execution.__file__)) !=
@@ -595,6 +619,7 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
         backend = CodexBackend(store.root / "agent", config.model, allow_live=True,
                                timeout=config.call_seconds, executor=executor,
                                route_writing=routed_config(config),
+                               legacy_writer=routed_config(config) and not routed_effort_config(config),
                                paper_harness=config.workflow.profile == PAPER_PROFILE)
         controller = ResearchController(store, config, adapter, backend, runner, budget=runner.budget,
                                         allow_network_literature=allow_network_literature)

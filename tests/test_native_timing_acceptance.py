@@ -61,7 +61,7 @@ def _roles_fixture(store, config):
         relay.publish_new(entry / "claim.json", {"request": wire, "request_sha256": request_hash})
         relay.publish_new(entry / "dispatch.json", {"request_sha256": request_hash,
             "status": "completed", "usage_status": "known", "synthetic": False, "model": config.model,
-            "observed_tokens": 2, "returncode": 0, "started_at": now})
+            "reasoning_effort": "max", "observed_tokens": 2, "returncode": 0, "started_at": now})
         relay.publish_new(entry / "response.json", relay.response_envelope(wire, relay._result(0), "{}"))
     store.set("live_pilot_model_accounting", store.put_json({"ledger": str(ledger),
         "transport": "direct_local_no_queue", "policy": asdict(policy), "usage_complete": True,

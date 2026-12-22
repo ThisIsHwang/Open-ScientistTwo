@@ -19,7 +19,7 @@ from ..studies import media_relay as relay
 from ..tasks import load_task_adapter
 from .pilot_bridge import _aggregate
 from .policy import PAPER_PROFILE
-from .writer_models import codex_model, routed_config
+from .writer_models import codex_model, routed_config, routed_effort_config
 
 
 MANDATORY_ROLES = frozenset({
@@ -157,7 +157,8 @@ def _roles(store, config):
         key = row["key"][len("live-agent/"):]
         request = store.json(store.get("request/" + key))
         response = AgentResult.model_validate(store.json(row["output_ref"]))
-        model = codex_model(config.model, request["role"], request["inputs"]) if routed else config.model
+        model = (codex_model(config.model, request["role"], request["inputs"],
+                             legacy=not routed_effort_config(config)) if routed else config.model)
         if (response.synthetic or response.backend != _backend_name(config) or response.model != model
                 or routed and request.get("model") != model
                 or row["input_hash"] != digest(canonical(request))):
@@ -208,7 +209,9 @@ def _direct_model_accounting(store, config):
         if (entry.name != claim["request"]["request_id"] or claim["request_sha256"] != identity
                 or receipt["request_sha256"] != identity or receipt.get("status") != "completed"
                 or receipt.get("usage_status") != "known" or receipt.get("synthetic") is not False
-                or receipt.get("model") != claim["request"]["model"] or type(receipt.get("observed_tokens")) is not int
+                or receipt.get("model") != claim["request"]["model"]
+                or receipt.get("reasoning_effort") != policy.effort_for_wire(claim["request"])
+                or type(receipt.get("observed_tokens")) is not int
                 or receipt["observed_tokens"] < 0 or receipt["returncode"] != response["process"]["code"]):
             raise IntegrityError("Direct-model provenance, completion or token usage is unknown")
         records.append(receipt)

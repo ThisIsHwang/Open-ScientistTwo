@@ -8,12 +8,15 @@ import sqlite3
 
 import typer
 
-from ...research.writer_models import CODEX_WRITER_MODEL, codex_model
+from ...research.writer_models import (
+    CODEX_WRITER_EFFORT, CODEX_WRITER_MODEL, LEGACY_WRITER_MODEL, codex_effort, codex_model,
+)
 from ...store import IntegrityError, Store, file_digest
 from .evidence import (
     build_campaign_export_ledger, export_evidence_bundle, import_external_manuscript,
     verify_evidence_bundle,
 )
+from .runtime import CODEX_MAX_CALL_SECONDS, STANDALONE_MAX_SECONDS
 
 app = typer.Typer(no_args_is_help=True, help="Official PaperOrchestra agents with frozen development evidence. Models require explicit opt-in.")
 
@@ -75,12 +78,19 @@ def audit_output(output):
     binding = report.get("request_binding", {})
     if "writer_model" in binding and report["status"] == "success":
         base = binding["config"]["model_name"]
+        legacy = "writer_effort" not in binding
+        writer = LEGACY_WRITER_MODEL if legacy else CODEX_WRITER_MODEL
         if (binding["backend"] != "codex" or report["model"] != base
-                or binding["writer_model"] != CODEX_WRITER_MODEL):
+                or binding["writer_model"] != writer
+                or (not legacy and binding["writer_effort"] != CODEX_WRITER_EFFORT)):
             raise IntegrityError("Integration model policy changed")
         for path in (root / "model_calls").glob("*.json"):
             record = _load(path)
-            expected = codex_model(base, "paperorchestra_model", {"upstream_role": record["role"]})
+            inputs = {"upstream_role": record["role"]}
+            expected = codex_model(base, "paperorchestra_model", inputs, legacy=legacy)
+            effort = None if legacy else codex_effort(base, "paperorchestra_model", inputs)
+            if record.get("reasoning_effort") != effort:
+                raise IntegrityError("Integration reasoning effort differs from its role")
             if record.get("model_name") != expected or record.get("response_model_name") != expected:
                 raise IntegrityError("Integration model log differs from its role")
     return report
@@ -115,11 +125,14 @@ def run_command(
     compiler_image: str = typer.Option(..., help="Already-built PDF-tool image sha256 digest."),
     context: str | None = typer.Option(None, help="Existing Docker context."),
     backend: str = typer.Option("fixture", help="fixture or codex; default makes zero live calls."),
-    model: str | None = typer.Option(None, help=f"Codex base model. Manuscript writing uses {CODEX_WRITER_MODEL} at max."),
+    model: str | None = typer.Option(None, help=f"Codex base model. Manuscript writing uses {CODEX_WRITER_MODEL} at {CODEX_WRITER_EFFORT}."),
     allow_live: bool = typer.Option(False),
     max_calls: int = typer.Option(24, min=1, max=100),
     max_tokens: int = typer.Option(200_000, min=1, max=1_000_000),
-    timeout_seconds: int = typer.Option(900, min=10, max=3600),
+    timeout_seconds: int = typer.Option(STANDALONE_MAX_SECONDS, min=10, max=STANDALONE_MAX_SECONDS,
+                                       help="Total wall-clock budget for this standalone run."),
+    call_timeout_seconds: int = typer.Option(CODEX_MAX_CALL_SECONDS, min=1, max=CODEX_MAX_CALL_SECONDS,
+                                            help="Per Codex call, capped by the remaining run budget."),
     reflections: int = typer.Option(3, min=1, max=3),
 ):
     """Outline, draft, internal review/refinement and compile from frozen evidence.
@@ -154,17 +167,24 @@ def run_command(
                        path.name: file_digest(path) for path in sorted(Path(__file__).parent.glob("*.py"))}}
         if backend == "codex":
             binding["writer_model"] = CODEX_WRITER_MODEL
+            binding["writer_effort"] = CODEX_WRITER_EFFORT
+            binding["call_timeout_seconds"] = call_timeout_seconds
         if output.exists():
             report = audit_output(output)
             if report["status"] != "success":
                 raise ValueError("Prior output is incomplete; preserve it and choose a new directory")
-            if report.get("request_binding") != binding:
+            saved = report.get("request_binding", {})
+            # Standalone Codex runs without this field used a fixed 180-second limit.
+            if backend == "codex" and "call_timeout_seconds" not in saved:
+                saved = {**saved, "call_timeout_seconds": 180}
+            if saved != binding:
                 raise IntegrityError("Completed run belongs to different evidence, source, backend, or configuration")
             _emit({**report, "reused": True, "new_model_calls": 0, "new_experiments": 0})
             return
         pdf_tools = ContainerPdfTools(image_digest=compiler_image, context=context,
                                       budget_seconds=timeout_seconds, staging_root=output)
-        transport = (CodexTransport(model=model, allow_live=True, pdf_tools=pdf_tools)
+        transport = (CodexTransport(model=model, allow_live=True, pdf_tools=pdf_tools,
+                                    call_timeout=call_timeout_seconds)
                      if backend == "codex" else EvidenceFixtureTransport(materials))
         # The runtime owns exclusive destination creation and partial receipts.
         result = run_paperorchestra(upstream_root=upstream, materials_dir=materials,

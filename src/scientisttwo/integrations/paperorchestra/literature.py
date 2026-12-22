@@ -397,8 +397,9 @@ def _parallel_discovery(controller, tasks, cutoff, render, runtime, idea):
 
     class Synthesis:
         synthetic = transport.synthetic
-        # Resolve the same model before the worker seals its own call log.
+        # The worker and the replay must seal the same model and reasoning effort.
         model_for_role = transport.model_for_role
+        effort_for_role = transport.effort_for_role
 
         def __call__(self, request):
             if pending.done() or request.role != "literature_review" or request.media:
@@ -571,25 +572,26 @@ def prepare_literature(controller, key, best, ledger):
     return ref
 
 
-def replay_outline(store, key, request, plan, synthetic):
+def replay_outline(store, key, request, plan, synthetic, *, expected_effort=None):
     """Replay exactly the committed outline and charge its tokens once in the runtime."""
     # Discovery can add sources to the final ledger. Bind this request to
     # the pre-discovery evidence actually presented to the outline agent.
     if not plan.get("outline_ledger_ref"):
         raise IntegrityError("Missing committed outline evidence")
     return _replay(store, key, request, synthetic, plan["outline_call_ref"], "outline",
-                   "json", plan["prompt_sha256"], store.json(plan["outline_ledger_ref"]))
+                   "json", plan["prompt_sha256"], store.json(plan["outline_ledger_ref"]),
+                   expected_effort)
 
 
-def replay_synthesis(store, key, request, plan, synthetic, ledger):
+def replay_synthesis(store, key, request, plan, synthetic, ledger, *, expected_effort=None):
     proof = plan["synthesis"]
     if digest(canonical(ledger)) != proof["ledger_sha256"]:
         raise IntegrityError("Parallel synthesis used different manuscript evidence")
     return _replay(store, key, request, synthetic, proof["call_ref"], "literature_review",
-                   "latex", proof["prompt_sha256"], ledger)
+                   "latex", proof["prompt_sha256"], ledger, expected_effort)
 
 
-def _replay(store, key, request, synthetic, ref, role, kind, prompt_sha256, ledger):
+def _replay(store, key, request, synthetic, ref, role, kind, prompt_sha256, ledger, expected_effort):
     from .controller_writer import authoritative_evidence_inventory
     from .runtime import ModelResponse
 
@@ -611,6 +613,7 @@ def _replay(store, key, request, synthetic, ref, role, kind, prompt_sha256, ledg
         or record["role"] != role
         or record.get("model_name") != request.model_name
         or record.get("response_model_name") != request.model_name
+        or record.get("reasoning_effort") != expected_effort
         or record["synthetic"] != synthetic
         or result["synthetic"] != synthetic
         or result["model"] != request.model_name

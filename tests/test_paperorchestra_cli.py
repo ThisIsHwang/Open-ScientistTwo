@@ -269,3 +269,71 @@ def test_materials_replaced_during_execution_cannot_be_imported_as_original(mate
     report_path = output / "integration-result.json"
     if report_path.exists():
         assert json.loads(report_path.read_text())["status"] != "success"
+
+
+def test_standalone_codex_binds_call_and_run_timeouts(materials, fake_execution, tmp_path):
+    output = tmp_path / "codex-result"
+    args = run_args(materials, fake_execution, output, "--backend", "codex",
+                    "--model", "gpt-6.3-astra", "--allow-live")
+    first = RUNNER.invoke(cli.app, args)
+    assert first.exit_code == 0, first.output + repr(first.exception)
+    binding = cli.audit_output(output)["request_binding"]
+    assert binding["writer_model"] == binding["config"]["model_name"] == "gpt-6.3-astra"
+    assert binding["writer_effort"] == "high"
+    constructions = dict(fake_execution.constructions)
+    assert constructions["codex"]["call_timeout"] == binding["call_timeout_seconds"] == 6_000
+    assert constructions["pdf"]["budget_seconds"] == binding["config"]["timeout_seconds"] == 14_400
+    assert "timeout_seconds" not in constructions["pdf"]
+    same = RUNNER.invoke(cli.app, args + ["--call-timeout-seconds", "6000"])
+    assert same.exit_code == 0 and json.loads(same.output)["reused"]
+    changed = RUNNER.invoke(cli.app, args + ["--call-timeout-seconds", "5999"])
+    assert changed.exit_code == 2 and len(fake_execution.calls) == 1
+
+
+def test_standalone_legacy_timeout_requires_matching_request(materials, fake_execution, tmp_path):
+    output = tmp_path / "codex-legacy"
+    args = run_args(materials, fake_execution, output, "--backend", "codex",
+                    "--model", "gpt-6.3-astra", "--allow-live", "--timeout-seconds", "900")
+    explicit = args + ["--call-timeout-seconds", "180"]
+    assert RUNNER.invoke(cli.app, explicit).exit_code == 0
+    assert dict(fake_execution.constructions)["codex"]["call_timeout"] == 180
+    path = output / "integration-result.json"
+    report = json.loads(path.read_text())
+    assert report["request_binding"].pop("call_timeout_seconds") == 180
+    path.write_text(json.dumps(report))
+    assert RUNNER.invoke(cli.app, args).exit_code == 2
+    replay = RUNNER.invoke(cli.app, explicit)
+    assert replay.exit_code == 0 and json.loads(replay.output)["reused"], replay.output + repr(replay.exception)
+    assert len(fake_execution.calls) == 1 and json.loads(path.read_text()) == report
+
+
+@pytest.mark.parametrize(("option", "value"), [
+    ("--call-timeout-seconds", "0"), ("--call-timeout-seconds", "6001"),
+    ("--timeout-seconds", "14401"),
+])
+def test_invalid_standalone_budgets_do_not_start_work(materials, fake_execution, tmp_path,
+                                                       option, value):
+    output = tmp_path / "blocked-timeout"
+    args = run_args(materials, fake_execution, output, "--backend", "codex",
+                    "--model", "gpt-6.3-astra", "--allow-live", option, value)
+    assert RUNNER.invoke(cli.app, args).exit_code == 2
+    assert not output.exists() and not fake_execution.constructions
+
+
+def test_standalone_audit_rejects_swapped_efforts_with_same_model(materials, fake_execution, tmp_path):
+    output = tmp_path / "codex-role-audit"
+    model = "gpt-6.3-astra"
+    args = run_args(materials, fake_execution, output, "--backend", "codex",
+                    "--model", model, "--allow-live")
+    assert RUNNER.invoke(cli.app, args).exit_code == 0
+    calls = output / "model_calls"
+    calls.mkdir()
+    path = output / "integration-result.json"
+    report = json.loads(path.read_text())
+    for writer, reviewer, expected in (("high", "max", 0), ("max", "high", 2)):
+        for role, level in (("section_writing", writer), ("peer_review", reviewer)):
+            record = dict(model_name=model, response_model_name=model, role=role, reasoning_effort=level)
+            (calls / f"{role}.json").write_text(json.dumps(record))
+        report["files"] = cli._files(output)
+        path.write_text(json.dumps(report))
+        assert RUNNER.invoke(cli.app, ["audit", str(output)]).exit_code == expected

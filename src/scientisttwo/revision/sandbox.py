@@ -14,11 +14,16 @@ COMPILE = r"""
 set -eu
 cp -R /src/. .
 cat > manuscript.tex
-for pass in 1 2; do
+for pass in 1 2 3; do
+    # Two-column review styles can move line numbers into the text until
+    # lineno has read the settled page and column assignments.
+    if [ "$pass" = 3 ] && ! grep -q '^Package lineno Warning: Line number reference failed' manuscript.log; then
+        break
+    fi
     xelatex -no-shell-escape -interaction=nonstopmode -halt-on-error manuscript.tex > /tmp/build-log ||
         { tail -40 /tmp/build-log >&2; exit 1; }
 done
-if grep -E '^Overfull|^Missing character|LaTeX Warning: (Reference|Citation|There were undefined)' manuscript.log >&2; then
+if grep -E '^Overfull|^Missing character|^Package lineno Warning: Line number reference failed|LaTeX Warning: (Reference|Citation|There were undefined)' manuscript.log >&2; then
     exit 1
 fi
 pdfinfo manuscript.pdf | grep '^Pages:'

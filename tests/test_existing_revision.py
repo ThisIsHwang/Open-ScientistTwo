@@ -40,7 +40,10 @@ def project(tmp_path):
 def test_no_live_without_opt_ins_and_no_paths_outside_catalog(project, tmp_path):
     runner = CliRunner()
     path = str(project.root / "project.json")
-    assert runner.invoke(app, ["check", path]).exit_code == 0
+    check = runner.invoke(app, ["check", path])
+    assert check.exit_code == 0
+    policy = json.loads(check.stdout)
+    assert (policy["writer"], policy["writer_effort"]) == ("gpt-6.3-astra", "high")
     assert runner.invoke(app, ["until-accept", path, str(tmp_path / "out")]).exit_code != 0
     assert not (tmp_path / "out").exists()
     assert project.excerpts(["../project.json", "/tmp/test"]) == {}
@@ -90,6 +93,10 @@ def test_real_review_repair_revision_rereview_and_replay(project, tmp_path, monk
         def invoke(self, role, inputs, schema):
             calls.append(role)
             model = project.config.model
+            status = json.loads((store.root / "status.json").read_text())
+            request = store.json(store.get("request/" + status["operation"]))
+            effort = "high" if role == "draft_enhancer" else "max"
+            assert request["reasoning_effort"] == status["effort"] == effort
             if role == "paper_meta":
                 payload = dict(decision="Refine", reason="Fixture")
             elif role == "rebuttal_planner":
@@ -101,13 +108,14 @@ def test_real_review_repair_revision_rereview_and_replay(project, tmp_path, monk
             elif role == "experiment_critic":
                 payload = dict(valid=True, explanation="test only")
             elif role == "draft_enhancer":
-                model = "gpt-6.2-sol"
+                model = "gpt-6.3-astra"
                 assert inputs["evidence"][0]["measured"]["results"] == [5]
                 payload = revision()
             else:
                 payload = original.backend.responder(role, inputs)
                 if role == "peer_review":
                     payload["score"] = 6 if calls.count(role) == 1 else 8
+            assert request["model"] == status["model"] == model
             return AgentResult(payload=schema.model_validate(payload).model_dump(mode="json"),
                                model=model, backend="fixture", synthetic=True, usage={"input_tokens": 2})
 
@@ -136,6 +144,28 @@ def test_real_review_repair_revision_rereview_and_replay(project, tmp_path, monk
         fixture.close()
 
 
+def test_replay_accepts_historical_nonwriter_only_with_unchanged_effort(project, tmp_path):
+    class Backend:
+        synthetic = True
+
+    with closing(Store(tmp_path / "legacy")) as store:
+        ledger = Ledger(store, project.config, Backend())
+        ledger.replay = True
+        operation = "model/code/0"
+        original = dict(role="rebuttal_coder", inputs={}, schema=Program.model_json_schema(),
+                        model=project.config.model)
+        program = Program(code="# Historical fixture only", rationale="Test", additional_files=[])
+        result = AgentResult(payload=program.model_dump(), model=project.config.model,
+                             backend="fixture", synthetic=True, usage={"input_tokens": 2})
+        store.set("request/" + operation, store.put_json(original))
+        ledger.budget.reserve(operation, "model", original)
+        ledger.budget.finish(operation, "success", result, 0, 2)
+        assert ledger.ask("code", "rebuttal_coder", {}, Program) == program
+        store.set("request/" + operation, store.put_json(dict(original, reasoning_effort="high")))
+        with pytest.raises(IntegrityError, match="changed"):
+            ledger.ask("code", "rebuttal_coder", {}, Program)
+
+
 def test_confirmed_failure_is_retried_but_unknown_completion_is_not(project, tmp_path, monkeypatch):
     class Backend:
         synthetic = True
@@ -156,3 +186,30 @@ def test_confirmed_failure_is_retried_but_unknown_completion_is_not(project, tmp
         with pytest.raises(IntegrityError, match="Unknown completion"):
             ledger.ask("a", "rebuttal_coder", {}, Program)
         assert backend.count == 2
+
+
+@pytest.mark.parametrize("warn_through,passes,success", [(0, 2, True), (2, 3, True), (3, 3, False)])
+def test_review_line_numbers_must_settle_before_returning_pdf(tmp_path, warn_through, passes, success):
+    """Exercise the worker shell loop with an offline TeX stand-in."""
+    import subprocess
+
+    from scientisttwo.revision.sandbox import COMPILE
+
+    # Keep every test write in tmp_path. No host TeX installation is required.
+    commands = r"""
+xelatex() {
+    echo x >> calls
+    : > manuscript.log
+    if [ "$pass" -le "$warn_through" ]; then
+        echo 'Package lineno Warning: Line number reference failed, re-run to get it right.' > manuscript.log
+    fi
+}
+pdfinfo() { echo 'Pages: 1'; }
+base64() { echo 'result'; }
+"""
+    script = COMPILE.replace("cp -R /src/. .", ":").replace("/tmp/build-log", "build-log")
+    result = subprocess.run(["sh", "-c", f"warn_through={warn_through}\n" + commands + script],
+                            cwd=tmp_path, input="", capture_output=True, text=True)
+    assert (result.returncode == 0) == success
+    assert ("result" in result.stdout) == success
+    assert len((tmp_path / "calls").read_text().splitlines()) == passes

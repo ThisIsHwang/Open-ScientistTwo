@@ -30,7 +30,7 @@ import uuid
 from typing import ClassVar, TypedDict
 
 from ..backends import jsonl_lines, strict_json_loads
-from ..providers.config import CODEX_REASONING_CONFIG, REASONING_EFFORT
+from ..providers.config import REASONING_EFFORT
 
 
 def allowed_roles():
@@ -250,6 +250,13 @@ class RelayPolicy:
         """Queue policies always pin the selected base model."""
         return self.model
 
+    def effort_for_request(self, role, inputs):
+        return REASONING_EFFORT
+
+    def effort_for_wire(self, request):
+        """Resolve effort from the validated prompt, never a caller-supplied CLI flag."""
+        return self.effort_for_request(request["role"], strict_json_loads(request["prompt"])["inputs"])
+
     def verify_relay_source(self):
         if sha(Path(__file__).read_bytes()) != self.relay_sha256:
             raise RelayError("Relay implementation differs from the frozen source policy")
@@ -263,7 +270,7 @@ class RelayPolicy:
         return cls(**{**value, "allowed_models": tuple(value["allowed_models"])})
 
 
-def cli_argv(executable, directory, model, *, images=()):
+def cli_argv(executable, directory, model, *, images=(), effort=REASONING_EFFORT):
     directory = Path(directory)
     argv = [str(executable), "exec", "--json", "--ephemeral", "--ignore-user-config",
             "--strict-config", "--sandbox", "read-only", "--skip-git-repo-check", "--model",
@@ -271,7 +278,7 @@ def cli_argv(executable, directory, model, *, images=()):
             "--output-last-message", str(directory / "response.json")]
     for name in FEATURES:
         argv += ["--disable", name]
-    argv += ["-c", 'web_search="disabled"', "-c", CODEX_REASONING_CONFIG]
+    argv += ["-c", 'web_search="disabled"', "-c", f'model_reasoning_effort="{effort}"']
     for image in images:
         argv += ["--image", str(image)]
     return argv + ["-"]
@@ -574,6 +581,10 @@ class LocalService:
                 raise RelayError("A request ID was reused with different bytes")
             response = entry / "response.json"
             if response.exists():
+                receipt = read_json(entry / "dispatch.json", 16 * 1024)
+                if (receipt.get("request_sha256") != request_hash or receipt.get("model") != request["model"]
+                        or receipt.get("reasoning_effort") != self.policy.effort_for_wire(request)):
+                    raise RelayError("Completed dispatch differs from the model or effort policy")
                 result = read_json(response, RESPONSE_LIMIT)
                 validate_response(result, request)
                 return result
@@ -606,9 +617,11 @@ class LocalService:
             return response_envelope(request, _result(124, timed_out=True, stderr="Request deadline expired"))
         campaign_end = self.policy.expires_at
         runner_wait = 0.0
+        prompt = strict_json_loads(request["prompt"])
+        effort = self.policy.effort_for_request(request["role"], prompt["inputs"])
         if request["role"] == "experiment_executor":
             from ..research.agent_execution import active_execution
-            action = active_execution(strict_json_loads(request["prompt"])["inputs"])
+            action = active_execution(prompt["inputs"])
             campaign_end = min(campaign_end, time.time() + action.controller.budget.remaining())
         if sha(Path(self.executable).read_bytes()) != self.executable_sha256:
             raise RelayError("Local Codex executable changed after service initialization")
@@ -639,12 +652,11 @@ class LocalService:
                 result = _result(124, timed_out=True, stderr="Insufficient response transfer time")
                 output = None
             else:
-                argv = cli_argv(self.executable, directory, request["model"], images=images)
+                argv = cli_argv(self.executable, directory, request["model"], images=images, effort=effort)
                 use_tools = use_diagram = execution = False
                 delivered = None
                 if self.paper_harness:
                     from ..research import diagram, paper_tools
-                    prompt = strict_json_loads(request["prompt"])
                     use_tools = paper_tools.enabled(request["role"], prompt["inputs"])
                     use_diagram = diagram.enabled(request["role"], prompt["inputs"])
                     if use_diagram:
@@ -831,7 +843,7 @@ class LocalService:
             "token_stop_threshold_kind": "observed_after_call_not_hard_cap",
             "returncode": result["code"], "timed_out": result["timed_out"],
             "status": "completed", "synthetic": self.synthetic, "model": request["model"],
-            "reasoning_effort": REASONING_EFFORT,
+            "reasoning_effort": effort,
         })
         publish_new(entry / "response.json", response)
         return response

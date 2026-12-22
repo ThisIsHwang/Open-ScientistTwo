@@ -11,7 +11,7 @@ from ..live.output_contracts import AgentOutputError
 from ..live.runtime import Budget
 from ..models import AgentResult
 from ..research.literature import public_transport
-from ..research.writer_models import codex_model
+from ..research.writer_models import codex_effort, codex_model
 from ..store import IntegrityError, canonical, digest
 
 
@@ -80,14 +80,26 @@ class Ledger:
 
     def ask(self, key, role, inputs, schema, *, validator=None):
         model = codex_model(self.config.model, role, inputs)
-        original = dict(role=role, inputs=inputs, schema=schema.model_json_schema(), model=model)
+        effort = codex_effort(self.config.model, role, inputs)
+        original = dict(role=role, inputs=inputs, schema=schema.model_json_schema(),
+                        model=model, reasoning_effort=effort)
         if len(canonical(original)) > 1_500_000:
             raise ValueError("Reduce the submitted context")
         for attempt in range(4):
             operation = f"model/{key}/{attempt}"
-            if self.replay and not self.store.get("request/" + operation):
+            ref = self.store.get("request/" + operation)
+            if self.replay and not ref:
                 raise IntegrityError("No recorded invocation for offline replay")
-            previous = self.budget.reserve(operation, "model", original)
+            request = original
+            if ref:
+                saved = self.store.json(ref)
+                # Historical nonwriting calls always used max. Reuse their exact
+                # request hash without accepting an old manuscript edit as high.
+                if effort == "max" and "reasoning_effort" not in saved:
+                    request = {k: v for k, v in original.items() if k != "reasoning_effort"}
+                if canonical(saved) != canonical(request):
+                    raise IntegrityError("Recorded model request changed on resume")
+            previous = self.budget.reserve(operation, "model", request)
             if previous:
                 if not previous["result_ref"]:
                     raise IntegrityError("Unknown completion, refusing duplicate dispatch: " + operation)
@@ -101,7 +113,7 @@ class Ledger:
                 if self.replay:
                     raise IntegrityError("Missing operation during offline replay")
                 self.store.set("request/" + operation, self.store.put_json(original))
-                self.status("model", operation=operation, role=role, model=model, effort="max")
+                self.status("model", operation=operation, role=role, model=model, effort=effort)
                 self.backend.timeout = min(self.config.model_seconds, self.budget.remaining())
                 started = time.monotonic()
                 try:

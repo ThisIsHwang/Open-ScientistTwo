@@ -8,7 +8,7 @@ from ..backends import CodexBackend
 from ..process import run_process
 from ..research.literature import require_search_credentials
 from ..research.live_pilot_cli import locked_store
-from ..research.writer_models import CODEX_WRITER_MODEL
+from ..research.writer_models import CODEX_WRITER_EFFORT, CODEX_WRITER_MODEL
 from ..store import canonical, digest
 from .ledger import check_allowance
 from .project import Inputs
@@ -28,6 +28,7 @@ def check(manifest: Path, check_containers: bool = False):
         worker.compile(inputs.tex)
     typer.echo(json.dumps(dict(project=digest(canonical(inputs.identity)), files=len(inputs.files),
                                model=inputs.config.model, writer=CODEX_WRITER_MODEL,
+                               writer_effort=CODEX_WRITER_EFFORT,
                                target=8, live_calls=0, containers=check_containers)))
 
 

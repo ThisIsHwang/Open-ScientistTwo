@@ -23,7 +23,7 @@ from ...backends import CodexBackend
 from ...live.output_contracts import AgentOutputError
 from ...live.runtime import AmbiguousCall
 from ...models import Record
-from ...research.writer_models import backend_model
+from ...research.writer_models import backend_effort, backend_model
 from ...research.manuscript import (
     PUBLISHED_TARGET, SUBMISSION_FORMAT, ManuscriptRecord, PaperSubmission, RenderedManuscript,
     _bib_key, after_meta_integrity, read_manuscript,
@@ -408,6 +408,10 @@ class ControllerTransport:
         return backend_model(self.controller.backend, self.controller.config.model,
                              "paperorchestra_model", {"upstream_role": role})
 
+    def effort_for_role(self, role):
+        return backend_effort(self.controller.backend, self.controller.config.model,
+                              "paperorchestra_model", {"upstream_role": role})
+
     def route(self, request):
         """Inspect the next call without consuming a slot or running a callback."""
         if self.parallel_synthesis and (request.media or request.response_kind != "latex"):
@@ -436,10 +440,12 @@ class ControllerTransport:
                 self.before_dispatch()
             if route.replay:
                 from .literature import replay_outline, replay_synthesis
+                effort = self.effort_for_role(route.role)
                 if route.role == "outline":
-                    return replay_outline(store, key, request, self.literature_plan, self.synthetic)
+                    return replay_outline(store, key, request, self.literature_plan,
+                                          self.synthetic, expected_effort=effort)
                 return replay_synthesis(store, key, request, self.literature_plan,
-                                        self.synthetic, self.ledger)
+                                        self.synthetic, self.ledger, expected_effort=effort)
             media, images, total_bytes = [], [], 0
             if len(request.media) > 16:
                 raise IntegrityError("Too many writer media attachments")
@@ -1029,6 +1035,10 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
                            {"upstream_role": "section_writing"})
     if writer != config.model:
         identity["writer_model"] = writer
+    effort = backend_effort(controller.backend, config.model, "paperorchestra_model",
+                            {"upstream_role": "section_writing"})
+    if effort is not None:
+        identity["writer_effort"] = effort
     if getattr(controller, "paper_mode", False) and not controller.backend.synthetic:
         identity["bibliography_protocol"] = BIBLIOGRAPHY_PROTOCOL
     submission = getattr(controller, "paper_mode", False) and after_meta_integrity(store)

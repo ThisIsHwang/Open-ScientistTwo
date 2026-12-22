@@ -21,7 +21,9 @@ and the upstream response parsers from their original source. Only reviewed
 definitions execute. The provider SDKs and batch CLI stay outside the process.
 The research idea uses `idea_sparse.md`, as in the upstream batch entry point.
 The controller supplies a frozen experiment log, bibliography and receipts.
-Codex max handles the model requests. OpenAlex and Semantic Scholar handle
+Local Codex uses `gpt-6.3-astra` at `high` for authoring. The base model
+reviews the manuscript and checks page layout at `max`. The per-call logs
+record both model and effort. OpenAlex and Semantic Scholar handle
 discovery. Plots and PDF operations run in isolated containers.
 
 The original ICLR template is staged unchanged in `driver_template/`.
@@ -251,6 +253,15 @@ writing, add `--backend codex --model gpt-6.3-astra --allow-live` and set
 `--max-calls`, `--max-tokens` and `--timeout-seconds` for that command. Its
 budgets are independent of a research campaign. A completed call can cross the
 observed-token threshold.
+
+Standalone Codex calls can run for up to 6,000 seconds each. Use
+`--call-timeout-seconds` to set a shorter limit. The entire run, including
+PDF work, defaults to 14,400 seconds and cannot exceed that duration.
+Each call gets at most the remaining run time. The isolated PDF worker
+keeps its own shorter per-operation limit. Both Codex timeouts are part
+of the saved request. To reuse a receipt from before the per-call option,
+specify `--call-timeout-seconds 180` and the original `--timeout-seconds`.
+All other inputs and source hashes must still match.
 
 To inspect or use a local checkout of the pinned revision, supply
 `--paperorchestra-root PATH` to `live create` or `--upstream PATH` to

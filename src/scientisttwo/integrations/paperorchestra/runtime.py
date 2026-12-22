@@ -20,6 +20,8 @@ from types import ModuleType, SimpleNamespace
 from typing import Protocol
 
 
+STANDALONE_MAX_SECONDS = 14_400
+CODEX_MAX_CALL_SECONDS = 6_000
 
 UPSTREAM_REVISION = "4e3c0c0a9a8407653d751ca9f44e77dd7498e01b"
 UPSTREAM_URL = "https://github.com/google-research/paper-orchestra"
@@ -81,7 +83,7 @@ class RuntimeConfig:
     review_ensemble: int = 3
     max_model_calls: int = 24
     max_tokens: int = 200_000
-    timeout_seconds: float = 600
+    timeout_seconds: float = STANDALONE_MAX_SECONDS
     allow_live: bool = False
     allow_synthetic_pdf: bool = False
 
@@ -100,14 +102,14 @@ class RuntimeConfig:
             model_name=cfg.model,
             max_model_calls=cfg.max_calls if limit is None else limit,
             max_tokens=tokens if limit is None else min(tokens, 2_000_000),
-            timeout_seconds=seconds if limit is None else min(seconds, 14_400),
+            timeout_seconds=seconds if limit is None else min(seconds, STANDALONE_MAX_SECONDS),
             campaign=cfg if limit is None else None,
             allow_live=not controller.backend.synthetic,
             **options,
         )
 
     def __post_init__(self, campaign):
-        calls, tokens, seconds = (120, 2_000_000, 14_400) if campaign is None else (
+        calls, tokens, seconds = (120, 2_000_000, STANDALONE_MAX_SECONDS) if campaign is None else (
             campaign.max_calls, campaign.token_stop_threshold, campaign.campaign_seconds)
         if (not self.model_name or not 0 <= self.max_reflections <= 3
                 or not 1 <= self.review_ensemble <= 3
@@ -131,7 +133,7 @@ class ModelRequest:
     model_name: str
     response_kind: str
     media: tuple[MediaPart, ...] = ()
-    timeout_seconds: float = 120
+    timeout_seconds: float = CODEX_MAX_CALL_SECONDS
     revision_source: dict | None = None
 
 
@@ -448,6 +450,9 @@ class _Runtime:
                   "synthetic": self.transport.synthetic, "prompt": request.prompt,
                   "media": [{"path": str(x.path.relative_to(self.output)),
                              "mime_type": x.mime_type, "sha256": x.sha256} for x in media]}
+        effort = getattr(self.transport, "effort_for_role", None)
+        if effort is not None and (level := effort(role)) is not None:
+            record["reasoning_effort"] = level
         if revision_source is not None:
             record["revision_source"] = dict(revision_source)
         self.calls.append(record)
@@ -739,6 +744,11 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
     resolve = getattr(transport, "model_for_role", None)
     if resolve is not None and (writer := resolve("section_writing")) != config.model_name:
         report["writer_model"] = writer
+    effort = getattr(transport, "effort_for_role", None)
+    if effort is not None and (level := effort("section_writing")) is not None:
+        report["writer_effort"] = level
+    if hasattr(transport, "call_timeout"):
+        report["call_timeout_seconds"] = transport.call_timeout
     if initial_bytes is not None:
         (output / "initial_manuscript.tex").write_bytes(initial_bytes)
         (output / "revision_feedback.txt").write_text(revision_feedback)

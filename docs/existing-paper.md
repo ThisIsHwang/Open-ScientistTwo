@@ -71,8 +71,10 @@ login in Codex CLI, OPENALEX_API_KEY and SEMANTIC_SCHOLAR_API_KEY in the
 controller environment. The default free-index guard requires a verified
 remaining daily OpenAlex allowance and zero prepaid balance before requests.
 It cannot guarantee provider billing. Codex plan usage is separate. The
-default research model is gpt-6.3-astra. The manuscript editor uses
-gpt-6.2-sol. Both use max reasoning.
+default research model is `gpt-6.3-astra`. ScholarPeer, the meta-reviewer
+and the experiment roles use the research model with `max` reasoning.
+The manuscript editor uses `gpt-6.3-astra` with `high` reasoning. The
+`revision check` output includes `writer` and `writer_effort`.
 
 Read `status.json` for the active operation and `scores.json` for the
 full trajectory. Each round contains the submitted TeX and PDF, ScholarPeer

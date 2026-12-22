@@ -2,10 +2,9 @@
 
 The same research controller can use Codex CLI, the OpenAI Responses API, the
 Anthropic Messages API, or an OpenAI-compatible Chat Completions endpoint.
-Select one provider and model per campaign. The selected backend handles the
-research roles and, when enabled, PaperOrchestra's writing and review calls.
-Frozen suite assignments may select different providers; per-role model routing
-is not part of this interface.
+Select a provider and base model for the campaign. New local Codex studies
+apply a [writing policy](scientisttwo.md#codex-workspace) to authoring roles.
+API providers and fixed-model queues keep the configured model.
 
 | `provider.kind` | Transport | Authentication configuration |
 | --- | --- | --- |
@@ -22,13 +21,15 @@ revision remain separate responsibilities.
 
 ## Reasoning effort
 
-This project fixes `provider.reasoning_effort` at `"max"`. Omitting the field
-selects the same value. Other values fail validation. The preflight check
-prints the requested effort without sending a model request.
+The provider setting `provider.reasoning_effort` defaults to `"max"` and
+rejects other values. Local Codex has a separate role policy for writing.
+Preflight reports the base effort. Check the individual dispatch receipts
+to see which effort each role used.
 
-| Transport | Setting sent with every call |
+| Transport | Reasoning setting |
 | --- | --- |
-| Codex CLI, local and relayed | `-c 'model_reasoning_effort="max"'` |
+| Local Codex manuscript writing and revision | `-c 'model_reasoning_effort="high"'` |
+| Other local Codex roles and fixed-model relays | `-c 'model_reasoning_effort="max"'` |
 | OpenAI Responses | `reasoning.effort` set to `max` |
 | OpenAI-compatible Chat Completions | `reasoning_effort` set to `max` |
 | Anthropic Messages | `output_config.effort` set to `max` |

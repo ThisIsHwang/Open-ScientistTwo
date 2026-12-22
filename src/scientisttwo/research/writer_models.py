@@ -1,21 +1,21 @@
-"""Codex model selection for new local writing runs, independent of manuscript text."""
+"""Codex model and reasoning policy for new runs and frozen local campaigns."""
 
 from collections.abc import Mapping
 from typing import Final
 
+from ..providers.config import REASONING_EFFORT
 from ..store import IntegrityError
+from .writer_effort import CODEX_WRITER_EFFORT, writing_role
 
 
-CODEX_WRITER_MODEL: Final = "gpt-6.2-sol"
-WRITER_ROLES: Final = frozenset({"draft", "initial_drafter", "draft_enhancer"})
-PAPERORCHESTRA_WRITER_ROLES: Final = frozenset({
-    "outline", "literature_review", "section_writing", "content_refinement", "format_revision",
-})
+CODEX_WRITER_MODEL: Final = "gpt-6.3-astra"
+LEGACY_WRITER_MODEL: Final = "gpt-6.2-sol"
 
 
-def writer_models(base: str) -> tuple[str, ...]:
+def writer_models(base: str, *, legacy=False) -> tuple[str, ...]:
     """Only the base and the authoring model may be admitted to a local ledger."""
-    return (base,) if base == CODEX_WRITER_MODEL else (base, CODEX_WRITER_MODEL)
+    writer = LEGACY_WRITER_MODEL if legacy else CODEX_WRITER_MODEL
+    return (base,) if base == writer else (base, writer)
 
 
 def routed_config(config) -> bool:
@@ -26,15 +26,20 @@ def routed_config(config) -> bool:
     )
 
 
-def codex_model(base: str, role: str, inputs: Mapping) -> str:
-    """Select by controller role only. Review, experiments and drawing keep the base."""
-    if role in WRITER_ROLES:
-        return CODEX_WRITER_MODEL
-    if role == "paperorchestra_model":
-        upstream = inputs.get("upstream_role")
-        if isinstance(upstream, str) and upstream in PAPERORCHESTRA_WRITER_ROLES:
-            return CODEX_WRITER_MODEL
+def routed_effort_config(config) -> bool:
+    """The previous two-model policy predates role-specific reasoning."""
+    return routed_config(config) and "research/writer_effort.py" in config.implementation
+
+
+def codex_model(base: str, role: str, inputs: Mapping, *, legacy=False) -> str:
+    if writing_role(role, inputs):
+        return LEGACY_WRITER_MODEL if legacy else CODEX_WRITER_MODEL
     return base
+
+
+def codex_effort(base: str, role: str, inputs: Mapping, *, legacy=False) -> str:
+    """Even when both roles use the same model, review keeps the study effort."""
+    return CODEX_WRITER_EFFORT if not legacy and writing_role(role, inputs) else REASONING_EFFORT
 
 
 def backend_model(backend, base: str, role: str, inputs: Mapping) -> str:
@@ -43,5 +48,15 @@ def backend_model(backend, base: str, role: str, inputs: Mapping) -> str:
     if resolve is None:
         return base
     if getattr(backend, "model", base) != base:
+        raise IntegrityError("Backend base model differs from the campaign model")
+    return resolve(role, inputs)
+
+
+def backend_effort(backend, base: str, role: str, inputs: Mapping) -> str | None:
+    """Only current local Codex writers add effort fields to sealed artifacts."""
+    resolve = getattr(backend, "effort_for_request", None)
+    if resolve is None or not getattr(backend, "route_writing", False) or backend.legacy_writer:
+        return None
+    if backend.model != base:
         raise IntegrityError("Backend base model differs from the campaign model")
     return resolve(role, inputs)

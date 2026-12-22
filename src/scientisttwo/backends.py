@@ -10,8 +10,8 @@ from typing import Protocol
 
 from .models import AgentResult
 from .process import run_process
-from .providers.config import CODEX_REASONING_CONFIG
-from .research.writer_models import codex_model
+from .providers.config import CODEX_REASONING_CONFIG as CODEX_REASONING_CONFIG, REASONING_EFFORT
+from .research.writer_models import codex_effort, codex_model
 from .store import canonical
 
 
@@ -516,8 +516,10 @@ class CodexBackend:
         executor=run_process,
         paper_harness=False,
         route_writing=False,
+        legacy_writer=False,
     ):
         self.route_writing = route_writing
+        self.legacy_writer = legacy_writer
         self.paper_harness = paper_harness
         self.workspace, self.model = workspace, model
         self.executable, self.allow_live = executable, allow_live
@@ -526,7 +528,14 @@ class CodexBackend:
 
     def model_for_request(self, role, inputs):
         # Keep the configured model immutable across concurrent writer and figure calls.
-        return codex_model(self.model, role, inputs) if self.route_writing else self.model
+        if self.route_writing:
+            return codex_model(self.model, role, inputs, legacy=self.legacy_writer)
+        return self.model
+
+    def effort_for_request(self, role, inputs):
+        if self.route_writing:
+            return codex_effort(self.model, role, inputs, legacy=self.legacy_writer)
+        return REASONING_EFFORT
 
     def invoke(self, role, inputs, output_schema):
         if not self.allow_live:
@@ -623,7 +632,8 @@ class CodexBackend:
         ):
             argv += ["--disable", feature]
         # Codex ignores the user's config here. Set the effort for every role explicitly.
-        argv += ["-c", 'web_search="disabled"', "-c", CODEX_REASONING_CONFIG, "-"]
+        effort = self.effort_for_request(role, inputs)
+        argv += ["-c", 'web_search="disabled"', "-c", f'model_reasoning_effort="{effort}"', "-"]
         response = self.executor(argv, self.timeout, stdin=prompt)
         if use_tools and response.limit_exceeded in {
             "Unexpected tool outside the ScientistTwo workspace",

@@ -13,8 +13,9 @@ from pydantic import Field
 from ...backends import BackendError, CodexBackend
 from ...models import Record
 from ...process import run_process
-from ...research.writer_models import codex_model
+from ...research.writer_models import codex_effort, codex_model
 from ...store import file_digest
+from .runtime import CODEX_MAX_CALL_SECONDS
 
 
 class _RawResponse(Record):
@@ -26,11 +27,11 @@ class CodexTransport:
     synthetic = False
 
     def __init__(self, *, model, allow_live=False, pdf_tools=None, executable="codex",
-                 call_timeout=180, executor=run_process):
+                 call_timeout=CODEX_MAX_CALL_SECONDS, executor=run_process):
         if not isinstance(model, str) or not model.strip():
             raise ValueError("PaperOrchestra requires an explicit Codex model")
-        if not 1 <= call_timeout <= 600:
-            raise ValueError("Codex call timeout must be between 1 and 600 seconds")
+        if type(call_timeout) not in (int, float) or not 1 <= call_timeout <= CODEX_MAX_CALL_SECONDS:
+            raise ValueError(f"Codex call timeout must be between 1 and {CODEX_MAX_CALL_SECONDS} seconds")
         self.model, self.allow_live = model, allow_live
         self.pdf_tools, self.executable = pdf_tools, executable
         self.call_timeout, self.executor = call_timeout, executor
@@ -38,6 +39,9 @@ class CodexTransport:
 
     def model_for_role(self, role):
         return codex_model(self.model, "paperorchestra_model", {"upstream_role": role})
+
+    def effort_for_role(self, role):
+        return codex_effort(self.model, "paperorchestra_model", {"upstream_role": role})
 
     def __call__(self, request):
         from .runtime import ModelResponse
@@ -94,11 +98,11 @@ class CodexTransport:
                 if file_digest(target) != item.sha256:
                     raise ValueError("Image changed during attachment staging")
                 arguments[-1:-1] = ["--image", str(target)]
-            return self.executor(arguments, timeout, **kwargs)
+            return self.executor(arguments, min(timeout, remaining()), **kwargs)
 
         backend = CodexBackend(
             Path.cwd(), request.model_name, executable=self.executable, allow_live=True,
-            timeout=remaining(), executor=execute,
+            timeout=remaining(), executor=execute, route_writing=True,
         )
         response = backend.invoke("paperorchestra/" + request.role, {
             "task": request.prompt,

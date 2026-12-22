@@ -80,7 +80,8 @@ def parent(tmp_path, monkeypatch, request):
     identity = digest(canonical(wire))
     relay.publish_new(item / "claim.json", {"request": wire, "request_sha256": identity})
     relay.publish_new(item / "dispatch.json", {"request_sha256": identity, "status": "completed", "usage_status": "known",
-        "synthetic": False, "model": config.model, "observed_tokens": 7, "returncode": 0, "started_at": now})
+        "synthetic": False, "model": config.model, "reasoning_effort": "max", "observed_tokens": 7,
+        "returncode": 0, "started_at": now})
     event = canonical({"type": "turn.completed", "usage": {"input_tokens": 5, "output_tokens": 2}}).decode() + "\n"
     relay.publish_new(item / "response.json", relay.response_envelope(wire, {**relay._result(0), "stdout": event}, "{}"))
     store.set("live_pilot_model_accounting", store.put_json({"ledger": str(ledger), "transport": "direct_local_no_queue",

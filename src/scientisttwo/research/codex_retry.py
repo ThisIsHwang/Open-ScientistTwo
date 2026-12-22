@@ -446,6 +446,7 @@ def _proof(policy, operation, request, claim, dispatch, response):
         and claim["status"] == "dispatch_claimed" and claim["request_sha256"] == identity
         and dispatch["request_sha256"] == identity and dispatch["status"] == "completed"
         and dispatch["synthetic"] is False and dispatch["model"] == request["model"] == wire["model"]
+        and dispatch.get("reasoning_effort") == policy.effort_for_wire(wire)
         and dispatch["source_sha256"] == policy.source_sha256 and dispatch["relay_sha256"] == policy.relay_sha256
         and dispatch["returncode"] == process["code"] and dispatch["timed_out"] == process["timed_out"]
         and wire["created_at"] <= claim["claimed_at"] <= dispatch["started_at"] <= wire["deadline"]

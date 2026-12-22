@@ -430,28 +430,43 @@ def _verify_model_logs(store, frozen, original, read):
     """Bind sealed calls to the original Codex policy, including cache-only resumes."""
     from ...backends import strict_json_loads
     from ...live.models import LiveSpec
-    from ...research.writer_models import codex_model, routed_config
+    from ...research.writer_models import codex_effort, codex_model, routed_config, routed_effort_config
 
     base = frozen["model"]
-    routed = "writer_model" in frozen
+    # Astra may also be the base model. In that case only the effort distinguishes
+    # a current writer from a historical, fixed-model campaign.
+    with_effort = "writer_effort" in frozen
+    routed = with_effort or "writer_model" in frozen
     if not frozen["synthetic_agents"] and frozen["backend"] == "codex" and (
-            ref := store.get("live_spec_ref")):
+            ref := store.get("live_spec_ref") or store.get("pilot_live_spec_ref")):
         config = LiveSpec.model_validate(store.json(ref))
         if config.model != base:
             raise IntegrityError("PaperOrchestra base model differs from the live specification")
         # Paired study arms use the fixed-model queue, even on a current checkout.
         routed = routed_config(config) and not store.get("study_plan_ref")
+        with_effort = routed and routed_effort_config(config)
 
     def expected(role):
-        return codex_model(base, "paperorchestra_model", {"upstream_role": role}) if routed else base
+        if not routed:
+            return base, None
+        inputs = {"upstream_role": role}
+        model = codex_model(base, "paperorchestra_model", inputs, legacy=not with_effort)
+        effort = codex_effort(base, "paperorchestra_model", inputs) if with_effort else None
+        return model, effort
 
-    if (original.get("writer_model") != frozen.get("writer_model")
-            or frozen.get("writer_model", base) != expected("section_writing")):
-        raise IntegrityError("PaperOrchestra writer model differs from its frozen policy")
+    writer, effort = expected("section_writing")
+    for identity in (frozen, original):
+        if (("writer_model" in identity) != (writer != base)
+                or identity.get("writer_model", base) != writer
+                or ("writer_effort" in identity) != with_effort
+                or identity.get("writer_effort") != effort):
+            raise IntegrityError("PaperOrchestra writer model or effort differs from its frozen policy")
     for index in range(1, original["model_calls"] + 1):
         record = strict_json_loads(read(f"model_calls/{index:03d}.json"))
-        if (record["model_name"] != expected(record["role"])
-                or record["response_model_name"] != record["model_name"]
+        model, effort = expected(record["role"])
+        if (record["model_name"] != model or record["response_model_name"] != model
+                or ("reasoning_effort" in record) != with_effort
+                or record.get("reasoning_effort") != effort
                 or record["synthetic"] is not frozen["synthetic_agents"]):
             raise IntegrityError("PaperOrchestra sealed model log differs from its role")
 

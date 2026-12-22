@@ -1,4 +1,4 @@
-# ScientistTwo with Codex max
+# ScientistTwo with Codex
 
 A live campaign starts with one research problem, a prepared benchmark and a
 trusted evaluator. It can produce a source snapshot, an ICLR 2025 manuscript,
@@ -7,7 +7,7 @@ before drafting.
 
 The [ScientistTwo v1 paper](https://arxiv.org/html/2609.19644v1) describes the
 algorithm. [Appendix A.2](https://arxiv.org/pdf/2609.19644v1#page=30) reports
-Gemini, Claude Code and Google Search. This implementation uses **Codex max**
+Gemini, Claude Code and Google Search. This implementation uses **Codex**
 for research agents and **OpenAlex plus Semantic Scholar** for discovery. Its
 default Codex model is `gpt-6.3-astra`. [PaperOrchestra](paperorchestra.md)
 uses pinned public source files. [ScholarPeer](scholarpeer.md) uses the
@@ -218,13 +218,14 @@ submission and cannot change the research outcome.
 
 ## Codex workspace
 
-New local Codex studies use `gpt-6.2-sol` at `max` for initial drafts and
-Draft Enhancer revisions. Local PaperOrchestra also uses it for outlines,
-literature synthesis, section writing, content refinement and formatting
-edits. Literature search, experiments, figures, critiques, format review,
-ScholarPeer and meta-review retain the study model (default `gpt-6.3-astra`).
-Each request and its receipt record the selected model. Both models share
-the same study limits. A writer failure never switches to the study model.
+New local Codex studies use `gpt-6.3-astra` at `high` reasoning effort for
+initial drafts and Draft Enhancer revisions. PaperOrchestra uses the same
+settings for outlines, literature synthesis, section writing, content
+refinement and formatting edits. Literature search, experiments, figures,
+critiques, format review, ScholarPeer and meta-review keep the study model
+(default `gpt-6.3-astra`) at `max`. The role determines the effort even when
+both models are identical. Dispatch receipts record the model and effort.
+All roles share the study limits.
 
 Use a fresh manifest for this policy. Resume older studies with their
 original implementation. Fixed-model remote queues and API providers retain
