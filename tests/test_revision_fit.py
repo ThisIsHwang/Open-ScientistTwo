@@ -76,3 +76,26 @@ def test_underfilled_reductions_get_measured_targets_and_stable_replay(tmp_path)
         assert result[1] == b"ok" and calls == ["round-000/page-fit", "round-000/page-fit-1"]
         ledger.replay = True
         assert fit(*args) == result
+
+
+def test_placement_changes_only_whole_late_single_column_float_anchors():
+    from scientisttwo.revision.fit import placements
+
+    tex = r"""\begin{table}[H]
+\begin{document}
+% \begin{table}[H]
+\begin{figure*}[H]
+\begin{figure}[H]
+\caption{An example [H]}
+\end{figure}
+  \begin{table}[H]
+\end{table}
+\begin{thebibliography}{2}
+\begin{table}[H]
+"""
+    proposals = list(placements(tex))
+    assert [lines for lines, _ in proposals] == [[8], [5, 8], [5, 8]]
+    for lines, draft in proposals:
+        assert draft.replace("[!htbp]", "[H]").replace("[!tbp]", "[H]") == tex
+        assert draft.count("[!htbp]") + draft.count("[!tbp]") == len(lines)
+    assert not list(placements(TEX))

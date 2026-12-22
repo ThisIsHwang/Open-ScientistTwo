@@ -256,3 +256,13 @@ up to 48 paragraphs and uses the same batch size and compilation checks.
 The targets account for protected literals and the original paragraph
 length. A later pass cannot shrink a line below 45% of its original length.
 This backoff does not apply to a compiler error or an undersized document.
+
+After persistent verified overflow, the typesetter can relax fixed
+single-column figure and table anchors from `[H]` to `[!htbp]` in progressively
+larger suffixes of the float list, then try conventional top, bottom or
+float page placement (`[!tbp]`) for the full set. At most seven placements are tried. It leaves
+the class, fonts, margins, captions, figures and prose intact. The first
+placement passing the original compilation checks records its changed lines
+in `page-fit-selected.json`. Check figure proximity and reading order before
+submission. This fallback is intended for templates permitting ordinary
+LaTeX float placement.

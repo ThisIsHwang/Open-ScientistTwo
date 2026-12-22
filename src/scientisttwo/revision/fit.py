@@ -104,6 +104,28 @@ def fit(ledger, worker, folder, key, tex, parent, cfg, problem, evidence, compil
         if not reason or not overflow(reason, cfg.pages):
             break
         tex, problem = candidate, reason
+    if reason and overflow(reason, cfg.pages):
+        for changed, placement in placements(tex):
+            identity = digest(visible(placement).encode())
+            previous = ledger.store.get("reviewed/" + identity)
+            following = f"round-{int(key.removeprefix('round-')) + 1:03d}"
+            if visible(placement) == visible(parent) or previous and previous != following:
+                continue
+            binding = dict(parent=digest(tex.encode()), source=digest(placement.encode()), pages=cfg.pages)
+            record = f"{key}/float-fit/{binding['source']}"
+            if ledger.store.cached(record, binding) is not None:
+                continue
+            try:
+                cfg.job(placement)
+                pdf = compile_once(ledger, worker, placement)
+            except ValueError as exc:
+                if ledger.replay:
+                    raise IntegrityError("Unrecorded float placement failure") from exc
+                ledger.store.cache(record, binding, dict(problem=str(exc)[:2800]))
+                continue
+            publish(folder / "page-fit-selected.json", canonical(dict(
+                **binding, float_lines=changed, pdf=digest(pdf), **{"pass": "float-fit"})))
+            return placement, pdf
     raise RuntimeError("No verified prose fit. No new review dispatched.")
 
 
@@ -164,3 +186,30 @@ def _build(ledger, worker, folder, key, tex, parent, cfg, plan, tag, compile_onc
             **({"pass": tag, "parent": digest(tex.encode())} if tag != "page-fit" else {}))))
         return candidate, pdf, None
     return candidate, None, reason
+
+
+
+def placements(tex):
+    """Let TeX place whole single-column floats. Never change the template or float contents."""
+    lines = tex.splitlines(keepends=True)
+    positions = []
+    in_document = False
+    for i, line in enumerate(lines):
+        if line.strip() == r"\begin{document}":
+            in_document = True
+        if line.strip().startswith((r"\begin{thebibliography}", r"\end{document}")):
+            break
+        if in_document and re.fullmatch(r"\s*\\begin\{(?:figure|table)\}\[H\]\s*", line):
+            positions.append(i)
+    # Try moving the fewest anchors first, keeping floats of each type in source order.
+    if not positions:
+        return
+    steps = [n for n in (1, 2, 4, 8, 16) if n < len(positions)]
+    options = [(n, "[!htbp]") for n in steps + [len(positions)]]
+    options.append((len(positions), "[!tbp]"))
+    for step, mode in options:
+        selected = positions[-step:]
+        copy = lines[:]
+        for i in selected:
+            copy[i] = copy[i].replace("[H]", mode)
+        yield [i + 1 for i in selected], "".join(copy)
