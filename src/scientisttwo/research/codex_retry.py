@@ -636,7 +636,7 @@ class LocalPaperAttempts:
 
     def serve(self, wire):
         _require(self.active is not None, "missing controller reservation")
-        operation, request, previous = self.active
+        operation, request, previous, controller = self.active
         _wire_binding(request, wire, before_dispatch=True)
         wire["request_id"] = _identifier(self.service.policy, operation)
         if previous:
@@ -644,8 +644,8 @@ class LocalPaperAttempts:
                      "retry changed the prompt, schema, executable or attachments")
         folder = self.service.claims / wire["request_id"]
         _require(not folder.exists(), "attempt already claimed")
-        response = (self.service.serve(wire) if self.figure_wave is None else
-                    self.service.serve(wire, wave=self.figure_wave))
+        response = self.service.serve(wire, wave=self.figure_wave,
+                                      on_dispatch=lambda: controller.resumed_dispatch(operation))
         if not folder.exists():  # Request expired before service dispatch.
             raise AmbiguousCall("No committed dispatch for local Codex attempt")
         claim = relay.read_json(folder / "claim.json", relay.REQUEST_LIMIT + 4096)
@@ -689,7 +689,7 @@ class LocalPaperAttempts:
             controller.backend.timeout = min(controller.config.call_seconds, budget.remaining())
             started = time.monotonic()
             _require(self.active is None, "nested model attempt")
-            self.active = (operation, request, previous)
+            self.active = (operation, request, previous, controller)
             try:
                 result = controller.backend.invoke(request["role"], request["inputs"], schema)
                 parsed = schema.model_validate(result.payload)

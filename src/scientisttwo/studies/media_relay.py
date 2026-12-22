@@ -532,7 +532,7 @@ class LocalService:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
-    def serve(self, request, *, wave=None):
+    def serve(self, request, *, wave=None, on_dispatch=None):
         self.policy.verify_relay_source()
         request_hash = validate_request(request, self.policy, paper_harness=self.paper_harness)
         if request["role"] == "experiment_executor":
@@ -544,15 +544,17 @@ class LocalService:
             if (wave is not getattr(self, "_active_figures", None) or wave.closed or not wave.lock.locked()
                     or len(wave.running) >= 5 or not figure_request(request)):
                 raise RelayError("Invalid concurrent paper figure dispatch")
-            return self._serve_locked(request, request_hash, wave=wave)
+            return self._serve_locked(request, request_hash, wave=wave, on_dispatch=on_dispatch)
         lock = self._lock()
         try:
+            if on_dispatch is not None:
+                return self._serve_locked(request, request_hash, on_dispatch=on_dispatch)
             return self._serve_locked(request, request_hash)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
             os.close(lock)
 
-    def _serve_locked(self, request, request_hash, *, wave=None):
+    def _serve_locked(self, request, request_hash, *, wave=None, on_dispatch=None):
         entry = self.claims / request["request_id"]
         if entry.exists():
             claim = read_json(entry / "claim.json", REQUEST_LIMIT + 4096)
@@ -645,6 +647,10 @@ class LocalService:
                 reaped = []
                 options = ({"on_timeout_reaped": reaped.append}
                            if timeouts is not None and self.executor is run_process else {})
+                # The claim is durable and the CLI is ready. A figure still owns
+                # its wave mutex and uses its own controller's SQLite connection.
+                if timeouts is not None and on_dispatch is not None:
+                    on_dispatch()
                 if execution:
                     from ..research.agent_execution import dispatch
                     raw, delivered, runner_wait = dispatch(
