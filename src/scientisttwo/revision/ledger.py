@@ -19,6 +19,7 @@ from ..research.codex_retry import timeout_evidence
 from ..research.literature import public_transport
 from ..research.writer_models import codex_effort, codex_model
 from ..store import IntegrityError, canonical, digest
+from .dispatch import confirmed_limit, high_start
 
 
 def write(path, content):
@@ -127,14 +128,14 @@ def _local_execution(argv, timeout, *, stdin):
     return raw
 
 
-def _check_model(request, row, result, config, legacy):
+def _check_model(request, row, result, config, legacy, high):
     role, inputs, model = request["role"], request["inputs"], request["model"]
     if (not isinstance(role, str) or not role or not isinstance(inputs, dict)
             or not isinstance(model, str) or not model or not isinstance(request["schema"], dict)):
         raise IntegrityError("Invalid recorded model request")
     base = config.get("model", model)
-    effort = codex_effort(base, role, inputs)
-    old_writer = legacy and "reasoning_effort" not in request and effort != "max"
+    effort = "high" if high else codex_effort(base, role, inputs)
+    old_writer = legacy and not high and "reasoning_effort" not in request and effort != "max"
     if (model != codex_model(base, role, inputs, legacy=old_writer)
             or not old_writer and request.get("reasoning_effort", "max") != effort):
         raise IntegrityError("Recorded model or effort changed")
@@ -168,7 +169,7 @@ def _check_experiment(request, row, result, config):
         raise IntegrityError("Invalid successful experiment receipt")
 
 
-def _recorded(store, row, ref, config, *, legacy=False):
+def _recorded(store, row, ref, config, *, legacy=False, high=False):
     operation, kind = row["key"], row["kind"]
     if row["status"] == "running" or not row["result_ref"]:
         raise IntegrityError("Unknown completion, refusing duplicate dispatch: " + operation)
@@ -182,7 +183,7 @@ def _recorded(store, row, ref, config, *, legacy=False):
             or digest(canonical(request)) != row["request_hash"]):
         raise IntegrityError("Recorded request or result changed: " + operation)
     if kind == "model":
-        _check_model(request, row, result, config, legacy)
+        _check_model(request, row, result, config, legacy, high)
     else:
         _check_experiment(request, row, result, config)
     return request, result
@@ -201,7 +202,7 @@ def retry_allowed(store, row, result, config):
     if result["retry"]:
         return True
     if not terminated_timeout(row, result, config):
-        return False
+        return confirmed_limit(store, row, result)
     decision = store.cached("revision/confirmed-timeout/" + row["key"], row)
     if decision is None:
         return False
@@ -233,6 +234,7 @@ def verify_operations(store):
             "SELECT key FROM metadata WHERE key GLOB 'request/*'")}
         if requests - {row["key"] for row in rows}:
             raise IntegrityError("Unknown completion for a request without a reservation")
+        boundary = high_start(store, rows)
         if not rows:
             return []
         deadline = store.get("live_deadline")
@@ -245,14 +247,16 @@ def verify_operations(store):
         first = store.json(versions[0]) if versions else {}
         legacy = "research/writer_models.py" in first and "research/writer_effort.py" not in first
         attempts = {}
-        for row in rows:
+        for index, row in enumerate(rows):
+            high = boundary is not None and index >= boundary
             key = row["key"]
-            request, result = _recorded(store, row, store.get("request/" + key), config, legacy=legacy)
+            request, result = _recorded(store, row, store.get("request/" + key), config, legacy=legacy, high=high)
             if row["kind"] == "model":
                 prefix, _, attempt = key.rpartition("/")
                 expected, prior = attempts.get(prefix, (0, None))
-                normalized = dict(request, reasoning_effort=request.get("reasoning_effort", "max"))
-                signature = digest(canonical(normalized))
+                # Effort is checked per operation above. All other fields must
+                # match across retries, even when they straddle a policy change.
+                signature = digest(canonical({k: v for k, v in request.items() if k != "reasoning_effort"}))
                 if (attempt != str(expected) or expected >= 4 or prior not in (None, signature)):
                     raise IntegrityError("Inconsistent revision model attempts: " + key)
                 retry = row["status"] != "failed" or retry_allowed(store, row, result, config)
@@ -264,7 +268,10 @@ def verify_operations(store):
 
 class Ledger:
     def __init__(self, store, config, backend):
-        verify_operations(store)
+        rows = verify_operations(store)
+        boundary = high_start(store, rows)
+        self.high = boundary is not None
+        self.prior = {row["key"] for row in rows[:boundary]} if self.high else set()
         self.store = store
         self.config = config
         self.backend = backend
@@ -272,6 +279,9 @@ class Ledger:
             # Do not change other users of this backend, including relays or tool runs.
             self.backend = copy(backend)
             self.backend.executor = _local_execution
+        if self.high and isinstance(backend, CodexBackend):
+            self.backend = copy(self.backend)
+            self.backend.effort_for_request = lambda role, inputs: "high"
         self.replay = False
         self.budget = Budget(store, config)
 
@@ -283,7 +293,7 @@ class Ledger:
         if row is not None:
             try:
                 saved, result = _recorded(self.store, row, None if ref is missing else ref,
-                                          vars(self.config))
+                                          vars(self.config), high=self.high and operation not in self.prior)
             except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError) as exc:
                 raise IntegrityError("Malformed revision operation: " + operation) from exc
             if kind == "model" and request["reasoning_effort"] == "max" and "reasoning_effort" not in saved:
@@ -320,14 +330,15 @@ class Ledger:
 
     def ask(self, key, role, inputs, schema, *, validator=None):
         model = codex_model(self.config.model, role, inputs)
-        effort = codex_effort(self.config.model, role, inputs)
+        default = codex_effort(self.config.model, role, inputs)
         original = dict(role=role, inputs=inputs, schema=schema.model_json_schema(),
-                        model=model, reasoning_effort=effort)
+                        model=model, reasoning_effort=default)
         if len(canonical(original)) > 1_500_000:
             raise ValueError("Reduce the submitted context")
         for attempt in range(4):
             operation = f"model/{key}/{attempt}"
-            previous = self._claim(operation, "model", original)
+            effort = "high" if self.high and operation not in self.prior else default
+            previous = self._claim(operation, "model", dict(original, reasoning_effort=effort))
             if previous:
                 status, payload = previous
                 if status == "failed":

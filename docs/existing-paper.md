@@ -190,3 +190,26 @@ This option is restricted to a recorded, unqualified timeout at the full
 configured call duration with attempts remaining. It cannot resolve a running
 claim, a missing receipt, authentication errors, usage limits or a changed
 request. Never use it when termination is uncertain.
+
+### Apply high reasoning to all subsequent roles
+
+Use `--all-high` on `revision until-accept` or `revision resume` to select
+high reasoning for every future local Codex invocation, including experiments
+and reviews. This persists across resumes. Model routing stays unchanged.
+The ledger records a boundary over all previous operations and verifies
+each request using the effort in force when it was made. Report this change
+when comparing review scores. Prior reviews are reused without rescoring.
+
+### Resume after a cleared usage limit
+
+A CLI exit with a rate or usage limit remains blocked by default. The broad
+category can also indicate a context limit. Check the local process has
+exited and available account capacity before using the remaining attempt.
+Pass `--retry-after-limit FILE` to `revision resume` with a small JSON object
+containing `operation` (the exact last operation from status) and `diagnostic`
+(the redacted JSON object after the discarded status-1 exception). Supply
+only the fixed diagnostic fields and stream hashes. The controller checks
+the full error digest, binds the confirmation to that failed operation and
+retains its unknown usage. This never retries automatically on another
+limit. It cannot reopen a running claim, an exhausted attempt sequence,
+an explicit insufficient-quota code or an authentication failure.

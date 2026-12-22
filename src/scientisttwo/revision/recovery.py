@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ..integrations.paperorchestra.cli import readonly_campaign
 from ..store import IntegrityError, canonical
+from .dispatch import high_start
 from .ledger import retry_allowed, terminated_timeout, verify_operations
 from .workflow import SCHEDULE, sources
 
@@ -117,4 +118,6 @@ def inspect_run(inputs, output):
                     verdicts=verdicts,
                     operations=counts, failed_operations=len(failed), observed_tokens=tokens,
                     unknown_usage=sum(r["kind"] == "model" for r in failed),
-                    **({"operation": rows[-1]["key"]} if action == "confirm_local_termination" else {}))
+                    **({"future_effort": "high"} if high_start(store, rows) is not None else {}),
+                    **({"operation": rows[-1]["key"]} if action in (
+                        "confirm_local_termination", "inspect_failed_call") else {}))
