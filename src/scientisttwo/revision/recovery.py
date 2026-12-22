@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ..integrations.paperorchestra.cli import readonly_campaign
 from ..store import IntegrityError, canonical
-from .dispatch import high_start
+from .dispatch import discarded_rewrite, high_start, is_discarded
 from .ledger import retry_allowed, terminated_timeout, verify_operations
 from .workflow import SCHEDULE, sources
 
@@ -99,11 +99,15 @@ def inspect_run(inputs, output):
             last = rows[-1]
             result = store.json(last["result_ref"])
             config = inputs.identity["config"]
-            if state != "budget_reached" and (last["key"].endswith("/3")
+            request = store.json(store.get("request/" + last["key"]))
+            discarded = is_discarded(store, last, request, result, config)
+            if state != "budget_reached" and not discarded and (last["key"].endswith("/3")
                     or not retry_allowed(store, last, result, config)):
                 state, action = "blocked", "inspect_failed_call"
                 if terminated_timeout(last, result, config):
                     action = "confirm_local_termination"
+                elif discarded_rewrite(last, request, result, config):
+                    action = "confirm_discarded_rewrite"
         verdicts = store.db.execute(
             "SELECT count(*) FROM metadata WHERE key GLOB 'round-*/verdict'").fetchone()[0]
         # A peer score of eight closes a peer cycle, not the campaign. Only
@@ -120,4 +124,4 @@ def inspect_run(inputs, output):
                     unknown_usage=sum(r["kind"] == "model" for r in failed),
                     **({"future_effort": "high"} if high_start(store, rows) is not None else {}),
                     **({"operation": rows[-1]["key"]} if action in (
-                        "confirm_local_termination", "inspect_failed_call") else {}))
+                        "confirm_local_termination", "inspect_failed_call", "confirm_discarded_rewrite") else {}))

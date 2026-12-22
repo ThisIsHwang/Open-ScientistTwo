@@ -6,6 +6,7 @@ from pydantic import Field
 
 from ..models import Record
 from ..store import IntegrityError, canonical, digest
+from .dispatch import DiscardedProgram
 from .ledger import publish
 from .project import public_text
 
@@ -78,6 +79,45 @@ def apply_edits(tex, revision, evidence):
     return amended
 
 
+class ProgramEdits(Record):
+    edits: list[Edit] = Field(min_length=1, max_length=32)
+    rationale: str
+
+
+def edit_program(parent, proposal):
+    lines = parent.split("\n")
+    limit = len(lines) + 1
+    for change in sorted(proposal.edits, key=lambda e: -e.start_line):
+        if not change.start_line <= change.end_line < limit:
+            raise ValueError("Overlapping or invalid source lines")
+        limit = change.start_line
+        lines[limit - 1:change.end_line] = change.replacement.split("\n") if change.replacement else []
+    code = "\n".join(lines)
+    if code.strip() == parent.strip() or not 20 <= len(code) <= 60000:
+        raise ValueError("Expected changed program within source size bounds")
+    return Program(code=code, rationale=proposal.rationale, additional_files=[])
+
+
+def repair_program(ask, name, task, files, failure, seconds):
+    code = failure["code"]
+    execution = failure["execution"]
+    if execution["source"] != digest(code.encode()):
+        raise IntegrityError("Repair source differs from prior execution")
+    return ask(name + "/edits", "rebuttal_coder", dict(
+        instruction=(
+            "Repair the previous Python experiment to address the recorded failure or critique. "
+            "Return only nonoverlapping edits against the numbered source. Use inclusive 1-based line "
+            "numbers and unnumbered replacement text with exact indentation. Empty text deletes lines. "
+            "Keep the original hypothesis, comparison, full population, genuine data and assertions. "
+            "Preserve the execution and output contracts. Offline python -I -B - in /work, /src read-only, "
+            "no network, credentials or tools. Use less than 2 GiB and emit only one JSON object under "
+            "40000 characters with nonempty results, checks, limitations and appropriate uncertainty. "
+            "Never hardcode outcomes. Explain the corrected design and changes in rationale."),
+        task=task.model_dump(), files=files, source=execution["source"], time_limit_seconds=seconds,
+        program="\n".join(f"{i} | {line}" for i, line in enumerate(code.split("\n"), 1)),
+        problem=failure.get("critique") or execution, edit_error=failure.get("edit_error")), ProgramEdits)
+
+
 def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, history):
     ask = ledger.ask
     common = dict(manuscript=tex, review=review, meta_review=meta,
@@ -99,24 +139,40 @@ def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, his
         identifier = f"{key}/task-{index}"
         files = list(task.files)
         failure = {}
+        use_edits = False
         for attempt in range(4):
             name = f"{identifier}/attempt-{attempt}"
-            source = ask(name + "/code", "rebuttal_coder", dict(
-                **common, task=task.model_dump(), files=inputs.excerpts(files), previous=failure,
-                instruction=(
-                    "Write a complete standalone Python experiment as code. It runs in an isolated offline "
-                    "container, python -I -B -, cwd /work (writable), materials read-only at /src. Add module "
-                    "directories explicitly to sys.path. Use absolute paths. Avoid __file__ for the stdin program. "
-                    "Do not run the experiment yourself. Use CPU, bounded memory (<2 GiB), fixed seeds, genuine "
-                    "data and explicit assertions. Respect data splits and labels. Avoid hard-coded outcomes. "
-                    "Check the implementation, comparisons and denominators. Print ONLY one JSON object "
-                    "with nonempty results and checks plus limitations, units, sample sizes and uncertainty "
-                    "where applicable. Maximum 40000 characters, no NaN or infinity. Avoid extraneous stdout. "
-                    "Never read credentials, use the network or write to /src. If essential file contents are "
-                    "missing, request exact additional_files instead of guessing and return a descriptive Python "
-                    "comment in code. Otherwise additional_files must be []. On failure repair the complete code. "
-                    f"Time limit {inputs.config.experiment_seconds} seconds. Attempt {attempt + 1} of 4."
-                )), Program)
+            if use_edits:
+                proposal = repair_program(ask, name, task, inputs.excerpts(files), failure,
+                                          inputs.config.experiment_seconds)
+                publish(folder / f"task-{index}-attempt-{attempt}-edits.json", canonical(proposal))
+                try:
+                    source = edit_program(failure["code"], proposal)
+                except ValueError as exc:
+                    failure["edit_error"] = str(exc)
+                    continue
+            else:
+                request = dict(
+                    **common, task=task.model_dump(), files=inputs.excerpts(files), previous=failure,
+                    instruction=(
+                        "Write a complete standalone Python experiment as code. It runs in an isolated offline "
+                        "container, python -I -B -, cwd /work (writable), materials read-only at /src. Add module "
+                        "directories explicitly to sys.path. Use absolute paths. Avoid __file__ for the stdin program. "
+                        "Do not run the experiment yourself. Use CPU, bounded memory (<2 GiB), fixed seeds, genuine "
+                        "data and explicit assertions. Respect data splits and labels. Avoid hard-coded outcomes. "
+                        "Check the implementation, comparisons and denominators. Print ONLY one JSON object "
+                        "with nonempty results and checks plus limitations, units, sample sizes and uncertainty "
+                        "where applicable. Maximum 40000 characters, no NaN or infinity. Avoid extraneous stdout. "
+                        "Never read credentials, use the network or write to /src. If essential file contents are "
+                        "missing, request exact additional_files instead of guessing and return a descriptive Python "
+                        "comment in code. Otherwise additional_files must be []. On failure repair the complete code. "
+                        f"Time limit {inputs.config.experiment_seconds} seconds. Attempt {attempt + 1} of 4."
+                    ))
+                try:
+                    source = ask(name + "/code", "rebuttal_coder", request, Program)
+                except DiscardedProgram:
+                    use_edits = True
+                    continue
             if source.additional_files:
                 files = source.additional_files + files
                 failure = dict(reason="Requested sources now supplied where available. Return runnable code.")

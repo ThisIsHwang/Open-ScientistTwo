@@ -19,7 +19,7 @@ from ..research.codex_retry import timeout_evidence
 from ..research.literature import public_transport
 from ..research.writer_models import codex_effort, codex_model
 from ..store import IntegrityError, canonical, digest
-from .dispatch import confirmed_limit, high_start
+from .dispatch import DiscardedProgram, confirmed_limit, high_start, is_discarded
 
 
 def write(path, content):
@@ -302,6 +302,8 @@ class Ledger:
             if row["kind"] != kind or canonical(saved) != canonical(request):
                 raise IntegrityError("Recorded request changed on resume: " + operation)
             if row["status"] == "failed" and kind == "model":
+                if is_discarded(self.store, dict(row), saved, result, vars(self.config)):
+                    raise DiscardedProgram(operation)
                 if not retry_allowed(self.store, dict(row), result, vars(self.config)):
                     raise BackendError("Blocked Codex dispatch: " + operation)
             return row["status"], result

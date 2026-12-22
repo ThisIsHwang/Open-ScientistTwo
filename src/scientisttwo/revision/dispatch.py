@@ -76,3 +76,42 @@ def confirmed_limit(store, row, result):
         return False
     _verify_limit(row, result, diagnostic)
     return True
+
+
+class DiscardedProgram(RuntimeError):
+    """An exhausted full rewrite has no source. The next design slot can edit its parent."""
+
+
+def discarded_rewrite(row, request, result, config):
+    if not (re.fullmatch(r"model/round-[0-9]{3}/task-[1-3]/attempt-[12]/code/3", row["key"])
+            and row["kind"] == "model" and row["status"] == "failed"
+            and request["role"] == "rebuttal_coder"
+            and row["seconds"] >= config["model_seconds"]
+            and result == dict(retry=False, usage=None, reason_sha256=digest(
+                b"Codex invocation timed out. Response discarded."))):
+        return False
+    previous = request["inputs"].get("previous", {})
+    code = previous.get("code")
+    execution = previous.get("execution", {})
+    return bool(code and execution.get("source") == digest(code.encode())
+                and (execution.get("ok") is False or previous.get("critique")))
+
+
+def confirm_discard(store, rows, operation, config):
+    if not rows or rows[-1]["key"] != operation:
+        raise IntegrityError("Expected the last failed rewrite")
+    row = rows[-1]
+    request = store.json(store.get("request/" + operation))
+    if not discarded_rewrite(row, request, store.json(row["result_ref"]), config):
+        raise IntegrityError("No eligible discarded program with a remaining design attempt")
+    store.cache("revision/discarded-rewrite/" + operation, row, {"terminated": True, "next": "edits"})
+
+
+def is_discarded(store, row, request, result, config):
+    marker = store.cached("revision/discarded-rewrite/" + row["key"], row)
+    if marker is None:
+        return False
+    if (marker != {"terminated": True, "next": "edits"}
+            or not discarded_rewrite(row, request, result, config)):
+        raise IntegrityError("Invalid program recovery marker")
+    return True

@@ -213,3 +213,17 @@ the full error digest, binds the confirmation to that failed operation and
 retains its unknown usage. This never retries automatically on another
 limit. It cannot reopen a running claim, an exhausted attempt sequence,
 an explicit insufficient-quota code or an authentication failure.
+
+### Continue after an exhausted supplementary program rewrite
+
+When status reports `confirm_discarded_rewrite`, verify that the local
+process group is gone. Pass `--discard-timed-out-rewrite OPERATION` to
+`revision resume` to leave the full rewrite failed. This requires a discarded
+timeout on its fourth dispatch, a previous executed program requiring
+repairs and at least one remaining program attempt. It never reopens the
+failed call. The next ordinary attempt asks the coder for numbered line
+edits against the prior source and critique. The controller applies the
+edits, executes the entire program and submits the result to the same
+critic. Invalid edits consume a program attempt. Only approved results
+can support revisions. The four-program limit, evidence rules, model
+budget and deadline remain unchanged.

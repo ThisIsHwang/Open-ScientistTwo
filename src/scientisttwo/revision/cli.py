@@ -11,7 +11,7 @@ from ..research.literature import require_search_credentials
 from ..research.live_pilot_cli import locked_store
 from ..research.writer_models import CODEX_WRITER_EFFORT, CODEX_WRITER_MODEL
 from ..store import IntegrityError, canonical, digest
-from .dispatch import confirm_limit, enable_high
+from .dispatch import confirm_discard, confirm_limit, enable_high
 from .ledger import check_allowance, confirm_timeout, verify_operations
 from .project import Inputs
 from .recovery import inspect_run
@@ -54,6 +54,8 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
            allow_literature_network: bool = False, resume_with_fix: bool = False,
            retry_terminated_timeout: str | None = typer.Option(
                None, help="Confirm the named timed-out local Codex process group is gone and retry once."),
+           discard_timed_out_rewrite: str | None = typer.Option(
+               None, help="Confirm termination of an exhausted full rewrite and use remaining edits only."),
            retry_after_limit: Path | None = typer.Option(
                None, help="After checking capacity, provide the exact redacted CLI limit receipt for one retry."),
            all_high: bool = typer.Option(False, "--all-high", help="Pin all future Codex roles to high reasoning.")):
@@ -61,7 +63,7 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
     if not (output / "campaign.sqlite").is_file():
         raise typer.BadParameter("An existing revision output directory is required")
     _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
-           retry_terminated_timeout, retry_after_limit, all_high)
+           retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite)
 
 
 @app.command("until-accept")
@@ -69,12 +71,14 @@ def until_accept(manifest: Path, output: Path, allow_live: bool = False,
                  allow_experiments: bool = False, allow_literature_network: bool = False,
                  resume_with_fix: bool = False, all_high: bool = typer.Option(False, "--all-high")):
     """Run bounded rebuttal and meta-refinement. Only a final meta Accept signals acceptance."""
-    _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix, None, None, all_high)
+    _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix, None, None, all_high, None)
 
 
 def _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
-           retry_terminated_timeout, retry_after_limit, all_high):
-    if retry_after_limit is not None and retry_terminated_timeout is not None:
+           retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite):
+    actions = [retry_after_limit, retry_terminated_timeout, discard_timed_out_rewrite]
+    recovering = sum(a is not None for a in actions)
+    if recovering > 1:
         raise typer.BadParameter("Specify one recovery action")
     if not (allow_live and allow_experiments and allow_literature_network):
         raise typer.BadParameter("Requires --allow-live --allow-experiments --allow-literature-network")
@@ -94,7 +98,10 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
             raise typer.BadParameter("Specify the exact eligible model timeout from revision status")
         if retry_after_limit is not None and report["action"] != "inspect_failed_call":
             raise typer.BadParameter("Expected a stopped model call after a usage limit")
-        if report["state"] == "blocked" and retry_terminated_timeout is None and retry_after_limit is None:
+        if discard_timed_out_rewrite is not None and (
+                report["action"] != "confirm_discarded_rewrite" or report["operation"] != discard_timed_out_rewrite):
+            raise typer.BadParameter("Specify the exact exhausted rewrite operation")
+        if report["state"] == "blocked" and not recovering:
             raise typer.BadParameter("Blocked revision. Inspect revision status before continuing")
     login = run_process(["codex", "login", "status"], 30)
     if login.code or "ChatGPT" not in login.stdout + login.stderr:
@@ -105,13 +112,15 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
     worker = Worker(inputs)
     worker.check()
     with locked_store(output) as store:
-        if retry_terminated_timeout is not None or retry_after_limit is not None or all_high:
+        if recovering or all_high:
             bind(store, inputs, resume_with_fix)
             rows = verify_operations(store)
             if retry_terminated_timeout is not None:
                 confirm_timeout(store, retry_terminated_timeout)
             if retry_after_limit is not None:
                 confirm_limit(store, rows, retry_after_limit)
+            if discard_timed_out_rewrite is not None:
+                confirm_discard(store, rows, discard_timed_out_rewrite, inputs.identity["config"])
             if all_high:
                 enable_high(store, rows)
         backend = CodexBackend(store.root, inputs.config.model, allow_live=True, route_writing=True)
