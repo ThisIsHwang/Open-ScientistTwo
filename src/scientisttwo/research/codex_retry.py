@@ -561,7 +561,11 @@ def _attempt_rows(store, key):
 
 def physical_attempts(store, key):
     """The original invocation and its output corrections share one dispatch cap."""
+    from ..integrations.paperorchestra import parser_retry
     from .output_recovery import MAX_CORRECTIONS, split_key, step_key
+    if parser_retry.SUFFIX in key or store.db.execute(
+            "SELECT 1 FROM calls WHERE key=?", (parser_retry.PREFIX + key,)).fetchone():
+        return parser_retry.physical_attempts(store, key)
     base, requested = split_key(key)
     total, previous = 0, True
     for i in range(MAX_CORRECTIONS + 1):
@@ -632,6 +636,8 @@ def reconcile(store, policy, *, completed):
     from .output_recovery import PREFIX, split_key, verify_chain
     rejected = {row[0].removeprefix(PREFIX) for row in store.db.execute(
         "SELECT key FROM calls WHERE key GLOB ?", (PREFIX + "*",))}
+    from ..integrations.paperorchestra import parser_retry
+    parser_retry.verify_rejections(store, logical, completed=completed)
     _require(calls.keys() <= logical, "cached response without a model operation")
     _require(rejected <= logical - calls.keys(), "rejected response was cached or lost")
     for key in logical:
@@ -724,6 +730,11 @@ class LocalPaperAttempts:
         operation, request, previous, controller = self.active
         _wire_binding(request, wire, before_dispatch=True)
         wire["request_id"] = _identifier(self.service.policy, operation)
+        from ..integrations.paperorchestra import parser_retry
+        if parser_retry.SUFFIX in operation:
+            parser_retry.require_wire(store=self.store, key=operation.removeprefix("model/").rsplit("/", 1)[0],
+                                      request=request, wire=_wire_identity(wire, self.service.executable_sha256),
+                                      effort=self.service.policy.effort_for_wire(wire))
         if previous:
             _require(previous["wire"] == _wire_identity(wire, self.service.executable_sha256),
                      "retry changed the prompt, schema, executable or attachments")

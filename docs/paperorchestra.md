@@ -136,6 +136,17 @@ owns the three attempts and records each failure once. An individual Codex
 [transport retry](scientisttwo.md#local-codex-retries) repeats that request
 within the current attempt.
 
+During manuscript revision, a direct local Codex turn can complete successfully
+and still return JSON that the pinned PaperOrchestra parser cannot read. For
+eligible response-only turns, the controller asks again with the same prompt,
+schema, reasoning effort and media. The original reply stays in its cache.
+A `paperorchestra/parser-rejection/` receipt binds the parser, paid operation
+and response to the next `/writer-retry/1` (or later) invocation. Each slot
+allows at most three retries including transport retries and resumed attempts.
+The runtime records one accepted reply for the slot. The campaign ledger
+retains all calls and charges. A refusal, unverified dispatch or changed request
+blocks regeneration.
+
 ## Figures and revisions
 
 A live outline supplies a `plotting_plan` array. The outline agent decides

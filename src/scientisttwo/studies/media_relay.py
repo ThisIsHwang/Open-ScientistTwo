@@ -762,10 +762,15 @@ class LocalService:
                 else:
                     result["stdout"], event_error = safe_events(raw.stdout, paper_tools_enabled=use_tools, execution=execution)
                     if (timeouts is not None and not event_error and usage_status == "known"
-                            and not (use_tools or use_diagram or execution or wave is not None)):
+                            and not (use_tools or use_diagram or execution)):
                         from ..research.output_recovery import safe_metadata
-                        if not safe_metadata(raw, pure_text=not request["media"]):
+                        if wave is None and not safe_metadata(raw, pure_text=not request["media"]):
                             cli_diagnostics["validation_recovery_blocked"] = True
+                        # Independent of Pydantic correction. For structured writer
+                        # replies the official parser can also reject an image critique.
+                        if (request["role"] == "paperorchestra_model"
+                                and prompt["inputs"].get("response_kind") == "json" and not safe_metadata(raw)):
+                            cli_diagnostics["writer_parser_recovery_blocked"] = True
                     if use_diagram and not event_error:
                         try:
                             output, proof = diagram.resolve(self.state, output, raw.stdout, started)

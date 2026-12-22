@@ -29,6 +29,7 @@ from ...research.manuscript import (
     _bib_key, after_meta_integrity, read_manuscript,
 )
 from ...store import IntegrityError, canonical, digest, file_digest
+from . import parser_retry
 from .citations import BIBLIOGRAPHY_PROTOCOL, citation_keys, compiled_bibliography
 from .evidence import export_evidence_bundle, published_comparison_instruction, verify_evidence_bundle
 from .pdf_tools import ContainerPdfTools, PdfCompilationError
@@ -614,12 +615,7 @@ class ControllerTransport:
                     refinement_completed=self.refined,
                     scripted_previous_latex=self.previous_latex)
             with _image_attachments(self.controller.backend, images):
-                result = self.controller.ask(key, "paperorchestra_model", inputs, self.output_schema)
-            row = store.db.execute("SELECT output_ref FROM calls WHERE key=?",
-                                   ("live-agent/" + key,)).fetchone()
-            if row is None:
-                raise IntegrityError("Controller writer response has no committed call")
-            response = store.json(row[0])
+                result, response = parser_retry.ask(self, request, key, inputs)
             if response.get("model") != request.model_name or response.get("synthetic") is not self.synthetic:
                 raise IntegrityError("Committed PaperOrchestra response differs from the requested model")
             usage = response.get("usage", {})
@@ -822,7 +818,11 @@ def verify_writer_tool_routes(store):
             if not ref:
                 raise IntegrityError("Missing PaperOrchestra model log or request")
             request = store.json(ref)
-            result = store.cached("live-agent/" + name, request)
+            result, paid = parser_retry.accepted(store, name, request, revision=revision)
+            if len(paid) > 1 and (record["observed_tokens"] != sum(
+                    result["usage"][k] for k in ("input_tokens", "output_tokens"))
+                    or record["response_kind"] != "json"):
+                raise IntegrityError("Regenerated writer slot differs from its terminal response")
             role, sent = record["role"], request["inputs"]
             enhance = revision and role in ENHANCERS
             if (not result or record["index"] != index or record["status"] != "completed"
@@ -866,7 +866,7 @@ def verify_writer_tool_routes(store):
                 if not figure_context or not record["prompt"].endswith(figure_context):
                     raise IntegrityError("Figure revision lacks the reviewed manuscript or feedback")
             enhanced |= enhance
-            keys.add(name)
+            keys.update(paid)
         if proof and synthesis_count != 1:
             raise IntegrityError("Missing or duplicate parallel literature response")
         if revision and not enhanced:
