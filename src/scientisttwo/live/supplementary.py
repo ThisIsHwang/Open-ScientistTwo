@@ -83,6 +83,7 @@ class SupplementaryPlan(Record):
     diagnostics: list[SupplementaryDiagnostic] = Field(min_length=1, max_length=8)
     changed_file: str | None
     candidate: Candidate
+    review_set: Identifier | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def unique_references(self):
@@ -329,6 +330,7 @@ def negotiate(
     available_fresh_seeds: list[int],
     declared_metrics: list[str],
     supported_diagnostics: list[str] | None = None,
+    *, review_sets: dict | None = None,
 ) -> SupplementaryNegotiation:
     """Validate the whole request without I/O, model calls, or candidate execution.
 
@@ -367,6 +369,9 @@ def negotiate(
     decisions = []
     for plan in request.plans:
         reasons = list(errors)
+        if plan.review_set is not None and (
+                not isinstance(request, PaperSupplementaryPlans) or plan.review_set not in (review_sets or {})):
+            reasons.append("Requested review set is unavailable. No primary-grid substitution is allowed")
         if plan.evaluation_split != "development":
             reasons.append("Supplementary refinement cannot access protected final evaluation data")
         if plan.seed_count > len(available_fresh_seeds):

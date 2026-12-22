@@ -67,11 +67,12 @@ def _observation_binding(store, row, result, *, final=False):
         )
 
 
-def _prepared_partition(store, adapter, phase):
-    ref = store.get("prepared/" + phase)
+def _prepared_partition(store, adapter, phase, *, partition=None):
+    partition = partition or phase
+    ref = store.get("prepared/" + partition)
     if ref is None:
         raise ValueError("Observation has no prepared evaluation partition")
-    root = store.root / "final-data" if phase == "final" else store.root / "development" / phase
+    root = store.root / "final-data" if phase == "final" else store.root / "development" / partition
     prepared = store.json(ref)
     validate_prepared(prepared, root)
     if prepared.get("private"):
@@ -163,6 +164,7 @@ def audit_live(output, *, reexecute_evaluators=False):
                 continue
             _prepared_partition(store, adapter, phase)
         observations = {}
+        grid_views = {}
         for row in store.db.execute("SELECT * FROM calls WHERE key LIKE 'development/%'"):
             result = Observation.model_validate(store.json(row["output_ref"]))
             _observation_binding(store, row, result)
@@ -207,9 +209,15 @@ def audit_live(output, *, reexecute_evaluators=False):
                 or len(result.bundle_refs) != len(result.values)
             ):
                 raise ValueError("Staged prediction/evaluation evidence cardinality mismatch")
-            prepared = store.json(
-                store.get("prepared/" + ("subset" if result.phase == "subset" else "full"))
-            )
+            from .review_sets import evaluation_set, partition_name
+            name = evaluation_set(store, result.id, result.phase) if grid else None
+            partition = partition_name(result.phase, name)
+            if name and name not in grid_views:
+                view = adapter.for_review(name)
+                _prepared_partition(store, view, result.phase, partition=partition)
+                grid_views[name] = view
+            active = grid_views.get(name, adapter)
+            prepared = store.json(store.get("prepared/" + partition))
             if result.protocol_ref:
                 protocol = store.json(result.protocol_ref)
                 if (
@@ -223,9 +231,9 @@ def audit_live(output, *, reexecute_evaluators=False):
                     raise ValueError("Observation protocol differs from declared evaluation")
                 if grid:
                     from .grid_execution import audit_grid_protocol
-                    audit_grid_protocol(config, adapter, prepared, protocol, result)
+                    audit_grid_protocol(config, active, prepared, protocol, result)
             recomputed = []
-            contracts = artifact_contracts(adapter, prepared)
+            contracts = artifact_contracts(active, prepared)
             names = [s.path for s in contracts]
             bundles = result.artifact_refs
             if not bundles:
@@ -339,7 +347,7 @@ def audit_live(output, *, reexecute_evaluators=False):
                                 target.write_bytes(store.read(output_ref))
                         if grid:
                             from .grid_execution import audit_grid_seed
-                            actual = audit_grid_seed(store, adapter, prepared, protocol, result, index, Path(temp))
+                            actual = audit_grid_seed(store, active, prepared, protocol, result, index, Path(temp))
                         else:
                             actual = normalize_scores(
                                 config.development,

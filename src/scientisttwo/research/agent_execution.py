@@ -174,6 +174,9 @@ def _reconcile(store, task, receipt, proof):
         and observation.status != "interrupted"
     )
     protocol = store.json(observation.protocol_ref)
+    from ..live.review_sets import selected_set
+    group = protocol.get("benchmark_grid", {}).get("review_set", {})
+    _require(group.get("id") == selected_set(key, task["phase"]))
     _require(
         digest(canonical(protocol)) == observation.protocol_hash
         and protocol["phase"] == task["phase"]

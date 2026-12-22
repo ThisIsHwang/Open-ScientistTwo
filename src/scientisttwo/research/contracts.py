@@ -290,9 +290,22 @@ class TypedReviewerTasks(ReviewerTasks):
     plans: list[TypedReviewerTask]
 
 
-def paper_supplementary_schema(workflow, *, recorded_schema=None):
+class GridReviewerTask(TypedReviewerTask):
+    review_set: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,96}$",
+                                   exclude_if=lambda v: v is None,
+                                   description="An exact review_sets ID or null for the original development grid.")
+
+
+class GridReviewerTasks(TypedReviewerTasks):
+    plans: list[GridReviewerTask]
+
+
+def paper_supplementary_schema(workflow, *, recorded_schema=None, review_sets=None):
     if workflow.version != 2:
         return PaperSupplementaryDesigns
     if recorded_schema is not None and recorded_schema == ReviewerTasks.model_json_schema():
         return ReviewerTasks
+    if (recorded_schema == GridReviewerTasks.model_json_schema()
+            or recorded_schema is None and review_sets):
+        return GridReviewerTasks
     return TypedReviewerTasks

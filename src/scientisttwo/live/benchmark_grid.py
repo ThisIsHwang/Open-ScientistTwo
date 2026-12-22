@@ -8,7 +8,7 @@ import shutil
 from statistics import fmean
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
 from ..artifacts import safe_path
 from ..benchmarks.files import native_identity, tree_manifest, verify_tree
@@ -39,6 +39,16 @@ class BenchmarkCell(Record):
         return self
 
 
+class ReviewSet(Record):
+    """A predeclared development-only evaluation, outside the published benchmark."""
+
+    id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,96}$")
+    description: Name
+    data_source: Name
+    cells: list[BenchmarkCell] = Field(min_length=1)
+    cell_aggregation: Literal["mean", "weighted_mean"] = "mean"
+
+
 class BenchmarkGrid(Record):
     schema_version: Literal[1]
     paper_url: str = Field(pattern=r"^https://[^\s]+$")
@@ -57,10 +67,26 @@ class BenchmarkGrid(Record):
     subset_seeds: list[Seed] = Field(min_length=1)
     subset_rows: list[Seed] | None = Field(default=None, min_length=1)
     subset_rows_sha256: SHA | None = None
+    review_sets: list[ReviewSet] = Field(default_factory=list, exclude_if=lambda v: not v)
+    _review: dict | None = PrivateAttr(default=None)
+    _original: dict | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
     def coverage(self):
         names = [cell.id for cell in self.cells]
+        # Cell IDs share one filesystem namespace, including on case-insensitive hosts.
+        all_cells = self.all_cells()
+        if len({c.id.casefold() for c in all_cells}) != len(all_cells):
+            raise ValueError("Duplicate benchmark cell across evaluation sets")
+        seen = set()
+        for group in self.review_sets:
+            if group.id.casefold() in seen or group.id.lower().startswith("cell-"):
+                raise ValueError("Duplicate or reserved review set ID")
+            seen.add(group.id.casefold())
+            if (len({canonical(c.public) for c in group.cells}) != len(group.cells)
+                    or len({(c.dataset, c.split) for c in group.cells}) != len(group.cells)
+                    or group.cell_aggregation == "mean" and any(c.weight != 1 for c in group.cells)):
+                raise ValueError("Duplicate cells or inconsistent review set weights")
         if (len(set(names)) != len(names)
                 or len({(c.dataset, c.split) for c in self.cells}) != len(names)
                 or len({canonical(c.public) for c in self.cells}) != len(names)):
@@ -80,7 +106,38 @@ class BenchmarkGrid(Record):
             raise ValueError("Nonuniform weights require weighted_mean")
         return self
 
+    def all_cells(self):
+        return [*self.cells, *(c for group in self.review_sets for c in group.cells)]
+
+    def _groups(self):
+        yield from self.review_sets
+        if len(self.cells) > 1:
+            for cell in self.cells:
+                if len(cell.id) <= 91:
+                    yield ReviewSet(id="cell-" + cell.id, description="Original benchmark slice",
+                                    data_source=self.data_source, cells=[cell], cell_aggregation=self.cell_aggregation)
+
+    def review_catalog(self):
+        # Never serialize filesystem paths, answer manifests or cell scoring state.
+        return {g.id: {"description": g.description, "data_source": g.data_source,
+                       "cell_aggregation": g.cell_aggregation,
+                       "cells": [c.model_dump(include={"id", "dataset", "split", "weight"}) for c in g.cells]}
+                for g in self._groups()}
+
+    def for_review(self, name):
+        group = next((g for g in self._groups() if g.id == name), None)
+        if group is None or self._review is not None:
+            raise ValueError("Unknown or nested review set")
+        view = self.model_copy(update={"cells": group.cells, "review_sets": [], "subset": [],
+                                       "subset_rows": None, "subset_rows_sha256": None,
+                                       "cell_aggregation": group.cell_aggregation})
+        view._original = self.public_grid()
+        view._review = {"id": name, **self.review_catalog()[name]}
+        return view
+
     def selected(self, phase):
+        if self._review and phase != "rebuttal":
+            raise ValueError("Review sets cannot replace primary benchmark results")
         return [c for c in self.cells if phase != "subset" or c.id in self.subset]
 
     def phase_seeds(self, phase):
@@ -118,7 +175,8 @@ class BenchmarkGrid(Record):
     def protocol(self, phase, sha256):
         """The runner, independent scorer and replay must agree on the same declaration."""
         return {
-            "sha256": sha256, "declaration": self.public_grid(),
+            "sha256": sha256, "declaration": self._original or self.public_grid(),
+            **({"review_set": self._review} if self._review else {}),
             "cells": [cell.id for cell in self.selected(phase)],
             "cell_aggregation": self.cell_aggregation, "seed_aggregation": self.seed_aggregation,
         }
@@ -240,7 +298,7 @@ def _read_grid(native, development):
 
 
 def _verify_files(root, grid):
-    for cell in grid.cells:
+    for cell in grid.all_cells():
         parent = root / cell.id
         if parent.is_symlink() or not parent.is_dir():
             raise ValueError("Missing or linked original benchmark cell")
@@ -325,7 +383,7 @@ class GridAdapter:
         # Resolve schema and scoring bindings before any model calls.
         self.cells = {}
         self.screening_files = {}
-        for cell in grid.cells:
+        for cell in grid.all_cells():
             path = root / cell.id
             state = adapter.benchmark_cell(cell, path / "public", path / "answers")
             if not isinstance(state, dict) or {"public", "files"} & state.keys():
@@ -347,6 +405,17 @@ class GridAdapter:
                 raise ValueError("Invalid trusted benchmark_subset response")
             self.screening_state = subset_state
             canonical(subset_state)
+
+    def diagnostic_capabilities(self):
+        # These consume committed per-seed measurements, never candidate-supplied labels.
+        offered = getattr(self.adapter, "diagnostic_capabilities", None)
+        return sorted({"paired_differences", "paired_interval"} | set(offered() if callable(offered) else []))
+
+    def for_review(self, name):
+        view = self.grid.for_review(name)
+        from .workspace import with_baseline
+        scoped = GridAdapter(self.adapter, self.native, self.config, view, self.root)
+        return with_baseline(scoped, self.config, self.native)
 
     def __getattr__(self, name):
         return getattr(self.adapter, name)

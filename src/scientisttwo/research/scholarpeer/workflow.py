@@ -700,6 +700,7 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
         contract["fresh_seeds"],
         contract["metrics"],
         contract["supported_diagnostics"],
+        review_sets=contract.get("review_sets"),
     )
     if (
         not negotiation.contract_valid
@@ -774,7 +775,8 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
                 raise IntegrityError("Rebuttal coding failure lacks a committed rejection")
         if decision.status != "accepted":
             continue
-        matched = f"{key}/{i}/experiment" if independent else f"{key}/matched/{plan.seed_count}"
+        from ...live.review_sets import arm_keys
+        matched, *controls = arm_keys(key, i, plan)
         ids = [matched]
         observed = [check_arm(matched)]
         if independent:
@@ -788,8 +790,16 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
                     or executed_proposal(store, observed[0]) != plan.candidate):
                 raise IntegrityError("Independent experiment used a different implementation")
         if plan.execution_kind == "paired_control" and matched not in rejected:
-            ids.append(f"{key}/{i}/control")
+            ids.append(controls[0])
             observed.append(check_arm(ids[-1]))
+        if plan.review_set:
+            expected_set = contract["review_sets"][plan.review_set]
+            coder, _ = _agent(store, code_key)
+            if (coder["inputs"].get("review_evaluation") != expected_set
+                    or coder["inputs"]["supplementary_plan"] != design.model_dump()
+                    or any(store.json(o.protocol_ref)["benchmark_grid"].get("review_set")
+                           != {"id": plan.review_set, **expected_set} for o in observed)):
+                raise IntegrityError("Rebuttal data selection differs from the approved plan")
         execution = by_id[plan.id]
         completed = all(o.status == "success" and o.id not in rejected for o in observed)
         if (

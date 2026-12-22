@@ -274,6 +274,24 @@ class DevelopmentRunner:
                 raise IntegrityError("Candidate modified its frozen source during execution")
 
     def execute(self, key, candidate, phase="full", seeds=None):
+        from copy import copy
+        from .review_sets import evaluation_set, partition_name
+
+        name = evaluation_set(self.store, key, phase) if self.config.development.benchmark_grid else None
+        partition = partition_name(phase, name)
+        if not name:
+            return self._execute(key, candidate, phase, seeds, partition)
+        # Keep the primary adapter immutable. A different partition must not
+        # affect a subsequent matched run or a resumed primary measurement.
+        view = copy(self)
+        view.adapter = self.adapter.for_review(name)
+        if not self.store.get("prepared/" + partition):
+            root = self.store.root / "development" / partition
+            prepared = validate_prepared(view.adapter.prepare(phase, root), root)
+            self.store.set("prepared/" + partition, self.store.put_json(prepared, "development-partition"))
+        return view._execute(key, candidate, phase, seeds, partition)
+
+    def _execute(self, key, candidate, phase, seeds, partition):
         c = self.config.development
         grid = self.adapter.grid if c.benchmark_grid else None
         paired = None if grid else getattr(self.adapter, "evaluate_pair", None)
@@ -291,12 +309,8 @@ class DevelopmentRunner:
                 raise ValueError("Benchmark evaluation seeds differ from the frozen grid")
         else:
             seeds = seeds or (c.seeds[:1] if phase == "subset" else c.seeds)
-        prepared = self.store.json(
-            self.store.get("prepared/" + ("subset" if phase == "subset" else "full"))
-        )
-        validate_prepared(
-            prepared, self.store.root / "development" / ("subset" if phase == "subset" else "full")
-        )
+        prepared = self.store.json(self.store.get("prepared/" + partition))
+        validate_prepared(prepared, self.store.root / "development" / partition)
         if grid:
             self.adapter.validate_partition(phase, prepared)
         protocol_spec = {

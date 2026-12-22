@@ -183,6 +183,11 @@ def _native_task(store, protocols):
                     or value.setdefault("benchmark_grid", declaration) != declaration):
                 raise IntegrityError("Writer benchmark grid differs from the selected method")
             item["cells"] = grid["cells"]
+            if "review_set" in grid:
+                if item["phase"] != "rebuttal" or grid["cells"] != [c["id"] for c in grid["review_set"]["cells"]]:
+                    raise IntegrityError("Supplementary cells differ from the review protocol")
+                item["review_set"] = grid["review_set"]
+                item["scope"] = "Supplementary evidence only. A named set alone does not prove independence."
     if "revision" in native:
         value["fields"]["revision"] = native["revision"]
     # The adapter identity already freezes this manifest. Seal the declaration

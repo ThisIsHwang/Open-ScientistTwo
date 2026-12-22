@@ -72,7 +72,8 @@ class DiagnosticStages:
                     evaluation_split=plan.evaluation_split)
                 trusted_refs = []
                 if diagnostic.kind in {"classification", "regression_residuals"} and diagnostic.kind in supported:
-                    partition = "subset" if observation.phase == "subset" else "full"
+                    from ..live.review_sets import partition_name, selected_set
+                    partition = partition_name(observation.phase, selected_set(observation.id, observation.phase))
                     prepared_ref = self.store.get("prepared/" + partition)
                     if prepared_ref is not None:
                         prepared = self.store.json(prepared_ref)

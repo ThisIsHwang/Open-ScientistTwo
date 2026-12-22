@@ -87,3 +87,12 @@ unreplicated.
 
 These references establish provenance. Their availability does not establish
 that this implementation reproduces either upstream project's results.
+
+### Rebuttal data access
+
+Section 3.5 describes reviewer-directed tasks without specifying a data
+authorization protocol. [Named supplementary evaluations](benchmark-grid.md#supplementary-evaluations-requested-during-review)
+are a local implementation choice. New runs can evaluate the selected method
+on additional frozen data or individual cells without changing the main
+benchmark. The planner records unsupported requests explicitly. It cannot
+infer an independent holdout from a new random seed.

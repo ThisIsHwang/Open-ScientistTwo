@@ -164,3 +164,47 @@ Staged checkpoint pipelines and paired timing adapters need dedicated grid
 support before they can be used here. Unsupported adapters, unpinned inputs
 and unmatched settings fail closed. The ordinary development adapter remains
 available for pilot studies.
+
+## Supplementary evaluations requested during review
+
+The rebuttal planner can select a different development evaluation for each
+reviewer request. On a multi-cell grid, `cell-<id>` names an existing cell for
+a targeted diagnostic. This reuses original data. To offer new datasets,
+grouped splits or independent balancing draws, add `review_sets` to
+`benchmark.json` **before freezing the manifest**. Each set has a unique
+`id` (up to 96 ASCII letters, digits, underscores and hyphens, with the
+`cell-` prefix reserved), a public `description`, a public `data_source`,
+a nonempty list of ordinary benchmark `cells` and an optional
+`cell_aggregation` (`mean` by default). Use globally distinct cell directory
+names. Include enough public provenance to explain the split and its limits.
+The same trusted adapter, metric declarations, file hashes, public mounts and
+separate scoring answers apply. Only the scorer reads answers.
+
+For example, given a separately prepared list of cells named
+`transfer_cells`, an operator preparing the benchmark can register it with
+
+```python
+manifest["review_sets"] = [{
+    "id": "transfer",
+    "description": "Train on the original training corpus and test on a second source",
+    "data_source": public_dataset_revision,
+    "cells": transfer_cells,
+}]
+```
+
+The default research workflow exposes the available set IDs in the rebuttal
+contract. The agent can request `review_set="transfer"` with an unchanged
+repeat, matched comparison or modified experiment. Omitting the field selects
+the original full development grid. A missing set is recorded as unfulfilled.
+The planner cannot supply arbitrary paths, fetch data during execution, replace
+a scorer or unlock protected grading. The host binds the selected cells to
+each operation, both arms of a pair, the manuscript evidence and score replay.
+An additional evaluation cannot qualify a candidate for promotion.
+
+CSV classifiers that return labels can declare `balanced_accuracy` as a
+secondary metric with direction `maximize`. Each test cell must contain every
+training class. Paired differences and intervals concern matched training seeds.
+An interval requires at least three seeds. These diagnostics do not establish
+independent data sampling. Verify independence separately from the dataset
+construction records. Existing sealed studies retain the sets and reviewer
+requests recorded at their creation.

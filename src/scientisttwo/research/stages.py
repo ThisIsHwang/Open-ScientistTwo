@@ -713,7 +713,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
 
     def research_supplementary_plans(self, key, best, inputs, seeds, metrics):
         from .contracts import (
-            RepeatHandoff, SupplementaryDesigns, TypedReviewerTasks, paper_supplementary_schema,
+            GridReviewerTasks, RepeatHandoff, SupplementaryDesigns, TypedReviewerTasks, paper_supplementary_schema,
         )
         from ..live.supplementary import (
             Concern, MultiFileSupplementaryPlan, PaperSupplementaryPlans, ReviewerExperiment,
@@ -733,7 +733,18 @@ class ResearchStages(PaperStages, DiagnosticStages):
             raw = self.store.get("raw_request/" + planner_key)
             previous = self.store.json(raw) if raw else None
             recorded = previous["schema"] if previous else None
-            design_type = paper_supplementary_schema(self.config.workflow, recorded_schema=recorded)
+            catalog = inputs["action_contract"].get("review_sets")
+            design_type = paper_supplementary_schema(
+                self.config.workflow, recorded_schema=recorded, review_sets=catalog)
+            if design_type is not GridReviewerTasks:
+                inputs["action_contract"].pop("review_sets", None)
+                if previous:
+                    # Do not advertise new analyses when replaying an older paid request.
+                    old = previous["inputs"]["action_contract"]["supported_diagnostics"]
+                    if set(old) <= set(inputs["action_contract"]["supported_diagnostics"]):
+                        inputs["action_contract"]["supported_diagnostics"] = old
+            elif not catalog or previous and previous["inputs"]["action_contract"].get("review_sets") != catalog:
+                raise IntegrityError("Rebuttal evaluation sets changed during replay")
             parent = self.parent_input(best)[3]
             editable = {item["path"] for item in parent["files"]}
             inputs["instruction"] = (
@@ -765,7 +776,18 @@ class ResearchStages(PaperStages, DiagnosticStages):
                     "across plans or dispositions to fit the per-item identifier and diagnostic "
                     "limits. Reusing the same matched run does not add independent repetitions."
                 )
-            if design_type is TypedReviewerTasks:
+            if design_type is GridReviewerTasks:
+                inputs["instruction"] += (
+                    " Choose review_set from action_contract.review_sets when an external benchmark, "
+                    "held-out split, subgroup or other supplied evaluation addresses a concern. "
+                    "Null selects the original development grid. Use repeat for an unchanged method, "
+                    "paired_control for two arms on identical cells and seeds, reviewer_experiment "
+                    "for a modified implementation. A named set or new fit seed does not establish "
+                    "independence. Never substitute a development slice for unavailable fresh data. "
+                    "Paired differences and intervals compare matched outer training seeds only, "
+                    "not independent data samples. Intervals require at least three such seeds."
+                )
+            if issubclass(design_type, TypedReviewerTasks):
                 inputs["action_contract"]["metric_diagnostic_example"] = {
                     "kind": "metric", "metric": metrics[0],
                 }
@@ -807,7 +829,8 @@ class ResearchStages(PaperStages, DiagnosticStages):
             initial = plans_type(plans=[compile_plan(plan) for plan in designs.plans],
                                  unaddressed_concerns=designs.unaddressed_concerns)
             decision = negotiate(initial, concerns, seeds, metrics,
-                                 supported_diagnostics=self.research_diagnostic_capabilities())
+                                 supported_diagnostics=inputs["action_contract"]["supported_diagnostics"],
+                                 review_sets=inputs["action_contract"].get("review_sets"))
             if not decision.contract_valid:
                 raise AgentOutputError("; ".join(decision.contract_errors))
             return initial, decision
@@ -826,12 +849,14 @@ class ResearchStages(PaperStages, DiagnosticStages):
             self.admit_block(code_key, model_calls=1,
                              experiments=2 if kind == "paired_control" else 1, closing=True)
             candidate = original
+            evaluation = ({"review_evaluation": inputs["action_contract"]["review_sets"][design.review_set]}
+                          if getattr(design, "review_set", None) else {})
             try:
                 if kind == "reviewer_experiment":
                     candidate = self.implement_change(
                         code_key, "rebuttal_coder", recorded_hypothesis(best["idea"]),
                         best, design.change_plan, supplementary_plan=design.model_dump(),
-                        accepted_seeds=resolved.accepted_seeds,
+                        accepted_seeds=resolved.accepted_seeds, **evaluation,
                         reviewer_requests=[c.model_dump() for c in concerns if c.id in design.concern_ids],
                         instruction="Implement this reviewer experiment as an anchored edit to the "
                             "selected code. Preserve the command, protected data, evaluator and metric "
@@ -841,7 +866,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
                 elif kind == "paired_control":
                     candidate = self.implement_change(code_key, "rebuttal_coder",
                         recorded_hypothesis(best["idea"]), best, design.change_plan,
-                        supplementary_plan=design.model_dump())
+                        supplementary_plan=design.model_dump(), **evaluation)
                 else:
                     # Repeat tasks still require a coding handoff. No edits are authorized.
                     def check_repeat(handoff, seeds=resolved.accepted_seeds):
@@ -854,7 +879,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
                                        "accepted seeds. Describe how to reproduce the requested measurements "
                                        "under the supplied contract. No edits are authorized.",
                         "parent": parent, "accepted_seeds": resolved.accepted_seeds,
-                        "supplementary_plan": design.model_dump(), "contract": self.adapter.context(),
+                        "supplementary_plan": design.model_dump(), "contract": self.adapter.context(), **evaluation,
                     }, RepeatHandoff, validator=check_repeat)
             except AgentOutputError:
                 if not self.paper_mode or self.config.workflow.version != 2:

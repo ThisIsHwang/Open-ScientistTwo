@@ -84,7 +84,9 @@ def run_scoring_diagnostic(runner, request: DiagnosticRequest, observation_ref: 
     verify_tree(pipeline.private_dir, pipeline.private_manifest)
     evaluated_inputs = []
     if legacy_frames:
-        prepared_ref = store.get("prepared/" + ("subset" if observation.phase == "subset" else "full"))
+        from ..live.review_sets import partition_name, selected_set
+        partition = partition_name(observation.phase, selected_set(observation.id, observation.phase))
+        prepared_ref = store.get("prepared/" + partition)
         if not prepared_ref or len(observation.bundle_refs) != len(request.expected_seeds):
             raise ValueError("Frame diagnostics require committed phase preparation and predictions")
         prepared = store.json(prepared_ref)

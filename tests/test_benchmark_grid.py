@@ -375,8 +375,11 @@ def test_grid_docker(tmp_path):
         runner.preflight()
         controller = SimpleNamespace(store=store, runner=runner)
         candidate = adapter.baseline()
-        for phase in ("subset", "full"):
-            task = {"key": phase, "phase": phase, "seeds": adapter.grid.phase_seeds(phase),
+        for phase in ("subset", "rebuttal", "full"):
+            additional = phase == "rebuttal"
+            key = "method/0/rebuttal/0/0/experiment/review-set/cell-right" if additional else phase
+            seeds = [33] if additional else adapter.grid.phase_seeds(phase)
+            task = {"key": key, "phase": phase, "seeds": seeds,
                     "candidate_sha256": digest(canonical(candidate)), "coder_turn": 2, "origin": None}
             action = _Execution(controller, task, candidate)
             replies = []
@@ -404,17 +407,19 @@ def test_grid_docker(tmp_path):
                 assert trace["feedback_sha256"] == digest(canonical(feedback))
                 assert (waited > 0) if attempt == 0 else (waited == 0)
                 replies.append(feedback)
-            result = runner.execute(phase, candidate, phase)
+            result = runner.execute(key, candidate, phase, seeds=seeds)
             assert result.status == "success", feedback
             assert replies[0] == replies[1] == _feedback(store, result)
             assert result.value == 1.0
-            assert len(result.metric_rows) == (1 if phase == "subset" else 4)
+            assert len(result.metric_rows) == (4 if phase == "full" else 1)
+            if additional:
+                assert result.metric_rows == [{"cell": "right", "seed": 33, "metrics": {"accuracy": 1.0}}]
             for i, group in enumerate(result.log_refs):
                 record = store.json(group)
                 assert all("--network=none" in store.json(c["receipt_ref"])["argv"] for c in record["cells"])
                 assert feedback["execution_logs"][i]["tail"].count("complete seed") == len(record["cells"])
         assert published_comparison(cfg, result, None)["improved"]
-        assert len(runner.budget.summary()) == 2 and not store.get("live_final")
+        assert len(runner.budget.summary()) == 3 and not store.get("live_final")
         audit = audit_live(store.root)
         assert audit["status"] == "pass" and audit["verification"]["complete"], audit["errors"]
-        assert len(audit["verification"]["host_metric_recomputations"]) == 3
+        assert len(audit["verification"]["host_metric_recomputations"]) == 4

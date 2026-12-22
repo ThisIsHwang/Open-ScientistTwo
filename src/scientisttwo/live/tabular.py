@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import (
     accuracy_score,
+    balanced_accuracy_score,
     f1_score,
     log_loss,
     mean_absolute_error,
@@ -28,7 +29,7 @@ from .models import Candidate, SourceFile
 
 
 REGRESSION = {"rmse", "mse", "mae", "r2", "smape"}
-CLASSIFICATION = {"roc_auc", "log_loss", "accuracy", "macro_f1", "f1", "dice"}
+CLASSIFICATION = {"roc_auc", "log_loss", "accuracy", "balanced_accuracy", "macro_f1", "f1", "dice"}
 
 
 class CSVDevelopment:
@@ -418,11 +419,15 @@ out[{self.submission_columns!r}].to_csv(path, index=False)
 
     def _score(self, metric, labels, pred, classes=None):
         c = self.config
-        if metric in {"accuracy", "macro_f1", "f1", "dice"}:
+        if metric in {"accuracy", "balanced_accuracy", "macro_f1", "f1", "dice"}:
             if pd.isna(pred).any():
                 raise ValueError("Missing prediction labels")
             if not set(pred[:, 0]) <= set(classes if classes is not None else self.labels):
                 raise ValueError("Prediction labels are outside the declared training classes")
+            if metric == "balanced_accuracy":
+                if set(labels) != set(classes if classes is not None else self.labels):
+                    raise ValueError("Balanced accuracy requires test examples of every class")
+                return float(balanced_accuracy_score(labels, pred[:, 0]))
             if metric == "accuracy":
                 return float(accuracy_score(labels, pred[:, 0]))
             return float(

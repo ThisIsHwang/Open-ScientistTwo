@@ -316,6 +316,10 @@ class PaperStages:
         # A workspace overlay can be empty, and a method body can be expanded
         # by its adapter. Make those executed bytes visible to the rule checker.
         extra = {}
+        if purpose == "rebuttal" and result.protocol_ref:
+            grid = self.store.json(result.protocol_ref).get("benchmark_grid", {})
+            if grid.get("review_set"):
+                extra["review_evaluation"] = grid["review_set"]
         if ablation is not None:
             extra["ablation"] = ablation
             if self.config.workflow.version == 2:

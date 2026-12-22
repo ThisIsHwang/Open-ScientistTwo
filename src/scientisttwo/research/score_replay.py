@@ -162,6 +162,12 @@ def _grid_matches(config, original, replay, protocol):
     grid = require_paper_grid(config, verify_files=False)
     if grid is None:
         return False
+    from ..live.review_sets import selected_set
+    name = selected_set(original.id, original.phase)
+    if name:
+        if protocol is None:
+            return False
+        grid = grid.for_review(name)
     seeds = grid.phase_seeds(original.phase)
     if protocol is not None:
         if (digest(canonical(protocol)) != original.protocol_hash or protocol["phase"] != original.phase

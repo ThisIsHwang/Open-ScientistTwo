@@ -1117,6 +1117,11 @@ class ResearchController(ResearchStages):
                 if decision.status == "accepted":
                     self.validate_control(original, decision.plan, allow_repeat=True)
 
+        if self.paper_mode and self.config.workflow.version == 2:
+            from ..live.benchmark_grid import BenchmarkGrid
+            if isinstance(getattr(self.adapter, "grid", None), BenchmarkGrid):
+                negotiation_options["review_sets"] = self.adapter.grid.review_catalog()
+
         inputs = {
             "incumbent": best, "feedback": feedback,
             "concerns": [item.model_dump() for item in concerns],
@@ -1125,7 +1130,10 @@ class ResearchController(ResearchStages):
             "evidence_package": self.evidence_package([best["result"]], trials=self.trials),
         }
         if self.research_enabled:
+            if negotiation_options.get("review_sets"):
+                inputs["action_contract"]["review_sets"] = negotiation_options["review_sets"]
             plans = self.research_supplementary_plans(key, best, inputs, seeds, metrics)
+            negotiation_options["supported_diagnostics"] = inputs["action_contract"]["supported_diagnostics"]
             validate_request(plans)
         else:
             plans = self.ask(key + "/plans", "rebuttal", inputs, SupplementaryPlans, validator=validate_request)
@@ -1157,11 +1165,8 @@ class ResearchController(ResearchStages):
             return []
         # Admit the whole block against the count budget before starting any new
         # experiment; normal per-operation time/shared-budget enforcement remains.
-        operation_keys = {f"{key}/matched/{d.plan.seed_count}" for _, d in accepted
-                          if d.plan.execution_kind != "reviewer_experiment"}
-        operation_keys.update(f"{key}/{i}/experiment" for i, d in accepted
-                              if d.plan.execution_kind == "reviewer_experiment")
-        operation_keys.update(f"{key}/{i}/control" for i, d in accepted if d.plan.execution_kind == "paired_control")
+        from ..live.review_sets import arm_keys
+        operation_keys = {arm for i, d in accepted for arm in arm_keys(key, i, d.plan)}
         pending = sum(not self.store.db.execute("SELECT 1 FROM live_operations WHERE key=?",
                                                ("experiment/" + item,)).fetchone() for item in operation_keys)
         used = self.store.db.execute("SELECT count(*) FROM live_operations WHERE kind='experiment'").fetchone()[0]
@@ -1196,14 +1201,14 @@ class ResearchController(ResearchStages):
                 plan = decision.plan
                 isolation = self.validate_control(original, plan, allow_repeat=True)
                 independent = plan.execution_kind == "reviewer_experiment"
-                first_id = f"{key}/{i}/experiment" if independent else f"{key}/matched/{plan.seed_count}"
+                first_id, *controls = arm_keys(key, i, plan)
                 proposal = plan.candidate if independent else original
                 first = self.execute_candidate(first_id, proposal, "rebuttal",
                     seeds=decision.accepted_seeds, origin_key=f"{key}/{i}/code")
                 screen(first, proposal)
                 observed = [first]
                 if plan.execution_kind == "paired_control" and first.id not in rejected:
-                    result = self.execute_candidate(f"{key}/{i}/control", plan.candidate,
+                    result = self.execute_candidate(controls[0], plan.candidate,
                                                  "rebuttal", seeds=decision.accepted_seeds, origin_key=f"{key}/{i}/code")
                     screen(result, plan.candidate)
                     observed.append(result)
