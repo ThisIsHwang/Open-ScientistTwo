@@ -1,6 +1,40 @@
 """Deterministic empirical tables; model prose and mechanism claims remain unverified."""
 
 import json
+import re
+from pathlib import Path
+
+from ..store import IntegrityError
+
+
+def _manuscript_links(store, bundle):
+    """Keep a local project link when available, even after a verified handoff."""
+    project = Path(bundle["project_path"])
+    local = (project.parent == store.root / "manuscripts"
+             and re.fullmatch("[a-f0-9]{64}", project.name)
+             and project.resolve() == project)
+    links = {}
+    for name, field, suffix in (("manuscript.md", "markdown_ref", "md"),
+                                ("main.tex", "latex_ref", "tex"), ("main.pdf", "pdf_ref", "pdf")):
+        ref = bundle.get(field)
+        if field == "pdf_ref" and not ref:
+            continue
+        if (not isinstance(ref, str) or not re.fullmatch(r"artifacts/[a-f0-9]{64}[.]" + suffix, ref)
+                or (store.root / ref).resolve() != store.root / ref):
+            raise IntegrityError("Invalid manuscript artifact link")
+        data = store.read(ref)
+        # Never open the parent campaign's absolute paths or assume the project
+        # directory travelled with its immutable bundle.
+        file = project / name
+        links[field] = ref
+        if (local and field != "pdf_ref" and not file.is_symlink() and file.is_file()
+                and file.read_bytes() == data):
+            links[field] = file.relative_to(store.root).as_posix()
+    latex_label = "LaTeX source" if links["latex_ref"] == bundle["latex_ref"] else "LaTeX project"
+    pdf = ("[PDF](" + links["pdf_ref"] + ")" if "pdf_ref" in links
+           else "PDF: " + bundle["compilation"]["status"])
+    return (f"Complete manuscript: [Markdown]({links['markdown_ref']}), "
+            f"[{latex_label}]({links['latex_ref']}), {pdf}.")
 
 
 def tex(value):
@@ -143,6 +177,7 @@ def write_report(store, config, synthetic):
             if verification == "pass":
                 count = score_replay.verify(store, config, paper_record("current_integrity"))
             summary["scientisttwo"].update(coe.assess(store, count))
+    manuscript_links = _manuscript_links(store, bundle) if bundle else None
     ref = store.put_json(summary, "live-summary")
     store.set("live_summary_ref", ref)
     (store.root / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -174,13 +209,8 @@ def write_report(store, config, synthetic):
         "| Experiment | Status | Metric | Value | Evidence |",
         "| --- | --- | --- | --- | --- |",
     ]
-    if bundle:
-        from pathlib import Path
-        relative = Path(bundle["project_path"]).relative_to(store.root).as_posix()
-        pdf = ("[PDF](" + bundle["pdf_ref"] + ")" if bundle.get("pdf_ref")
-               else "PDF: " + bundle["compilation"]["status"])
-        lines[2:2] = ["Complete manuscript: [Markdown](" + relative + "/manuscript.md), "
-                      "[LaTeX project](" + relative + "/main.tex), " + pdf + ".", ""]
+    if manuscript_links:
+        lines[2:2] = [manuscript_links, ""]
     latex_rows = []
     for result, evidence_ref in results:
         metrics = result.get("metrics") or {result["metric"]: result["value"]}

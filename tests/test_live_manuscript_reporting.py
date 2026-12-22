@@ -127,3 +127,68 @@ def test_missing_meta_review_is_unverified_despite_complete_state(reporting_stor
     assert summary["manuscript_revisions"] == []
     for output in (markdown, latex):
         assert "Internal meta-review: unverified; recorded decision: none." in output
+
+
+def publication(store, project):
+    bundle = {
+        "project_path": str(project),
+        "markdown_ref": store.put(b"verified markdown", "md"),
+        "latex_ref": store.put(b"verified latex", "tex"),
+        "pdf_ref": store.put(b"verified pdf", "pdf"),
+        "validation_ref": store.put_json({"checks": {}}),
+    }
+    store.set("research_manuscript_bundle", store.put_json(bundle))
+    return bundle
+
+
+def test_blocked_child_reports_inherited_bundle_without_editing_it(reporting_store):
+    store, config = reporting_store
+    project = store.root.parent / "predecessor" / "manuscripts" / ("a" * 64)
+    bundle = publication(store, project)
+    state = {"stage": "review", "status": "blocked", "outcome": "blocked", "reason": "Rejected output"}
+    store.set("live_state", state)
+    markdown, _, summary = render(store, config)
+    assert summary["state"] == state and state["reason"] in markdown
+    assert "predecessor" not in markdown and not project.exists()
+    assert store.json(store.get("research_manuscript_bundle")) == bundle
+    for key in ("markdown_ref", "latex_ref", "pdf_ref"):
+        assert "(" + bundle[key] + ")" in markdown
+
+
+def test_local_project_requires_matching_bytes_and_no_symlink(reporting_store):
+    store, config = reporting_store
+    project = store.root / "manuscripts" / ("b" * 64)
+    project.mkdir(parents=True)
+    bundle = publication(store, project)
+    (project / "main.tex").write_bytes(store.read(bundle["latex_ref"]))
+    (project / "manuscript.md").write_bytes(b"different")
+    markdown, _, _ = render(store, config)
+    assert f"({project.relative_to(store.root)}/main.tex)" in markdown
+    assert "(" + bundle["markdown_ref"] + ")" in markdown
+    (project / "main.tex").unlink()
+    (project / "main.tex").symlink_to(store.root / bundle["latex_ref"])
+    markdown, _, _ = render(store, config)
+    assert "(" + bundle["latex_ref"] + ")" in markdown
+
+
+@pytest.mark.parametrize("corruption", ["missing", "modified", "symlink", "traversal"])
+def test_inherited_report_requires_verified_local_artifacts(reporting_store, corruption):
+    from scientisttwo.store import IntegrityError
+
+    store, config = reporting_store
+    bundle = publication(store, store.root.parent / "outside")
+    path = store.root / bundle["latex_ref"]
+    if corruption == "missing":
+        path.unlink()
+    elif corruption == "modified":
+        path.write_text("changed")
+    elif corruption == "symlink":
+        target = store.root / "artifacts" / "copy.tex"
+        path.rename(target)
+        path.symlink_to(target)
+    else:
+        bundle["latex_ref"] = "../" + bundle["latex_ref"]
+        store.set("research_manuscript_bundle", store.put_json(bundle))
+    with pytest.raises(IntegrityError):
+        render(store, config)
+    assert not (store.root / "report.md").exists()
