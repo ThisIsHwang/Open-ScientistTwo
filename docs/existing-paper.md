@@ -364,8 +364,13 @@ original receipts. They are not retroactively certified.
 This is a consistency check within manuscript enhancement under
 [ScientistTwo §3.5](https://arxiv.org/html/2609.19644v1#S3.SS5).
 A mismatch consumes the existing edit attempt and supplies feedback.
-Exhaustion or failure of a final fitted draft stops before scoring. No
-additional votes, acceptance rules, rebuttal rounds or budget are granted.
+When a fitted draft fails this check, the writer gets up to two focused
+corrections against the fitted text. The original rejection remains in
+`numbers-fit.json`. A distinct correction must compile within the page
+limit and pass the same check against the original parent and evidence.
+The controller retains separate `numbers-fit-fix-<attempt>.json` receipts
+for checked corrections. Exhaustion stops before scoring. This grants
+no additional votes, acceptance rules, rebuttal rounds or campaign budget.
 Selecting the right measurement and distinguishing background from new
 results still require judgment. The check does not extract raster figures,
 reproduce data collection or prove the validity of an experiment.

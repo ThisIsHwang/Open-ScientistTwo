@@ -133,3 +133,59 @@ def test_expand_only_on_exact_failed_coder_and_preserve_history(project, tmp_pat
         (folder / "example.py").write_text("changed")
         with pytest.raises(IntegrityError):
             expanded(project)
+
+
+@pytest.mark.parametrize("case", ["correct", "overflow", "wrong", "unchanged", "erase"])
+def test_fitted_numbers_require_distinct_verified_correction(project, tmp_path, monkeypatch, case):
+    calls = []
+    project.config = project.config.model_copy(update={"pages": 1})
+    line = "We measured the following outcome across the complete population "
+    fitted = project.tex.replace("Initial missing evidence.", line + "0.543")
+    monkeypatch.setattr("scientisttwo.revision.stages.fit", lambda *args: (fitted, fitted.encode()))
+
+    def invoke(role, inputs, schema):
+        calls.append(role)
+        if role == "draft_enhancer":
+            value = "0.543"
+            if "issues" in inputs:
+                assert "disagrees" in inputs["issues"][0]
+                attempt = int(bool(inputs["previous_attempt"]))
+                value = {"correct": "0.345", "wrong": ["0.222", "0.333"][attempt],
+                         "erase": "unreported", "overflow": ["0.888", "0.345"][attempt],
+                         "unchanged": "0.543"}[case]
+            payload = dict(edits=[dict(start_line=5, end_line=5, replacement=line + value)],
+                           evidence_used=["result"], response_to_review="test")
+        else:
+            assert role == "numerical_auditor"
+            payload = dict(links=[link(literal=inputs["changed_lines"][0]["literals"][0])], context_only=[], issues=[])
+        return AgentResult(model=project.config.model, synthetic=True, backend="test", payload=payload, usage={})
+
+    def compile_paper(tex, seconds):
+        calls.append("compile")
+        if "0.543" in tex or "0.888" in tex:
+            raise ValueError("Compiled 2 pages, require 1. Rebalance the text.")
+        return tex.encode()
+
+    with closing(Store(tmp_path / "campaign")) as store:
+        bind(store, project, False, verify_numbers=True)
+
+        def run(replay=False):
+            ledger = Ledger(store, project.config, SimpleNamespace(invoke=invoke, synthetic=True))
+            ledger.replay = replay
+            return revise(ledger, project, SimpleNamespace(compile=compile_paper), store.root, "round-000",
+                          project.tex, {}, None, [dict(id="result", valid=True, measured={"results": [.34512]})], "")
+
+        if case in {"correct", "overflow"}:
+            result = run()
+            before = calls[:]
+            assert "0.345" in result[0] and run(True) == result
+            assert calls.count("numerical_auditor") == 2
+        else:
+            with pytest.raises(RuntimeError, match="No new review"):
+                run()
+            before = calls[:]
+            with pytest.raises(RuntimeError, match="No new review"):
+                run(True)
+            assert calls.count("numerical_auditor") == (3 if case == "wrong" else 1)
+        assert before == calls
+        assert not json.loads((store.root / "numbers-fit.json").read_text())["passed"]

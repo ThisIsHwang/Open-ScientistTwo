@@ -46,6 +46,10 @@ def bind_numbers(store, enable, previous):
 class NumericalMismatch(ValueError):
     """A completed check found actionable manuscript problems."""
 
+    def __init__(self, issues):
+        self.issues = issues
+        super().__init__("Numerical verification failed. " + " | ".join(issues)[:2650])
+
 
 class Link(Record):
     line: int = Field(ge=1)
@@ -181,4 +185,4 @@ def verify_draft(ledger, inputs, worker, folder, key, tag, parent, candidate, pd
     report.update(issues=problems, passed=not problems)
     publish(folder / f"numbers-{tag}.json", canonical(report))
     if problems:
-        raise NumericalMismatch("Numerical verification failed. " + " | ".join(problems)[:2650])
+        raise NumericalMismatch(problems)
