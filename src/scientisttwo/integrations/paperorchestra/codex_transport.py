@@ -13,6 +13,7 @@ from pydantic import Field
 from ...backends import BackendError, CodexBackend
 from ...models import Record
 from ...process import run_process
+from ...research.writer_models import codex_model
 from ...store import file_digest
 
 
@@ -35,12 +36,15 @@ class CodexTransport:
         self.call_timeout, self.executor = call_timeout, executor
         self.last_usage = {}
 
+    def model_for_role(self, role):
+        return codex_model(self.model, "paperorchestra_model", {"upstream_role": role})
+
     def __call__(self, request):
         from .runtime import ModelResponse
 
         if not self.allow_live:
             raise BackendError("Live PaperOrchestra Codex calls are disabled")
-        if request.model_name != self.model:
+        if request.model_name != self.model_for_role(request.role):
             raise ValueError("PaperOrchestra request model differs from configured transport")
         deadline = time.monotonic() + min(self.call_timeout, request.timeout_seconds)
 
@@ -93,7 +97,7 @@ class CodexTransport:
             return self.executor(arguments, timeout, **kwargs)
 
         backend = CodexBackend(
-            Path.cwd(), self.model, executable=self.executable, allow_live=True,
+            Path.cwd(), request.model_name, executable=self.executable, allow_live=True,
             timeout=remaining(), executor=execute,
         )
         response = backend.invoke("paperorchestra/" + request.role, {
@@ -106,6 +110,8 @@ class CodexTransport:
             "pdf_text_adaptation": pdf_text,
             "attached_image_count": len(images),
         }, _RawResponse)
+        if response.model != request.model_name or response.synthetic:
+            raise BackendError("Codex response differs from the requested PaperOrchestra model")
         self.last_usage = response.usage
         tokens = 0
         for key in ("input_tokens", "output_tokens"):

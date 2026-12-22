@@ -20,6 +20,7 @@ from scientisttwo.models import AgentResult
 from scientisttwo.research.native_timing_acceptance import (
     MANDATORY_ROLES, _observation, _prepared_contract, capture_native_resume_snapshot, verify_native_timing_live,
 )
+from scientisttwo.research.writer_models import writer_models
 from scientisttwo.store import IntegrityError, Store, canonical, digest
 from scientisttwo.studies import media_relay as relay
 from scientisttwo.testbed.adapter import PreparedDevelopment
@@ -34,12 +35,12 @@ def _roles_fixture(store, config):
     ledger = relay.private_directory(store.root / "model-ledger")
     claims = relay.private_directory(ledger / "claims")
     policy = relay.RelayPolicy(run_id="synthetic-native-acceptance", expires_at=store.get("live_deadline"),
-        model=config.model, allowed_models=(config.model,), source_sha256=digest(canonical(config.implementation)),
+        model=config.model, allowed_models=writer_models(config.model), source_sha256=digest(canonical(config.implementation)),
         relay_sha256=digest(Path(relay.__file__).read_bytes()), max_calls=config.max_calls,
         token_stop_threshold=config.token_stop_threshold, call_seconds=config.call_seconds)
     relay.publish_new(ledger / "policy.json", asdict(policy))
     for index, role in enumerate(sorted(MANDATORY_ROLES)):
-        key, request = "synthetic/" + role, {"role": role, "inputs": {"fixture": "synthetic"}}
+        key, request = "synthetic/" + role, {"role": role, "inputs": {"fixture": "synthetic"}, "model": config.model}
         response = AgentResult(payload={}, backend="codex", model=config.model, synthetic=False,
                                usage={"input_tokens": 1, "output_tokens": 1})
         ref = store.put_json(response)

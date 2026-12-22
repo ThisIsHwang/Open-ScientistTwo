@@ -112,6 +112,8 @@ def _agent(store, key):
     if row is None or row["input_hash"] != digest(canonical(request)):
         raise IntegrityError("Scientific response is not bound to its request")
     response = AgentResult.model_validate(store.json(row["output_ref"]))
+    if response.model != request["model"]:
+        raise IntegrityError("Scientific response differs from its requested model")
     operations = [
         r
         for r in store.db.execute("SELECT * FROM live_operations WHERE kind='model'")

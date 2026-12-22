@@ -360,8 +360,9 @@ def fork_review_contract(parent_root, child_root, *, repair_id, authorization_re
             native[field] = str(child / old_path.relative_to(parent))
         historical = _rows(database)
         operations = [dict(row) for row in database.execute("SELECT * FROM live_operations ORDER BY key")]
-        policy = relay.RelayPolicy.from_mapping(relay.read_json(parent / "model-ledger/policy.json", 4096))
-        if (policy.model != old_spec.model or policy.source_sha256 != digest(canonical(old_spec.implementation))
+        from .live_pilot import direct_policy_from_mapping, _validated_dispatches
+        policy = direct_policy_from_mapping(old_spec, relay.read_json(parent / "model-ledger/policy.json", 4096))
+        if (policy.source_sha256 != digest(canonical(old_spec.implementation))
                 or policy.expires_at != deadline or policy.max_calls != old_spec.max_calls
                 or policy.token_stop_threshold != old_spec.token_stop_threshold):
             raise IntegrityError("Original model policy differs from its frozen campaign")
@@ -371,7 +372,6 @@ def fork_review_contract(parent_root, child_root, *, repair_id, authorization_re
         for claim in claims:
             if not claim.is_dir() or {path.name for path in claim.iterdir()} != {"claim.json", "dispatch.json", "response.json"}:
                 raise IntegrityError("Parent model completion is partial or ambiguous")
-        from .live_pilot import _validated_dispatches
         triplets = [(relay.read_json(path / "claim.json", relay.REQUEST_LIMIT + 4096),
                      relay.read_json(path / "dispatch.json", 16384),
                      relay.read_json(path / "response.json", relay.RESPONSE_LIMIT)) for path in claims]

@@ -445,7 +445,7 @@ def _proof(policy, operation, request, claim, dispatch, response):
         wire["request_id"] == _identifier(policy, operation)
         and claim["status"] == "dispatch_claimed" and claim["request_sha256"] == identity
         and dispatch["request_sha256"] == identity and dispatch["status"] == "completed"
-        and dispatch["synthetic"] is False and dispatch["model"] == request["model"] == policy.model
+        and dispatch["synthetic"] is False and dispatch["model"] == request["model"] == wire["model"]
         and dispatch["source_sha256"] == policy.source_sha256 and dispatch["relay_sha256"] == policy.relay_sha256
         and dispatch["returncode"] == process["code"] and dispatch["timed_out"] == process["timed_out"]
         and wire["created_at"] <= claim["claimed_at"] <= dispatch["started_at"] <= wire["deadline"]
@@ -730,7 +730,7 @@ class LocalPaperAttempts:
                 self.active = None
             proof = store.cached("paper-dispatch/" + operation, request)
             _require(proof and proof["cli_success"] and not proof["retryable"]
-                     and not result.synthetic and result.model == controller.config.model
+                     and not result.synthetic and result.model == request["model"]
                      and _tokens(result.usage) == proof["observed_tokens"], "unexpected result provenance or usage")
             store.set("events/" + operation, store.put_json(controller.backend.events, "model-events"))
             budget.finish(operation, "success", result, time.monotonic() - started, proof["observed_tokens"])

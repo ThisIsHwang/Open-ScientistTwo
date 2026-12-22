@@ -246,6 +246,10 @@ class RelayPolicy:
     def identity(self):
         return sha(canonical(asdict(self)))
 
+    def model_for_request(self, role, inputs):
+        """Queue policies always pin the selected base model."""
+        return self.model
+
     def verify_relay_source(self):
         if sha(Path(__file__).read_bytes()) != self.relay_sha256:
             raise RelayError("Relay implementation differs from the frozen source policy")
@@ -274,6 +278,11 @@ def cli_argv(executable, directory, model, *, images=()):
 
 
 def validate_prompt_schema(prompt, schema, *, paper_harness=False):
+    return validated_prompt(prompt, schema, paper_harness=paper_harness)["role"]
+
+
+def validated_prompt(prompt, schema, *, paper_harness=False):
+    """Return the same validated role and inputs used for dispatch authorization."""
     if not isinstance(prompt, str) or len(prompt.encode()) > PROMPT_LIMIT:
         raise RelayError("Prompt exceeds the relay bound")
     value = strict_json_loads(prompt)
@@ -309,7 +318,7 @@ def validate_prompt_schema(prompt, schema, *, paper_harness=False):
             for item in node:
                 walk(item, depth + 1)
     walk(schema)
-    return value["role"]
+    return value
 
 
 def validate_request(request, policy, *, now=None, paper_harness=False):
@@ -318,20 +327,23 @@ def validate_request(request, policy, *, now=None, paper_harness=False):
             or request["schema_version"] != 2
             or not re.fullmatch(r"[0-9a-f]{32}", str(request["request_id"]))
             or request["policy_sha256"] != policy.identity or request["run_id"] != policy.run_id
-            or request["model"] != policy.model or request["source_sha256"] != policy.source_sha256):
+            or request["model"] not in policy.allowed_models or request["source_sha256"] != policy.source_sha256):
         raise RelayError("Request does not match the frozen relay policy")
     timeout, created, deadline = (request[name] for name in ("timeout", "created_at", "deadline"))
     if (not all(map(_finite, (timeout, created, deadline))) or not 0 < timeout <= policy.call_seconds
             or created > now + 5 or deadline <= created
             or deadline > created + timeout + 1e-6 or deadline > policy.expires_at + 1e-6):
         raise RelayError("Request deadline is invalid or exceeds the approved policy")
-    if request["role"] != validate_prompt_schema(request["prompt"], request["schema"], paper_harness=paper_harness):
+    prompt = validated_prompt(request["prompt"], request["schema"], paper_harness=paper_harness)
+    if request["role"] != prompt["role"]:
         raise RelayError("Request role differs from its actual prompt")
+    if request["model"] != policy.model_for_request(prompt["role"], prompt["inputs"]):
+        raise RelayError("Request model differs from the frozen policy for its role")
     validate_media(request["media"], request["role"])
     if request["role"] == "paperorchestra_model":
         # The controller already admitted each page against an immutable store
         # artifact. Bind wire bytes to that same prompt-level media identity.
-        supplied = strict_json_loads(request["prompt"])["inputs"].get("media", [])
+        supplied = prompt["inputs"].get("media", [])
         if not isinstance(supplied, list) or any(
                 not isinstance(item, dict) or item.get("mime_type") not in (
                     "application/pdf", "image/png", "image/jpeg") for item in supplied):
@@ -627,7 +639,7 @@ class LocalService:
                 result = _result(124, timed_out=True, stderr="Insufficient response transfer time")
                 output = None
             else:
-                argv = cli_argv(self.executable, directory, self.policy.model, images=images)
+                argv = cli_argv(self.executable, directory, request["model"], images=images)
                 use_tools = use_diagram = execution = False
                 delivered = None
                 if self.paper_harness:
@@ -818,7 +830,7 @@ class LocalService:
                       for item in request["media"]],
             "token_stop_threshold_kind": "observed_after_call_not_hard_cap",
             "returncode": result["code"], "timed_out": result["timed_out"],
-            "status": "completed", "synthetic": self.synthetic, "model": self.policy.model,
+            "status": "completed", "synthetic": self.synthetic, "model": request["model"],
             "reasoning_effort": REASONING_EFFORT,
         })
         publish_new(entry / "response.json", response)

@@ -25,6 +25,7 @@ from ..store import IntegrityError, canonical, digest, file_digest
 from ..studies import media_relay as relay
 from .literature import LiteratureConfig, SourceRecord
 from .policy import LOCAL_PAPER_MAX_TOKENS, PAPER_PROFILE, ResearchPolicy
+from .writer_models import codex_model, routed_config, writer_models
 from . import codex_retry, controller_resume, paper_tools
 from ..providers.config import ModelProvider
 
@@ -32,13 +33,41 @@ from ..providers.config import ModelProvider
 INHERITED_ACCOUNTING_VERSION = "scientisttwo-inherited-model-accounting-v1"
 
 
-class LocalPaperPolicy(relay.RelayPolicy):
+class LocalPilotPolicy(relay.RelayPolicy):
+    """Local pilots may use the exact writer pair or a historical single model."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.allowed_models not in ((self.model,), writer_models(self.model)):
+            raise relay.RelayError("Invalid direct pilot model policy")
+
+    def model_for_request(self, role, inputs):
+        if self.allowed_models == writer_models(self.model):
+            return codex_model(self.model, role, inputs)
+        return self.model
+
+
+class LocalPaperPolicy(LocalPilotPolicy):
     """Direct paper campaigns only. Queue policies retain their own ceiling."""
     MAX_TOKEN_THRESHOLD = LOCAL_PAPER_MAX_TOKENS
 
 
 def direct_policy_type(config):
-    return LocalPaperPolicy if config.workflow.profile == PAPER_PROFILE else relay.RelayPolicy
+    if config.workflow.profile == PAPER_PROFILE:
+        return LocalPaperPolicy
+    return LocalPilotPolicy if routed_config(config) else relay.RelayPolicy
+
+
+def direct_models(config):
+    return writer_models(config.model) if routed_config(config) else (config.model,)
+
+
+def direct_policy_from_mapping(config, value):
+    """Recover the policy under the source epoch that authorized these calls."""
+    policy = direct_policy_type(config).from_mapping(value)
+    if policy.model != config.model or policy.allowed_models != direct_models(config):
+        raise IntegrityError("Direct pilot models differ from the frozen implementation")
+    return policy
 
 
 def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=None,
@@ -89,7 +118,7 @@ def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=N
                  and receipt["observed_tokens"] >= 0)
         if (claim.get("request_sha256") != identity or receipt.get("request_sha256") != identity
                 or receipt.get("status") != "completed" or not (known or unknown)
-                or receipt.get("synthetic") is not False or receipt.get("model") != policy.model
+                or receipt.get("synthetic") is not False or receipt.get("model") != request["model"]
                 or receipt.get("returncode") != process["code"]
                 or receipt.get("source_sha256", policy.source_sha256) != policy.source_sha256
                 or receipt.get("relay_sha256", policy.relay_sha256) != policy.relay_sha256
@@ -174,8 +203,8 @@ def paper_dispatches(store, config, *, completed=False, allow_timeout_retries=Fa
             yield claim, dispatch, response
 
     try:
-        policy = direct_policy_type(config).from_mapping(relay.read_json(root / "policy.json", 4096))
-        if (policy.model != config.model or policy.source_sha256 != digest(canonical(config.implementation))
+        policy = direct_policy_from_mapping(config, relay.read_json(root / "policy.json", 4096))
+        if (policy.source_sha256 != digest(canonical(config.implementation))
                 or policy.expires_at != store.get("live_deadline") or policy.max_calls != config.max_calls
                 or policy.call_seconds != config.call_seconds
                 or policy.token_stop_threshold != config.token_stop_threshold):
@@ -227,12 +256,11 @@ def validate_inherited_model_accounting(store, config, deadline=None):
     artifact_refs = {ref, *[manifest[name] for name in (
         "parent_spec_ref", "parent_policy_ref", "parent_summary_ref", "parent_operations_ref", "parent_snapshot_ref")]}
     parent = LiveSpec.model_validate(store.json(manifest["parent_spec_ref"]))
-    policy = relay.RelayPolicy.from_mapping(store.json(manifest["parent_policy_ref"]))
+    policy = direct_policy_from_mapping(parent, store.json(manifest["parent_policy_ref"]))
     deadline = store.get("live_deadline") if deadline is None else deadline
     same_limits = ("model", "max_calls", "token_stop_threshold", "call_seconds", "campaign_seconds", "max_experiments")
     if (any(getattr(parent, key) != getattr(config, key) for key in same_limits)
             or manifest["parent_deadline"] != deadline or policy.expires_at != deadline
-            or policy.model != parent.model or policy.allowed_models != (parent.model,)
             or policy.max_calls != parent.max_calls or policy.token_stop_threshold != parent.token_stop_threshold
             or policy.call_seconds != parent.call_seconds
             or policy.source_sha256 != digest(canonical(parent.implementation))
@@ -387,7 +415,7 @@ class DirectPilotExecutor:
             self.seed_history = history
         self.policy = direct_policy_type(config)(
             run_id="pilot-" + digest(str(Path(root).resolve()).encode())[:32],
-            expires_at=deadline, model=config.model, allowed_models=(config.model,),
+            expires_at=deadline, model=config.model, allowed_models=direct_models(config),
             source_sha256=digest(canonical(config.implementation)),
             relay_sha256=file_digest(Path(relay.__file__)), max_calls=calls,
             token_stop_threshold=tokens, call_seconds=config.call_seconds)
@@ -408,21 +436,25 @@ class DirectPilotExecutor:
             if self.accounting_store.get("contract_repair_manifest_ref"):
                 from .contract_repair import require_repair_dispatch_gate
                 require_repair_dispatch_gate(self.accounting_store)
-        if not isinstance(argv, list) or "--cd" not in argv:
+        if not isinstance(argv, list) or "--cd" not in argv[:-1] or "--model" not in argv[:-1]:
             raise relay.RelayError("Unexpected direct pilot invocation")
         directory = Path(argv[argv.index("--cd") + 1])
+        model = argv[argv.index("--model") + 1]
         images = [argv[index + 1] for index, value in enumerate(argv[:-1]) if value == "--image"]
-        if argv != relay.cli_argv("codex", directory, self.policy.model, images=images):
+        if model not in self.policy.allowed_models or argv != relay.cli_argv("codex", directory, model, images=images):
             raise relay.RelayError("Direct pilot argv differs from the fixed local transport")
         relay.private_directory(directory)
         schema = relay.read_json(directory / "response-schema.json", relay.SCHEMA_LIMIT, private=False)
-        role = relay.validate_prompt_schema(stdin, schema, paper_harness=self.paper_harness)
+        prompt = relay.validated_prompt(stdin, schema, paper_harness=self.paper_harness)
+        role = prompt["role"]
+        if model != self.policy.model_for_request(role, prompt["inputs"]):
+            raise relay.RelayError("Direct pilot model differs from the frozen policy for its role")
         if role == paper_tools.EXECUTION_ROLE:
             from . import agent_execution
             if (self.accounting_store is None or file_digest(Path(agent_execution.__file__)) !=
                     self.config.implementation.get("research/agent_execution.py")):
                 raise IntegrityError("Experiment dispatch requires the frozen local runner")
-            agent_execution.active_execution(json.loads(stdin)["inputs"], store=self.accounting_store)
+            agent_execution.active_execution(prompt["inputs"], store=self.accounting_store)
         if self.paper_harness and file_digest(Path(paper_tools.__file__)) != self.config.implementation.get(
             "research/paper_tools.py"
         ):
@@ -436,7 +468,7 @@ class DirectPilotExecutor:
             return ProcessResult(**relay._result(124, timed_out=True, stderr="Direct pilot deadline expired"))
         request = {"schema_version": 2, "request_id": uuid.uuid4().hex,
                    "policy_sha256": self.policy.identity, "run_id": self.policy.run_id,
-                   "model": self.policy.model, "role": role, "created_at": now,
+                   "model": model, "role": role, "created_at": now,
                    "deadline": deadline, "timeout": timeout, "prompt": stdin, "schema": schema,
                    "source_sha256": self.policy.source_sha256, "media": media}
         response = (self.paper_attempts or self.service).serve(request)
@@ -562,6 +594,7 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
             raise IntegrityError("Local Codex executable changed during controller recovery")
         backend = CodexBackend(store.root / "agent", config.model, allow_live=True,
                                timeout=config.call_seconds, executor=executor,
+                               route_writing=routed_config(config),
                                paper_harness=config.workflow.profile == PAPER_PROFILE)
         controller = ResearchController(store, config, adapter, backend, runner, budget=runner.budget,
                                         allow_network_literature=allow_network_literature)

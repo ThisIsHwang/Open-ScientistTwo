@@ -23,6 +23,7 @@ from ...backends import CodexBackend
 from ...live.output_contracts import AgentOutputError
 from ...live.runtime import AmbiguousCall
 from ...models import Record
+from ...research.writer_models import backend_model
 from ...research.manuscript import (
     PUBLISHED_TARGET, SUBMISSION_FORMAT, ManuscriptRecord, PaperSubmission, RenderedManuscript,
     _bib_key, after_meta_integrity, read_manuscript,
@@ -403,6 +404,10 @@ class ControllerTransport:
         if self.response_policy is not None and controller.config.model_retries != 0:
             raise ValueError("Bounded PaperOrchestra responses require model_retries=0; malformed or oversized responses cannot be retried automatically")
 
+    def model_for_role(self, role):
+        return backend_model(self.controller.backend, self.controller.config.model,
+                             "paperorchestra_model", {"upstream_role": role})
+
     def route(self, request):
         """Inspect the next call without consuming a slot or running a callback."""
         if self.parallel_synthesis and (request.media or request.response_kind != "latex"):
@@ -416,7 +421,7 @@ class ControllerTransport:
         try:
             route = self.route(request)
             key = route.key
-            if request.model_name != self.controller.config.model:
+            if request.model_name != self.model_for_role(route.role):
                 raise IntegrityError("PaperOrchestra requested a different controller model")
             prior = store.get("request/" + key)
             if prior:
@@ -424,6 +429,8 @@ class ControllerTransport:
                 if (original.get("role") != "paperorchestra_model"
                         or original.get("inputs", {}).get("upstream_role") != route.role):
                     raise IntegrityError("Committed writer slot belongs to a different role")
+                if original.get("model") != request.model_name:
+                    raise IntegrityError("Committed writer slot belongs to a different model")
             self.index += 1
             if self.before_dispatch is not None:
                 self.before_dispatch()
@@ -607,6 +614,8 @@ class ControllerTransport:
             if row is None:
                 raise IntegrityError("Controller writer response has no committed call")
             response = store.json(row[0])
+            if response.get("model") != request.model_name or response.get("synthetic") is not self.synthetic:
+                raise IntegrityError("Committed PaperOrchestra response differs from the requested model")
             usage = response.get("usage", {})
             if not self.synthetic and any(type(usage.get(k)) is not int or usage[k] < 0
                                          for k in ("input_tokens", "output_tokens")):
@@ -614,7 +623,7 @@ class ControllerTransport:
             tokens = sum(usage.get(k, 0) for k in ("input_tokens", "output_tokens"))
             if request.role == "content_refinement":
                 self.refined = True
-            return ModelResponse(result.output, tokens, self.controller.config.model)
+            return ModelResponse(result.output, tokens, response["model"])
         except BaseException as error:
             self.error = error
             raise
@@ -662,8 +671,10 @@ def failed_writer_receipts(store, key):
             successful_operation(store, name, request, accepted["output_ref"])
             continue
         sent = request["inputs"]
+        response = store.json(row["result_ref"])
         if (row["request_hash"] != digest(canonical(request))
-                or store.cached("live-agent/" + name, request) != store.json(row["result_ref"])
+                or store.cached("live-agent/" + name, request) != response
+                or response.get("model") != request["model"]
                 or request["role"] != "paperorchestra_model"
                 or sent.get("upstream_role") != proof["upstream_role"]
                 or sent.get("paper_draft_enhancement", False) is not False
@@ -810,6 +821,10 @@ def verify_writer_tool_routes(store):
             enhance = revision and role in ENHANCERS
             if (not result or record["index"] != index or record["status"] != "completed"
                     or request["role"] != "paperorchestra_model" or sent.get("upstream_role") != role
+                    or request["model"] != record.get("model_name")
+                    or result["model"] != request["model"]
+                    or record.get("response_model_name") != result["model"]
+                    or record.get("synthetic") is not result["synthetic"]
                     or sent.get("prompt") != record["prompt"]
                     or sent.get("revision_source") != record.get("revision_source")
                     or [(m["sha256"], m["mime_type"]) for m in sent.get("media", [])]
@@ -1010,6 +1025,10 @@ def write_controller_manuscript(controller, key, inputs, ledger, *, previous_man
                 "max_reflections": workflow.paperorchestra_reflections,
                 "review_ensemble": workflow.paperorchestra_ensemble,
                 "max_model_calls": workflow.paperorchestra_max_calls or config.max_calls}
+    writer = backend_model(controller.backend, config.model, "paperorchestra_model",
+                           {"upstream_role": "section_writing"})
+    if writer != config.model:
+        identity["writer_model"] = writer
     if getattr(controller, "paper_mode", False) and not controller.backend.synthetic:
         identity["bibliography_protocol"] = BIBLIOGRAPHY_PROTOCOL
     submission = getattr(controller, "paper_mode", False) and after_meta_integrity(store)

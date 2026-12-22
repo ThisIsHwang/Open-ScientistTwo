@@ -11,6 +11,7 @@ from typing import Protocol
 from .models import AgentResult
 from .process import run_process
 from .providers.config import CODEX_REASONING_CONFIG
+from .research.writer_models import codex_model
 from .store import canonical
 
 
@@ -514,12 +515,18 @@ class CodexBackend:
         timeout=120,
         executor=run_process,
         paper_harness=False,
+        route_writing=False,
     ):
+        self.route_writing = route_writing
         self.paper_harness = paper_harness
         self.workspace, self.model = workspace, model
         self.executable, self.allow_live = executable, allow_live
         self.timeout, self.executor = timeout, executor
         self.events = []
+
+    def model_for_request(self, role, inputs):
+        # Keep the configured model immutable across concurrent writer and figure calls.
+        return codex_model(self.model, role, inputs) if self.route_writing else self.model
 
     def invoke(self, role, inputs, output_schema):
         if not self.allow_live:
@@ -533,6 +540,7 @@ class CodexBackend:
 
     def _invoke(self, workspace, role, inputs, output_schema):
         self.events = []
+        model = self.model_for_request(role, inputs)
         schema = workspace / "response-schema.json"
         output = workspace / "response.json"
         try:
@@ -586,7 +594,7 @@ class CodexBackend:
             "read-only",
             "--skip-git-repo-check",
             "--model",
-            self.model,
+            model,
             "--cd",
             str(workspace),
             "--output-schema",
@@ -708,7 +716,7 @@ class CodexBackend:
             payload=validated,
             prompt_version=STRUCTURED_PROMPT_VERSION,
             backend=self.name,
-            model=self.model,
+            model=model,
             synthetic=self.synthetic,
             usage=usage,
         )

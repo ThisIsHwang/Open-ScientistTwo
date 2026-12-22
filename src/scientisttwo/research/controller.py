@@ -6,6 +6,7 @@ from pathlib import Path
 import time
 
 from . import paper_tools
+from .writer_models import backend_model
 from .browser_search import BrowserPending
 from ..backends import BackendError
 from ..runner import PrerequisiteError
@@ -354,11 +355,12 @@ class ResearchController(ResearchStages):
                         "files": [item for item in context["files"] if "materialized_content" in item
                                   or item["path"] not in supplied],
                     }
+        model = backend_model(self.backend, self.config.model, role, raw_inputs)
         raw_request = {
             "role": role,
             "inputs": raw_inputs,
             "schema": schema.model_json_schema(),
-            "model": self.config.model,
+            "model": model,
             "prompt_version": "research-v2-complete-workflow" if self.research_enabled else "native-live-v6-typed-manuscript-revisions",
         }
         request_guard = getattr(self.backend, "validate_request_for_storage", None)
@@ -416,7 +418,10 @@ class ResearchController(ResearchStages):
         self.store.set("context/" + key, self.store.put_json(proof, "agent-context-proof"))
         cached = self.store.cached("live-agent/" + key, request)
         if cached and not self.paper_attempts:
-            return schema.model_validate(AgentResult.model_validate(cached).payload)
+            result = AgentResult.model_validate(cached)
+            if result.model != model or result.synthetic != self.backend.synthetic:
+                raise IntegrityError("Cached agent/model provenance mismatch")
+            return schema.model_validate(result.payload)
         if (not cached and key.startswith(("limitations/", "verify/", "seed/"))
                 and self.paper_mode and self.config.workflow.novelty_attempts is None):
             # Rejections and contract corrections can consume the initial pool
@@ -435,6 +440,8 @@ class ResearchController(ResearchStages):
                     )
                 if prior["status"] == "success":
                     result = AgentResult.model_validate(self.store.json(prior["result_ref"]))
+                    if result.model != model or result.synthetic != self.backend.synthetic:
+                        raise IntegrityError("Recovered agent/model provenance mismatch")
                     self.store.cache("live-agent/" + key, request, result)
                     return schema.model_validate(result.payload)
                 continue
@@ -442,7 +449,7 @@ class ResearchController(ResearchStages):
             started = time.monotonic()
             try:
                 result = self.backend.invoke(role, inputs, schema)
-                if result.synthetic != self.backend.synthetic or result.model != self.config.model:
+                if result.synthetic != self.backend.synthetic or result.model != model:
                     raise IntegrityError("Agent/model provenance mismatch")
                 parsed = schema.model_validate(result.payload)
                 tokens = sum(

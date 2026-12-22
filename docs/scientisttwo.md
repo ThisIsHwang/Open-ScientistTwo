@@ -218,6 +218,18 @@ submission and cannot change the research outcome.
 
 ## Codex workspace
 
+New local Codex studies use `gpt-6.2-sol` at `max` for initial drafts and
+Draft Enhancer revisions. Local PaperOrchestra also uses it for outlines,
+literature synthesis, section writing, content refinement and formatting
+edits. Literature search, experiments, figures, critiques, format review,
+ScholarPeer and meta-review retain the study model (default `gpt-6.3-astra`).
+Each request and its receipt record the selected model. Both models share
+the same study limits. A writer failure never switches to the study model.
+
+Use a fresh manifest for this policy. Resume older studies with their
+original implementation. Fixed-model remote queues and API providers retain
+their configured model.
+
 The controller starts an isolated stdio MCP workspace for baseline coding,
 subset and full-set implementation and engineering, ablation and rebuttal coding,
 specification checks, method–code alignment and draft enhancement. Plot code

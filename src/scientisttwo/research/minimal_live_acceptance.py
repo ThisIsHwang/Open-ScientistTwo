@@ -19,6 +19,7 @@ from ..studies import media_relay as relay
 from ..tasks import load_task_adapter
 from .pilot_bridge import _aggregate
 from .policy import PAPER_PROFILE
+from .writer_models import codex_model, routed_config
 
 
 MANDATORY_ROLES = frozenset({
@@ -151,11 +152,14 @@ def _backend_name(config):
 
 def _roles(store, config):
     roles = Counter()
+    routed = routed_config(config)
     for row in store.db.execute("SELECT * FROM calls WHERE key LIKE 'live-agent/%'"):
         key = row["key"][len("live-agent/"):]
         request = store.json(store.get("request/" + key))
         response = AgentResult.model_validate(store.json(row["output_ref"]))
-        if (response.synthetic or response.backend != _backend_name(config) or response.model != config.model
+        model = codex_model(config.model, request["role"], request["inputs"]) if routed else config.model
+        if (response.synthetic or response.backend != _backend_name(config) or response.model != model
+                or routed and request.get("model") != model
                 or row["input_hash"] != digest(canonical(request))):
             raise IntegrityError("Agent provenance or exact request binding differs")
         operations = [op for op in store.db.execute("SELECT * FROM live_operations WHERE kind='model'")
@@ -168,18 +172,25 @@ def _roles(store, config):
 
 
 def _model_accounting(store, config):
-    from .live_pilot import direct_policy_type
     if _backend_name(config) != "codex":
         from ..providers.audit import verify_api_accounting
         return verify_api_accounting(store, config)
+    try:
+        return _direct_model_accounting(store, config)
+    except relay.RelayError as exc:
+        raise IntegrityError("Invalid direct-model ledger or role binding") from exc
+
+
+def _direct_model_accounting(store, config):
+    from .live_pilot import direct_policy_from_mapping
     if store.get("inherited_model_accounting_ref"):
         return _composite_model_accounting(store, config)
     root = store.root / "model-ledger"
     summary = store.json(store.get("live_pilot_model_accounting"))
-    policy = direct_policy_type(config).from_mapping(relay.read_json(root / "policy.json", 4096))
+    policy = direct_policy_from_mapping(config, relay.read_json(root / "policy.json", 4096))
     if (summary["ledger"] != str(root) or summary["transport"] != "direct_local_no_queue"
             or canonical(summary["policy"]) != canonical(asdict(policy))
-            or policy.model != config.model or policy.source_sha256 != digest(canonical(config.implementation))
+            or policy.source_sha256 != digest(canonical(config.implementation))
             or policy.expires_at != store.get("live_deadline") or policy.max_calls != config.max_calls
             or policy.token_stop_threshold != config.token_stop_threshold):
         raise IntegrityError("Direct-model accounting policy differs from the frozen campaign")
@@ -197,7 +208,7 @@ def _model_accounting(store, config):
         if (entry.name != claim["request"]["request_id"] or claim["request_sha256"] != identity
                 or receipt["request_sha256"] != identity or receipt.get("status") != "completed"
                 or receipt.get("usage_status") != "known" or receipt.get("synthetic") is not False
-                or receipt.get("model") != config.model or type(receipt.get("observed_tokens")) is not int
+                or receipt.get("model") != claim["request"]["model"] or type(receipt.get("observed_tokens")) is not int
                 or receipt["observed_tokens"] < 0 or receipt["returncode"] != response["process"]["code"]):
             raise IntegrityError("Direct-model provenance, completion or token usage is unknown")
         records.append(receipt)
@@ -223,13 +234,12 @@ def _model_accounting(store, config):
 
 def _composite_model_accounting(store, config):
     """Keep old receipts under the old source epoch, charge each dispatch once."""
-    from .live_pilot import direct_policy_type, validate_inherited_model_accounting, _validated_dispatches
+    from .live_pilot import direct_policy_from_mapping, validate_inherited_model_accounting, _validated_dispatches
     inherited = validate_inherited_model_accounting(store, config)
     root = store.root / "model-ledger"
     _ledger_files(root)
-    policy = direct_policy_type(config).from_mapping(relay.read_json(root / "policy.json", 4096))
-    if (policy.model != config.model or policy.allowed_models != (config.model,)
-            or policy.source_sha256 != digest(canonical(config.implementation))
+    policy = direct_policy_from_mapping(config, relay.read_json(root / "policy.json", 4096))
+    if (policy.source_sha256 != digest(canonical(config.implementation))
             or policy.relay_sha256 != config.implementation.get("studies/media_relay.py")
             or policy.expires_at != store.get("live_deadline") or policy.call_seconds != config.call_seconds
             or policy.max_calls != config.max_calls - inherited["calls"]

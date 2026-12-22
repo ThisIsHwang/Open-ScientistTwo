@@ -21,6 +21,7 @@ from scientisttwo.research.minimal_live_acceptance import (
     MANDATORY_ROLES, capture_resume_snapshot, verify_minimal_live,
 )
 from scientisttwo.research.policy import ResearchPolicy
+from scientisttwo.research.writer_models import CODEX_WRITER_MODEL, writer_models
 from scientisttwo.store import IntegrityError, Store, canonical, digest
 from scientisttwo.studies import media_relay as relay
 
@@ -59,7 +60,7 @@ def evidence(tmp_path, request):
     ledger = relay.private_directory(store.root / "model-ledger")
     claims = relay.private_directory(ledger / "claims")
     policy = relay.RelayPolicy(run_id="test-evidence", expires_at=store.get("live_deadline"),
-        model=config.model, allowed_models=(config.model,), source_sha256=digest(canonical(config.implementation)),
+        model=config.model, allowed_models=writer_models(config.model), source_sha256=digest(canonical(config.implementation)),
         relay_sha256=digest(Path(relay.__file__).read_bytes()), max_calls=100, token_stop_threshold=1_500_000,
         call_seconds=600)
     relay.publish_new(ledger / "policy.json", asdict(policy))
@@ -72,8 +73,10 @@ def evidence(tmp_path, request):
         return ref
 
     for index, role in enumerate(sorted(MANDATORY_ROLES)):
-        key, request = "fixture/" + role, {"role": role, "inputs": {"fixture": True}}
-        result = AgentResult(payload={}, backend="codex", model=config.model, synthetic=False,
+        inputs = {"upstream_role": "section_writing"} if role == "paperorchestra_model" else {"fixture": True}
+        model = CODEX_WRITER_MODEL if role == "paperorchestra_model" else config.model
+        key, request = "fixture/" + role, {"role": role, "inputs": inputs, "model": model}
+        result = AgentResult(payload={}, backend="codex", model=model, synthetic=False,
                              usage={"input_tokens": 1, "output_tokens": 1})
         store.set("request/" + key, store.put_json(request))
         operation("model/" + key + "/0", "model", result, request, tokens=2)
@@ -82,16 +85,16 @@ def evidence(tmp_path, request):
         entry = relay.private_directory(claims / request_id)
         now = time.time()
         wire = {"schema_version": 2, "request_id": request_id, "policy_sha256": policy.identity,
-            "run_id": policy.run_id, "model": config.model, "role": role, "created_at": now,
+            "run_id": policy.run_id, "model": model, "role": role, "created_at": now,
             "deadline": now + 300, "timeout": 300, "source_sha256": policy.source_sha256, "media": [],
             "prompt": json.dumps({"role": role, "prompt_version": "scientisttwo-v1",
-                                  "instructions": relay.INSTRUCTIONS, "inputs": {"fixture": True}}),
+                                  "instructions": relay.INSTRUCTIONS, "inputs": inputs}),
             "schema": {"type": "object"}}
         request_hash = digest(canonical(wire))
         response = relay.response_envelope(wire, relay._result(0), "{}")
         relay.publish_new(entry / "claim.json", {"request": wire, "request_sha256": request_hash})
         relay.publish_new(entry / "dispatch.json", {"request_sha256": request_hash, "status": "completed",
-            "usage_status": "known", "synthetic": False, "model": config.model, "observed_tokens": 2,
+            "usage_status": "known", "synthetic": False, "model": model, "observed_tokens": 2,
             "returncode": 0, "started_at": now})
         relay.publish_new(entry / "response.json", response)
     store.set("live_pilot_model_accounting", store.put_json({

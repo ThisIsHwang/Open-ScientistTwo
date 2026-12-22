@@ -334,6 +334,7 @@ def check_suite(config, checker=check_assignment):
 
 
 def execute_assignment(config, output, shared, *, allow_literature_network=False):
+    from ..research.writer_models import routed_config
     from ..backends import CodexBackend
     from ..cli import locked
     from .adapters import load_development
@@ -372,7 +373,8 @@ def execute_assignment(config, output, shared, *, allow_literature_network=False
                 return run_prepared_live(store, config, adapter, runner, allow_live=True,
                                          allow_network_literature=allow_literature_network)
             backend = CodexBackend(
-                output / "agent", config.model, allow_live=True, timeout=config.call_seconds
+                output / "agent", config.model, allow_live=True, timeout=config.call_seconds,
+                route_writing=routed_config(config),
             )
             return LiveController(store, config, adapter, backend, runner, budget=budget,
                                   allow_network_literature=allow_literature_network).run()

@@ -39,7 +39,9 @@ over up to four rounds, selects successful methods, tests component attribution,
 writes an ICLR 2025 manuscript and conducts review, rebuttal and revision.
 A search without a qualifying candidate ends before drafting.
 
-- [Codex max](docs/scientisttwo.md#codex-workspace) supplies the research agents.
+- [Codex max](docs/scientisttwo.md#codex-workspace) uses `gpt-6.2-sol` for manuscript
+  drafting and revision in new local studies. The study model (default
+  `gpt-6.3-astra`) handles research, experiments and review.
   Coding agents submit code and call `run_experiment` in a scoped execution turn.
   An isolated worker runs that exact candidate and returns measurements and logs.
   Only the trusted scorer sees benchmark answers.

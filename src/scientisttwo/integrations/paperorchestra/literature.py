@@ -397,6 +397,8 @@ def _parallel_discovery(controller, tasks, cutoff, render, runtime, idea):
 
     class Synthesis:
         synthetic = transport.synthetic
+        # Resolve the same model before the worker seals its own call log.
+        model_for_role = transport.model_for_role
 
         def __call__(self, request):
             if pending.done() or request.role != "literature_review" or request.media:

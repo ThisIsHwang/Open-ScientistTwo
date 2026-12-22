@@ -426,6 +426,36 @@ helper does not turn the scripted fixture mapping into live ground truth.
         ]}
 
 
+def _verify_model_logs(store, frozen, original, read):
+    """Bind sealed calls to the original Codex policy, including cache-only resumes."""
+    from ...backends import strict_json_loads
+    from ...live.models import LiveSpec
+    from ...research.writer_models import codex_model, routed_config
+
+    base = frozen["model"]
+    routed = "writer_model" in frozen
+    if not frozen["synthetic_agents"] and frozen["backend"] == "codex" and (
+            ref := store.get("live_spec_ref")):
+        config = LiveSpec.model_validate(store.json(ref))
+        if config.model != base:
+            raise IntegrityError("PaperOrchestra base model differs from the live specification")
+        # Paired study arms use the fixed-model queue, even on a current checkout.
+        routed = routed_config(config) and not store.get("study_plan_ref")
+
+    def expected(role):
+        return codex_model(base, "paperorchestra_model", {"upstream_role": role}) if routed else base
+
+    if (original.get("writer_model") != frozen.get("writer_model")
+            or frozen.get("writer_model", base) != expected("section_writing")):
+        raise IntegrityError("PaperOrchestra writer model differs from its frozen policy")
+    for index in range(1, original["model_calls"] + 1):
+        record = strict_json_loads(read(f"model_calls/{index:03d}.json"))
+        if (record["model_name"] != expected(record["role"])
+                or record["response_model_name"] != record["model_name"]
+                or record["synthetic"] is not frozen["synthetic_agents"]):
+            raise IntegrityError("PaperOrchestra sealed model log differs from its role")
+
+
 def verify_runtime_attempt(store, report, *, identity=None):
     """Check the controller's report against the independently sealed runtime files."""
     from ...backends import strict_json_loads
@@ -463,6 +493,7 @@ def verify_runtime_attempt(store, report, *, identity=None):
                 or original["outputs"] != {name: digest(read(name)) for name in
                                             ("final_paper.tex", "final_paper.pdf")}):
             raise IntegrityError("PaperOrchestra runtime differs from its sealed attempt")
+        _verify_model_logs(store, frozen, original, read)
         # Epochs predating the direct driver have no such file in the source lock.
         managed = (DRIVER in frozen["upstream_sources"] and "revision" not in original
                    and frozen["max_reflections"] == 3 and frozen["plotting"]["mode"] == "paperbanana"

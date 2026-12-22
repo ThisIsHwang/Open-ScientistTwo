@@ -13,6 +13,7 @@ from scientisttwo.research import contract_repair as repair
 from scientisttwo.research.live_pilot import LivePilotOptions, validate_inherited_model_accounting
 from scientisttwo.research.pilot_bridge import create_pilot_campaign
 from scientisttwo.research.policy import ResearchPolicy
+from scientisttwo.research.writer_models import writer_models
 from scientisttwo.store import IntegrityError, Store, canonical, digest
 from scientisttwo.studies import media_relay as relay
 
@@ -64,7 +65,7 @@ def parent(tmp_path, monkeypatch, request):
     ledger = relay.private_directory(root / "model-ledger")
     claims = relay.private_directory(ledger / "claims")
     policy = relay.RelayPolicy(run_id="synthetic-parent", expires_at=store.get("live_deadline"), model=config.model,
-        allowed_models=(config.model,), source_sha256=digest(canonical(old_identity)),
+        allowed_models=writer_models(config.model), source_sha256=digest(canonical(old_identity)),
         relay_sha256=old_identity["studies/media_relay.py"], max_calls=config.max_calls,
         token_stop_threshold=config.token_stop_threshold, call_seconds=config.call_seconds)
     relay.publish_new(ledger / "policy.json", asdict(policy))

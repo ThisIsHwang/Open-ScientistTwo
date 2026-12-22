@@ -8,6 +8,7 @@ import sqlite3
 
 import typer
 
+from ...research.writer_models import CODEX_WRITER_MODEL, codex_model
 from ...store import IntegrityError, Store, file_digest
 from .evidence import (
     build_campaign_export_ledger, export_evidence_bundle, import_external_manuscript,
@@ -71,6 +72,17 @@ def audit_output(output):
         raise IntegrityError("Unknown integration result schema")
     if report.get("files") != _files(root):
         raise IntegrityError("Integration artifacts changed, are missing, or contain extra files")
+    binding = report.get("request_binding", {})
+    if "writer_model" in binding and report["status"] == "success":
+        base = binding["config"]["model_name"]
+        if (binding["backend"] != "codex" or report["model"] != base
+                or binding["writer_model"] != CODEX_WRITER_MODEL):
+            raise IntegrityError("Integration model policy changed")
+        for path in (root / "model_calls").glob("*.json"):
+            record = _load(path)
+            expected = codex_model(base, "paperorchestra_model", {"upstream_role": record["role"]})
+            if record.get("model_name") != expected or record.get("response_model_name") != expected:
+                raise IntegrityError("Integration model log differs from its role")
     return report
 
 
@@ -103,7 +115,7 @@ def run_command(
     compiler_image: str = typer.Option(..., help="Already-built PDF-tool image sha256 digest."),
     context: str | None = typer.Option(None, help="Existing Docker context."),
     backend: str = typer.Option("fixture", help="fixture or codex; default makes zero live calls."),
-    model: str | None = typer.Option(None, help="Required explicit model for codex."),
+    model: str | None = typer.Option(None, help=f"Codex base model. Manuscript writing uses {CODEX_WRITER_MODEL} at max."),
     allow_live: bool = typer.Option(False),
     max_calls: int = typer.Option(24, min=1, max=100),
     max_tokens: int = typer.Option(200_000, min=1, max=1_000_000),
@@ -140,6 +152,8 @@ def run_command(
                    "upstream_source_hashes": source_hashes,
                    "integration_source_hashes": {
                        path.name: file_digest(path) for path in sorted(Path(__file__).parent.glob("*.py"))}}
+        if backend == "codex":
+            binding["writer_model"] = CODEX_WRITER_MODEL
         if output.exists():
             report = audit_output(output)
             if report["status"] != "success":

@@ -11,7 +11,7 @@ from scientisttwo.process import ProcessResult
 from scientisttwo.store import file_digest
 
 
-def request(media=(), model="gpt-6-astra"):
+def request(media=(), model="gpt-6.2-sol"):
     return SimpleNamespace(role="outline", prompt="Make an outline from supplied facts",
                            model_name=model, response_kind="json", media=media,
                            timeout_seconds=90)
@@ -40,6 +40,7 @@ def test_codex_images_are_real_attachments_and_usage_is_counted(tmp_path, monkey
 
     class FakeBackend:
         def __init__(self, _, model, **kwargs):
+            assert model == "gpt-6.2-sol"
             self.execute = kwargs["executor"]
             assert 0 < kwargs["timeout"] <= 90 and kwargs["allow_live"]
 
@@ -48,7 +49,7 @@ def test_codex_images_are_real_attachments_and_usage_is_counted(tmp_path, monkey
             assert inputs["attached_image_count"] == 1
             self.execute(["codex", "exec", "--cd", str(tmp_path), "-"], 90)
             return AgentResult(payload={"output": '{"title":"fixture"}'}, backend="codex",
-                               model="gpt-6-astra", synthetic=False,
+                               model="gpt-6.2-sol", synthetic=False,
                                usage={"input_tokens": 100, "cached_input_tokens": 50,
                                       "output_tokens": 20})
 

@@ -428,8 +428,18 @@ class _Runtime:
                              "Preserve these exact paths. " + json.dumps([
                                 {"name": item["name"], "caption": item.get("caption", "")} for item in items
                              ]))
+        # The pinned agents pass one shared model name, even during peer review.
+        # Only resolve it after the parser has distinguished review from editing.
+        resolve = getattr(self.transport, "model_for_role", None)
+        selected = model_name or self.config.model_name
+        if resolve is not None:
+            expected = resolve(role)
+            if (resolve("peer_review") != self.config.model_name
+                    or selected not in (self.config.model_name, expected)):
+                raise _Abort("Unexpected upstream PaperOrchestra model")
+            selected = expected
         request = ModelRequest(role, "\n\n".join(text for text in texts if text),
-                               model_name or self.config.model_name, kind, tuple(media),
+                               selected, kind, tuple(media),
                                self.remaining(), revision_source)
         if len(request.prompt.encode()) > 4_000_000:
             raise _Abort("PaperOrchestra prompt exceeds the bounded input limit")
@@ -447,6 +457,7 @@ class _Runtime:
         try:
             response = self.transport(request)
             if (not isinstance(response, ModelResponse) or not isinstance(response.raw_text, str)
+                    or resolve is not None and response.model_name != request.model_name
                     or not isinstance(response.observed_tokens, int) or response.observed_tokens < 0
                     or len(response.raw_text.encode()) > 4_000_000):
                 raise ValueError("Invalid model response contract")
@@ -725,6 +736,9 @@ def run_paperorchestra(upstream_root: Path | None, materials_dir: Path, output_d
                               "Pinned response parsers run without importing model clients. Controller checks validate their outputs.",
                               f"Content reflections={config.max_reflections}; review ensemble={config.review_ensemble}."],
               "stages": [], "error": None}
+    resolve = getattr(transport, "model_for_role", None)
+    if resolve is not None and (writer := resolve("section_writing")) != config.model_name:
+        report["writer_model"] = writer
     if initial_bytes is not None:
         (output / "initial_manuscript.tex").write_bytes(initial_bytes)
         (output / "revision_feedback.txt").write_text(revision_feedback)
