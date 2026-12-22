@@ -15,6 +15,34 @@ POLICY = "revision/numerical-checks"
 NUMBER = re.compile(r"(?<![\d.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?!\d)")
 
 
+OPT_IN = "revision/numerical-opt-in"
+
+
+def bind_numbers(store, enable, previous):
+    """Keep the historical policy and any already-started audits replayable."""
+    ref = store.get(OPT_IN)
+    if not ref:
+        if "revision/coe.py" in previous:
+            raise IntegrityError("Missing draft audit settings")
+        rounds = {r["key"].split("/")[0] for r in store.db.execute(
+            "SELECT key FROM metadata WHERE key GLOB 'round-???/revision'")}
+        checked = set()
+        if "revision/numeric.py" in previous:
+            checked = rounds - set(store.json(store.get(POLICY))["historical"])
+            checked.update(p.parent.name for p in store.root.glob("round-???/numbers-*.json"))
+            checked.update(r["key"].split("/")[2] for r in store.db.execute(
+                "SELECT key FROM metadata WHERE key GLOB 'request/*/round-???/numbers-*'"))
+        settings = dict(enabled=False, checked=sorted(checked), exempt=[])
+    else:
+        settings = store.json(ref)
+    if enable and not settings["enabled"]:
+        prior = {r["key"].split("/")[0] for r in store.db.execute(
+            "SELECT key FROM metadata WHERE key GLOB 'round-???/revision'")}
+        settings.update(enabled=True, exempt=sorted(prior - set(settings["checked"])))
+    if not ref or store.json(ref) != settings:
+        store.set(OPT_IN, store.put_json(settings))
+
+
 class NumericalMismatch(ValueError):
     """A completed check found actionable manuscript problems."""
 
@@ -103,6 +131,9 @@ def verify_draft(ledger, inputs, worker, folder, key, tag, parent, candidate, pd
     if not policy:
         raise IntegrityError("Missing revision verification policy")
     if key in ledger.store.json(policy)["historical"]:
+        return
+    mode = ledger.store.json(ledger.store.get(OPT_IN))
+    if key in mode["exempt"] or (not mode["enabled"] and key not in mode["checked"]):
         return
     lines = changed_numbers(parent, candidate)
     measured = {e["id"]: e["measured"] for e in evidence if e["valid"]}

@@ -5,7 +5,11 @@ import time
 from pathlib import Path
 
 from ..integrations.paperorchestra.cli import readonly_campaign
-from ..store import IntegrityError, canonical
+from ..store import IntegrityError, canonical, file_digest
+from .coe import audit_key
+from .numeric import OPT_IN
+from .screening import BOUNDARY
+from ..research.coe import DIMENSIONS, result_stands
 from .paths import method_name, result_name, verify_resolution
 from .dispatch import discarded_rewrite, high_start, is_discarded
 from .ledger import retry_allowed, terminated_timeout, verify_operations
@@ -22,7 +26,7 @@ def existing(output: Path):
 
 
 def _check_searches(root):
-    for path in root.glob("round-*/search"):
+    for path in [*root.glob("round-*/search"), *root.glob("coe*/search")]:
         if path.is_symlink() or path.parent.is_symlink():
             raise IntegrityError("Invalid revision search directory")
         with readonly_campaign(path) as cache:
@@ -121,9 +125,35 @@ def inspect_run(inputs, output):
             raise IntegrityError("Revision schedule changed")
         verify_resolution(store, inputs)
         result = store.get("revision/" + result_name(store))
+        mode = store.get(OPT_IN)
+        info = {"verify_numbers": store.json(mode)["enabled"]} if mode else {}
         if result:
-            state, action = _outcome(store, store.json(result), verdicts, schedule), "inspect_result"
-        return dict(state=state, action=action, source_changed=changed, deadline=deadline,
+            terminal = store.json(result)
+            outcome = _outcome(store, terminal, verdicts, schedule)
+            key = audit_key(store)
+            audit = store.get("revision/" + key)
+            if audit:
+                report = store.json(audit)
+                path = store.root / (key + ".json")
+                checks = report["coe_checks"]
+                if (report["terminal"] != result or report["submission"] != terminal["submission"]
+                        or set(checks) != set(DIMENSIONS) or report["result_stands"] != result_stands(checks)
+                        or path.is_symlink() or path.read_bytes() != canonical(report)):
+                    raise IntegrityError("Invalid terminal audit")
+                suffix = bool((report.get("correction") or {}).get("applied"))
+                folder = store.root / key if suffix else store.root / f"round-{verdicts - 1:03d}"
+                for ext in ("tex", "pdf"):
+                    artifact = folder / (("corrected." if suffix else "manuscript.") + ext)
+                    if folder.is_symlink() or artifact.is_symlink() or file_digest(artifact) != report["audited"][ext]:
+                        raise IntegrityError("Audited artifact changed")
+                info.update(coe_checks=checks, result_stands=report["result_stands"], audited=report["audited"])
+            if audit or not store.get(BOUNDARY):
+                state, action = outcome, "inspect_result"
+            else:
+                info.update(outcome=outcome, coe_pending=True)
+                if state == "stopped":
+                    state = "coe_pending"
+        return dict(**info, state=state, action=action, source_changed=changed, deadline=deadline,
                     verdicts=verdicts,
                     operations=counts, failed_operations=len(failed), observed_tokens=tokens,
                     unknown_usage=sum(r["kind"] == "model" for r in failed),

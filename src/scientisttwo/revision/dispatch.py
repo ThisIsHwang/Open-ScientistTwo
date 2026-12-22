@@ -152,3 +152,31 @@ def is_discarded(store, row, request, result, config):
             and _network_rewrite(row, request, result, marker["network"])):
         return True
     raise IntegrityError("Invalid program recovery marker")
+
+
+def _interruption(row, result, diagnostic):
+    """The receipt proves discard only. The operator attests they stopped the child."""
+    if (row["kind"] != "model" or row["status"] != "failed"
+            or row["key"].split("/")[-1] not in ("0", "1", "2")
+            or not _valid_diagnostic(diagnostic)
+            or diagnostic["diagnostic_categories"] not in (["unknown"], ["network"])
+            or diagnostic["event_error_codes"] != []):
+        raise IntegrityError("Expected a discarded interrupted turn with attempts remaining")
+    text = "Codex exited with status 1; response discarded; " + json.dumps(diagnostic, sort_keys=True)
+    if result != dict(retry=False, usage=None, reason_sha256=digest(text.encode())):
+        raise IntegrityError("Interruption receipt does not match the failed call")
+
+
+def confirm_interruption(store, rows, path):
+    diagnostic = _read_diagnostic(rows, path)
+    last = rows[-1]
+    _interruption(last, store.json(last["result_ref"]), diagnostic)
+    store.cache("revision/operator-stopped/" + last["key"], last, diagnostic)
+
+
+def confirmed_interruption(store, row, result):
+    diagnostic = store.cached("revision/operator-stopped/" + row["key"], row)
+    if diagnostic is None:
+        return False
+    _interruption(row, result, diagnostic)
+    return True

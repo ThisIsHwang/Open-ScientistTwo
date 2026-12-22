@@ -29,6 +29,10 @@ Appendix A.2](https://arxiv.org/html/2609.19644v1#S3.SS5). It shares the
    comparison, tie, regression, invalid result or unsupported attribution
    keeps the last reviewed manuscript (`retained_incumbent`). A second
    `Refine` ends with `refinement_limit`. Neither outcome is acceptance.
+5. The retained submission goes through the four integrity checks in
+   [ScientistTwo §4.2, Table 7](https://arxiv.org/html/2609.19644v1#S4.SS2).
+   The original peer scores and meta decision remain attached to the submission
+   that the reviewers saw.
 
 This adaptation preserves the supplied title and template and runs offline
 Python on a frozen archive. It cannot collect new observations. A descriptive
@@ -191,6 +195,17 @@ configured call duration with attempts remaining. It cannot resolve a running
 claim, a missing receipt, authentication errors, usage limits or a changed
 request. Never use it when termination is uncertain.
 
+### Resume a call you deliberately stopped for an upgrade
+
+Use `--resume-with-fix --retry-interrupted-call FILE` only if you personally
+stopped the local child, verified that its process group exited and observed
+the controller record a discarded status-1 failure. Use the redacted
+`operation` and `diagnostic` JSON format described under usage limits.
+An unknown or network diagnostic alone cannot establish termination.
+This option attests to the operator's check and verifies the full exception
+digest, empty error-code list and remaining attempts. It never retries a
+running operation. Unknown usage, prior failures and the deadline remain.
+
 ### Apply high reasoning to all subsequent roles
 
 Use `--all-high` on `revision until-accept` or `revision resume` to select
@@ -289,7 +304,51 @@ comparison. The new implementation must still pass full-set replication,
 a strict gain, controls and independent attribution checks. This option
 does not apply to an initial method with no verified implementation.
 
-### Check results after editing
+### CoE integrity audit
+
+Both revision commands use the same audit by default. Allow time, model
+calls, experiment slots and search requests for these checks within the
+original campaign limits.
+
+* **Specification compliance.** A coding reviewer screens every new successful
+  supplementary experiment, method comparison and ablation before promotion.
+  A required fix withholds the measurements. The execution receipt survives.
+  Retained experiments from before an upgrade receive a retrospective check.
+* **Score verification.** The worker independently executes retained programs
+  with the corresponding frozen inputs and compares the complete JSON output.
+  For an inherited study, a supplied `materials/reproduce.py` runs in the same
+  isolated worker and should print a single nonempty JSON object or array of
+  measurements. This is an executable entry point. Include only reviewed code.
+  The alignment reviewer links local scores to replayed results using JSON
+  pointers. The shared score binder checks occurrence coverage, units and rounding.
+  Missing evidence cannot establish a pass. Variable execution times or other
+  nondeterministic output fields can cause a mismatch.
+* **Reference verification.** The controller resolves literal citation and
+  bibliography keys, looks up titles through OpenAlex and Semantic Scholar
+  under the publication cutoff and supplies retrieved metadata to a reviewer.
+  Use standard BibTeX titles or inline bibliography entries with the title
+  in the first `\newblock`. Unresolved keys prevent a pass.
+* **Method-code alignment.** A coding reviewer compares the submitted TeX
+  with executed source and results. The writer can make one corrective
+  pass using the reports. A compiled correction receives a fresh citation
+  and alignment check against the same replay evidence. The files
+  `coe/corrected.tex` and `coe/corrected.pdf` remain separate from the peer
+  submission and have no additional peer verdict.
+
+Inspect `coe.json` for the audited hashes, evidence references, individual
+outcomes and `result_stands`. Only four explicit passes establish the latter.
+The path-resolution continuation uses `coe-resolved.json`. A terminal
+`result.json` can coexist with a pending audit. Resume the same campaign
+to continue a stopped audit. The checks cover the supplied implementation
+and machine-readable TeX. They cannot certify unprovided code, rasterized
+figures or the correctness of a reviewer's interpretation.
+
+### Optional numerical check after each edit
+
+Add `--verify-numbers` to `revision until-accept` or `revision resume` to
+enable this extra check for new drafts. It defaults to off and persists
+once enabled. Previous audit receipts stay replayable. The final CoE
+score verification runs independently of this setting.
 
 Before the next ScholarPeer review, the revision controller checks the
 compiled candidate, including the output of page fitting. A separate
@@ -345,8 +404,8 @@ Preserve both trees for subsequent resumes. Further changes fail closed.
 If a later revision has no fixed anchors but inherits ordinary single-column
 `[!tbp]` or `[!htbp]` settings, the fitter can toggle the here option in up
 to nine distinct groups. It leaves captions, body, margins and all other
-placement flags intact. The first valid build must pass the same numerical
-verification before review. A compilation timeout now interrupts fitting
+placement flags intact. When enabled, the first valid build must pass the
+draft numerical check before review. A compilation timeout interrupts fitting
 without caching the source as a rejected manuscript.
 
 For continued overflow after line and float placement attempts, the editor
@@ -355,6 +414,6 @@ covers at most three groups of 32 blocks. The controller keeps the original
 ordering of numeric literals, inline math and citation commands, rejects
 edits outside the selected blocks, and never changes the class, font
 size, margins or page count. This consumes normal model and time budgets.
-The selected candidate goes through the same compilation and numerical
+The selected candidate goes through the same compilation and optional numerical
 audit as other fitted revisions. This procedure cannot guarantee semantic
 equivalence or turn a failed scientific check into acceptance.

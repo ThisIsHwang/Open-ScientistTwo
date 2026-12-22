@@ -101,7 +101,7 @@ def cycle(project, tmp_path, monkeypatch):
 
     def run(upgrade=False):
         with closing(Store(root)) as store:
-            return workflow.run(store, project, Backend(), Worker(), resume_with_fix=upgrade)
+            return workflow.run_schedule(store, project, Backend(), Worker(), resume_with_fix=upgrade)
 
     publish = workflow.publish
 

@@ -1,0 +1,99 @@
+"""Resolve active bibliography keys against independently cached scholarly records."""
+from datetime import date, timedelta
+import re
+
+from ..integrations.paperorchestra.citations import citation_keys, without_comments
+from ..live.output_contracts import AgentOutputError
+from ..research.literature import LiteratureConfig, retrieve_literature
+from ..research.live_pilot_cli import locked_store
+from ..research.paper import PAPER_PROMPTS, ReferenceFinding, finding_cleared
+from ..research.scholarpeer.search import normalize
+from ..store import IntegrityError
+from .ledger import guarded_transport
+from .project import public_text
+
+_ITEM = re.compile(r"\\bibitem\s*(?:\[[^\]]*\])?\s*\{([^{}]+)\}")
+_ENTRY = re.compile(r"(?im)^\s*@\w+\s*[{(]\s*([^,\s]+)\s*,")
+
+
+def _entries(text, pattern):
+    found = list(pattern.finditer(text))
+    for i, match in enumerate(found):
+        end = found[i + 1].start() if i + 1 < len(found) else len(text)
+        yield match[1].strip(), text[match.start():end].strip()
+
+
+def _title(item):
+    if item.startswith("@"):
+        match = re.search(r'(?is)\btitle\s*=\s*(\{(?:[^{}]|\{[^{}]*\})*\}|"[^"]*")', item)
+        title = match[1][1:-1] if match else ""
+    else:
+        parts = item.split(r"\newblock")
+        title = parts[1] if len(parts) > 1 else ""
+        title = re.sub(r"\\href\s*\{[^{}]*\}\s*", "", title)
+    return " ".join(re.sub(r"\\[A-Za-z]+|[{}]", "", title.replace("~", " ")).split()).rstrip(".")
+
+
+def bibliography(inputs, tex):
+    text = without_comments(tex)
+    entries = {}
+    for group in re.findall(r"\\bibliography\s*\{([^{}]+)\}", text):
+        for name in group.split(","):
+            path = name.strip().removesuffix(".bib") + ".bib"
+            if path in inputs.assets:
+                body = public_text((inputs.paper / path).read_text())
+                for key, item in _entries(body, _ENTRY):
+                    entries.setdefault(key, []).append(item)
+    for block in re.findall(r"\\begin\{thebibliography\}(.*?)\\end\{thebibliography\}", text, re.S):
+        for key, item in _entries(block, _ITEM):
+            entries.setdefault(key, []).append(item)
+    return {k: entries.get(k, []) for k in sorted(citation_keys(tex, entries))}
+
+
+def lookup(ledger, cache, title):
+    cutoff = date.fromisoformat(ledger.config.cutoff_date) + timedelta(days=1)
+    bundle = retrieve_literature(
+        cache, LiteratureConfig(providers=["openalex_s2"], max_requests=400, max_sources=10,
+                                max_results_per_provider=5, retrieve_arxiv_html=False),
+        f"{title} before:{cutoff}", [], allow_network=True, replay_only=ledger.replay,
+        remaining=None if ledger.replay else ledger.budget.remaining,
+        transport=guarded_transport if ledger.config.free_index_only else None)
+    for row in bundle["sources"]:
+        if (row["metadata_status"] == "verified" and row["scholarly"] and (row["doi"] or row["arxiv_id"])
+                and normalize(row["title"]) == normalize(title)):
+            return dict(search=bundle["provenance"]["operation_key"], **{
+                k: row[k] for k in ("title", "authors", "year", "doi", "arxiv_id", "url", "content_sha256")},
+                abstract=[p["text"] for p in row["passages"]][:1])
+    return None
+
+
+def references(ledger, inputs, folder, key, tex):
+    items = bibliography(inputs, tex)
+    if not items:
+        return dict(status="unverified", missing=[], verified={}, review=None)
+    path = folder / "search"
+    if (path.is_symlink() or (path / "campaign.sqlite").is_symlink()
+            or (ledger.replay and not (path / "campaign.sqlite").is_file())):
+        raise IntegrityError("Invalid citation cache")
+    verified = {}
+    with locked_store(path) as cache:
+        if cache.verify():
+            raise IntegrityError("Damaged citation cache")
+        for name, entries in items.items():
+            title = _title(entries[0]) if len(entries) == 1 else ""
+            if normalize(title) and len(title) <= 1000:
+                hit = lookup(ledger, cache, title)
+                if hit:
+                    verified[name] = hit
+
+    def validate(review):
+        if sorted(review.checked_keys) != list(items):
+            raise AgentOutputError("Inspect every active key once")
+
+    missing = sorted(items.keys() - verified.keys())
+    review = ledger.ask(key + "/references", "paper_references", dict(
+        instruction=PAPER_PROMPTS["paper_references"], manuscript=tex, bibliography=items,
+        cited_keys=list(items), verified=verified, unresolved=missing), ReferenceFinding,
+        validator=validate).model_dump()
+    status = "unverified" if missing else "pass" if finding_cleared(review) else "fail"
+    return dict(status=status, missing=missing, verified=verified, review=review)

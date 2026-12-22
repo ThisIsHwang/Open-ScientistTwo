@@ -61,7 +61,7 @@ def test_compile_then_check_then_correct_before_review_and_replay(project, tmp_p
         return tex.encode()
 
     with closing(Store(tmp_path / "campaign")) as store:
-        bind(store, project, False)
+        bind(store, project, False, verify_numbers=True)
         def run():
             backend = SimpleNamespace(invoke=invoke, synthetic=True)
             worker = SimpleNamespace(compile=compile_paper)

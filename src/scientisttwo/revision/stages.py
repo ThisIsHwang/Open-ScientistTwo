@@ -12,6 +12,7 @@ from .fit import fit, overflow
 from .ledger import publish
 from .numeric import NumericalMismatch, verify_draft
 from .project import public_text
+from .screening import candidate as execute_candidate
 
 
 class Task(Record):
@@ -52,7 +53,7 @@ def visible(tex):
     return re.sub(r"\s+", "", re.sub(r"(?m)(?<!\\)%.*$", "", tex))
 
 
-def apply_edits(tex, revision, evidence):
+def apply_edits(tex, revision, evidence, *, correction=False):
     lines = tex.splitlines()
     ids = {result["id"] for result in evidence if result["valid"]}
     if not ids or set(revision.evidence_used) != ids:
@@ -77,7 +78,7 @@ def apply_edits(tex, revision, evidence):
     # Ignore cosmetic changes and comments. Require new body content, not just a new hash.
     matcher = SequenceMatcher(None, a, b, autojunk=True)
     added = sum(j2 - j1 for op, _, _, j1, j2 in matcher.get_opcodes() if op != "equal")
-    if a == b or added < 40:
+    if a == b or (not correction and added < 40):
         raise ValueError("The paper body must change substantively")
     return amended
 
@@ -194,7 +195,7 @@ def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, his
             code = public_text(source.code)
             stem = folder / f"task-{index}-attempt-{attempt}"
             publish(stem.with_suffix(".py"), code.encode())
-            result = ledger.experiment(name, worker, code, task.model_dump())
+            result = execute_candidate(ledger, name, worker, code, task.model_dump())
             publish(stem.with_suffix(".json"), canonical(result))
             failure = dict(code=code, execution=result)
             if result["source"] != digest(code.encode()):

@@ -19,7 +19,7 @@ from ..research.codex_retry import timeout_evidence
 from ..research.literature import public_transport
 from ..research.writer_models import codex_effort, codex_model
 from ..store import IntegrityError, canonical, digest
-from .dispatch import DiscardedProgram, confirmed_limit, high_start, is_discarded
+from .dispatch import DiscardedProgram, confirmed_interruption, confirmed_limit, high_start, is_discarded
 from .extension import ArchiveTransition
 
 
@@ -203,7 +203,7 @@ def retry_allowed(store, row, result, config):
     if result["retry"]:
         return True
     if not terminated_timeout(row, result, config):
-        return confirmed_limit(store, row, result)
+        return confirmed_limit(store, row, result) or confirmed_interruption(store, row, result)
     decision = store.cached("revision/confirmed-timeout/" + row["key"], row)
     if decision is None:
         return False
@@ -285,6 +285,7 @@ class Ledger:
             self.backend.effort_for_request = lambda role, inputs: "high"
         self.replay = False
         self.extension = None
+        self.historical = None
         self.budget = Budget(store, config)
 
     def _claim(self, operation, kind, request):

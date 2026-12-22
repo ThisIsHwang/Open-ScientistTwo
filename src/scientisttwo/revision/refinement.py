@@ -13,6 +13,7 @@ from ..store import IntegrityError, canonical, digest
 from .paths import INVALID_PLAN, MARKER, method_name
 from .dispatch import DiscardedProgram
 from .ledger import Ledger, publish
+from .screening import candidate as execute_candidate
 from .project import public_text
 from .sandbox import Worker
 from .stages import Judgment, Program, ProgramEdits, edit_program
@@ -133,7 +134,7 @@ class _Cycle:
 
     def execute(self, name, code, task):
         publish(self.folder / f"{self.stem}-{name}.py", code.encode())
-        receipt = self.ledger.experiment(f"{self.prefix}/{name}", self.worker, code, task)
+        receipt = execute_candidate(self.ledger, f"{self.prefix}/{name}", self.worker, code, task)
         if receipt["source"] != digest(code.encode()):
             raise IntegrityError("Changed method or ablation source")
         publish(self.folder / f"{self.stem}-{name}.json", canonical(receipt))

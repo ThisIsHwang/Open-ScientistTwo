@@ -113,7 +113,7 @@ def campaign(project, tmp_path, monkeypatch):
 
     def run():
         with closing(Store(state.root)) as store:
-            return workflow.run(store, project, Backend(), Worker())
+            return workflow.run_schedule(store, project, Backend(), Worker())
 
     state.run = run
     try:

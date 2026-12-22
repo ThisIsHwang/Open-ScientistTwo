@@ -15,7 +15,7 @@ from ..store import IntegrityError, canonical, digest, file_digest
 from .paths import method_name, result_name, verify_resolution
 from .ledger import Ledger, guarded_transport, publish, write, verify_operations
 from .extension import activate, verify_extension
-from .numeric import POLICY
+from .numeric import POLICY, bind_numbers
 from .refinement import refine_method
 from .stages import compile_once, experiment_cycle, revise, visible
 
@@ -42,7 +42,7 @@ def offline(ledger):
         ledger.replay = previous
 
 
-def bind(store, inputs, resume_with_fix):
+def bind(store, inputs, resume_with_fix, *, verify_numbers=False):
     identity = dict(protocol="existing-paper-v1", project=inputs.identity, threshold=8)
     if store.verify():
         raise IntegrityError("Damaged revision ledger")
@@ -78,6 +78,7 @@ def bind(store, inputs, resume_with_fix):
         historical = [r["key"].split("/")[0] for r in store.db.execute(
             "SELECT key FROM metadata WHERE key GLOB 'round-???/revision' ORDER BY key")]
         store.set(POLICY, store.put_json(dict(historical=historical)))
+    bind_numbers(store, verify_numbers, store.json(versions[-1]) if versions else {})
     if changed:
         store.set("revision/versions", versions + [store.put_json(files)])
     return store.json(schedule)
@@ -145,7 +146,8 @@ def finish(ledger, scores, key, outcome):
         raise IntegrityError("Terminal revision outcome changed")
     publish(store.root / (result_name(store) + ".json"), canonical(result))
     store.set("revision/" + result_name(store), ref)
-    ledger.status("fixture_complete" if ledger.backend.synthetic else outcome, outcome=outcome, scores=scores)
+    stage = "fixture_complete" if ledger.backend.synthetic else outcome
+    ledger.status("coe_pending" if ledger.historical is not None else stage, outcome=outcome, scores=scores)
     return scores
 
 
@@ -169,10 +171,14 @@ def refine(ledger, inputs, worker, folder, key, tex, review, meta, history, *, s
     return evidence, limits
 
 
-def run(store, inputs, backend, worker, *, resume_with_fix=False):
+def run_schedule(store, inputs, backend, worker, *, resume_with_fix=False, historical=None):
     schedule = bind(store, inputs, resume_with_fix)
     verify_resolution(store, inputs)
     ledger = Ledger(store, inputs.config, backend)
+    ledger.historical = historical
+    if historical is None and store.get("revision/coe-boundary"):
+        from .screening import enable
+        ledger.historical = enable(store, verify_operations(store))
     ledger.extension = verify_extension(store, inputs, verify_operations(store))
     ledger.replay = bool(store.get("revision/" + result_name(store)))
     history = []
@@ -271,3 +277,14 @@ def run(store, inputs, backend, worker, *, resume_with_fix=False):
                            for item in evidence)
         tex, pdf = new_tex, new_pdf
         index += 1
+
+
+def run(store, inputs, backend, worker, *, resume_with_fix=False):
+    """Both revision CLI entry points finish with a separately bound post-hoc report."""
+    from .coe import audit
+    from .screening import enable
+    bind(store, inputs, resume_with_fix)
+    historical = enable(store, verify_operations(store))
+    scores = run_schedule(store, inputs, backend, worker, historical=historical)
+    audit(store, inputs, backend, worker, historical)
+    return scores

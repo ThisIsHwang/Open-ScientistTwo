@@ -106,12 +106,18 @@ def test_real_review_repair_revision_rereview_and_replay(project, tmp_path, monk
             elif role == "rebuttal_coder":
                 payload = dict(code="# Fixture, do not run: " + str(len(experiments)),
                                rationale="Synthetic", additional_files=[])
+            elif role == "paper_rules":
+                payload = dict(supported=True, reason="OK", corrections=[])
+            elif role == "paper_alignment":
+                payload = dict(supported=True, reason="OK", corrections=[], other_numbers=[], score_claims=[
+                    dict(observation_id="round-000/task-1", metric="/results/0", field="aggregate",
+                         percent=False, positions=[0])])
             elif role == "experiment_critic":
                 payload = dict(valid=True, explanation="test only")
             elif role == "draft_enhancer":
                 model = "gpt-6.3-astra"
                 assert inputs["evidence"][0]["measured"]["results"] == [5]
-                payload = revision()
+                payload = revision(text="Across the complete sample we measured an outcome of 5 units.")
             else:
                 payload = original.backend.responder(role, inputs)
                 if role == "peer_review":
@@ -121,6 +127,7 @@ def test_real_review_repair_revision_rereview_and_replay(project, tmp_path, monk
                                model=model, backend="fixture", synthetic=True, usage={"input_tokens": 2})
 
     class FakeWorker:
+        inputs = project
         def compile(self, tex, seconds):
             return b"%PDF-" + tex.encode()
 
@@ -132,14 +139,21 @@ def test_real_review_repair_revision_rereview_and_replay(project, tmp_path, monk
         with closing(Store(tmp_path / "revision")) as store:
             scores = workflow.run(store, project, Backend(), FakeWorker())
             assert [s["score"] for s in scores] == [6, 8]
-            assert len(experiments) == 2 and calls.count("peer_review") == 2
+            assert len(experiments) == 3 and calls.count("peer_review") == 2
             assert sum(role.startswith("peer_") for role in calls) == 40
             assert calls.count("draft_enhancer") == 1 and calls.count("paper_meta") == 1
             assert [s["meta"] for s in scores] == [None, "Accept"]
             assert store.json(store.get("revision/result"))["outcome"] == "meta_accepted"
+            assert calls.count("paper_rules") == calls.count("paper_alignment") == 1
+            assert calls.index("paper_rules") < calls.index("experiment_critic")
+            assert calls.index("paper_meta") < calls.index("paper_alignment")
+            report = store.json(store.get("revision/coe"))
+            assert not report["result_stands"] and "numerical_auditor" not in calls
+            assert report["coe_checks"] == dict(score_verification="pass", specification_compliance="pass",
+                                                reference_verification="unverified", method_code_alignment="pass")
             count = len(calls)
             assert scores == workflow.run(store, project, Backend(), FakeWorker())
-            assert len(calls) == count and len(experiments) == 2
+            assert len(calls) == count and len(experiments) == 3
             project.identity["threshold"] = 4
             with pytest.raises(IntegrityError, match="changed"):
                 workflow.run(store, project, Backend(), FakeWorker())
