@@ -831,8 +831,14 @@ class PaperStages:
                 },
                 "attribution": self.store.json(self.store.get("paper/current_attribution")),
             }
-            expected = canonical(alignment_inputs)
+            from .alignment_evidence import alignment_evidence
             from .paper_tools import mapping_error
+
+            key = stage + "/alignment"
+            previous = self.store.get("request/" + key)
+            if not previous or "evidence_scope" in self.store.json(previous)["inputs"]:
+                alignment_inputs.update(alignment_evidence(self.store, ledger))
+            expected = canonical(alignment_inputs)
 
             def validate_mapping(value):
                 error = mapping_error(alignment_inputs, value.model_dump())
@@ -841,11 +847,10 @@ class PaperStages:
 
             # Old reviews are evidence, including their mistakes. Never change
             # their paid request or apply a new acceptance contract retroactively.
-            key = stage + "/alignment"
             # Without a reviewer retry allowance, keep the existing Writer
             # handoff. review_error still bars approval of any unbound score.
             check_map = self.store.get("alignment-map/" + key)
-            if check_map is None and not self.store.get("request/" + key):
+            if check_map is None and not previous:
                 check_map = self.config.agent_output_retries > 0
                 self.store.set("alignment-map/" + key, check_map)
             judgment = self.ask(key, "paper_alignment", alignment_inputs, AlignmentFinding,

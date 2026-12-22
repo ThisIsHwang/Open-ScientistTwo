@@ -815,6 +815,9 @@ def _verify_alignment_inputs(store, config, reviewed, sent, protocol):
     implementation = executed_parent_context(store, proposal, selected.source_tree_ref, paths)
     implementation["trial_id"] = selected.id
     ledger = store.json(reviewed["ledger_ref"])
+    from .alignment_evidence import verify_alignment_evidence
+    verify_alignment_evidence(store, ledger, sent,
+                              required="research/alignment_evidence.py" in config.implementation)
     history = ledger["research_history"]["entries"].values()
     metrics = {row["observation_id"]: observation_metrics(config, _observation(store, row["observation_id"]))
                for row in history if row["execution_status"] == "success"}

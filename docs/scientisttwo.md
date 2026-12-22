@@ -399,6 +399,13 @@ require an empty ID list. An incomplete or duplicate mapping is returned to
 the auditor for correction within the same tool session or the existing
 output-correction allowance. The validator never assigns evidence by value.
 A failed scientific finding still requires the Writer and a new review.
+The final auditor receives the same frozen, non-final method and protocol
+context, typed inventory and research history available to the Writer.
+Execution receipts, evaluator duration and paired timing are separate records.
+A source digest cannot substantiate descriptions of omitted code. Replay
+checks the shared context against the frozen ledger. Previously issued
+requests retain their original evidence scope.
+
 Unresolved findings prevent delivery. ScholarPeer's original review remains
 attached to the exact manuscript it assessed.
 

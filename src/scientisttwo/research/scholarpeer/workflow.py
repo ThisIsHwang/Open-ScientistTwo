@@ -962,6 +962,8 @@ def verify_correction_step(store, submission_ref, previous, successor, index):
     alignment, judgment = _agent(store, stage + "/alignment")
     sent = alignment["inputs"]
     current, _ = _agent(store, FINAL_STAGES[0] + "/alignment")
+    from ..alignment_evidence import verify_alignment_evidence
+    verify_alignment_evidence(store, ledger, sent)
     source = sent["authoritative_manuscript"]
     from ..score_claims import review_error, review_index
     score_issue = None

@@ -238,6 +238,7 @@ def _documents(inputs):
             docs[path] = text
     for name in (
         "authoritative_manuscript",
+        "research_history",
         "feedback",
         "subset_result",
         "result",

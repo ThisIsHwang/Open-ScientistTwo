@@ -637,3 +637,30 @@ def test_invalid_derivation_is_returned_to_reviewer_before_writer(campaign):
     assert state["outcome"] == "development_improvement", state
     assert roles.count("paper_alignment") == 2 and roles.count("paper_references") == 1
     assert verify_paper(store, controller.config)[0]["verified_reviews"] == 2
+
+
+def test_alignment_receives_verifiable_writer_receipts_and_history(campaign):
+    from scientisttwo.research.audit import _agent
+    from scientisttwo.research.alignment_evidence import verify_alignment_evidence
+    from scientisttwo.research.paper import FINAL_REVIEW
+    from scientisttwo.store import canonical, digest
+
+    controller, store, roles = campaign
+    assert controller.run()["outcome"] == "development_improvement"
+    proof = store.json(store.get("paper/current_integrity"))
+    ledger = store.json(proof["ledger_ref"])
+    request, _ = _agent(store, FINAL_REVIEW + "/alignment")
+    sent = request["inputs"]
+    assert sent["evidence_inventory"]["ledger_sha256"] == digest(canonical(ledger))
+    assert sent["research_history"] == ledger["research_history"]["entries"]
+    context = sent["method_protocol_context"]
+    assert context == store.json(ledger["entries"]["method:writer_context"]["evidence_ref"])
+    assert not context["includes_final"]
+    assert context["execution_and_source"]["observations"]
+    verify_alignment_evidence(store, ledger, sent, required=True)
+    for key in ("evidence_inventory", "research_history", "method_protocol_context", "evidence_scope"):
+        altered = dict(sent)
+        del altered[key]
+        with pytest.raises(IntegrityError, match="frozen Writer context"):
+            verify_alignment_evidence(store, ledger, altered, required=True)
+    assert roles.count("paper_alignment") == 1
