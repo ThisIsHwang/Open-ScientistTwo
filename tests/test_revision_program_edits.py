@@ -1,3 +1,4 @@
+import json
 from contextlib import closing
 from types import SimpleNamespace
 
@@ -5,7 +6,7 @@ import pytest
 
 from scientisttwo.backends import BackendError
 from scientisttwo.models import AgentResult
-from scientisttwo.revision.dispatch import confirm_discard
+from scientisttwo.revision.dispatch import confirm_discard, confirm_network_discard
 from scientisttwo.revision.ledger import Ledger, verify_operations
 from scientisttwo.revision.stages import Edit, ProgramEdits, edit_program, experiment_cycle
 from scientisttwo.store import Store, IntegrityError, digest
@@ -21,8 +22,11 @@ def test_bad_source_ranges_rejected(start, end):
         edit_program("# first line\n# second line", proposal)
 
 
-def test_rewrite_exhaustion_consumes_slot_and_fresh_edits_must_execute_and_pass(project, tmp_path, monkeypatch):
+@pytest.mark.parametrize("network", [False, True])
+def test_rewrite_exhaustion_consumes_slot_and_fresh_edits_must_execute_and_pass(project, tmp_path, monkeypatch, network):
     calls, programs = [], []
+    diagnostic = dict(diagnostic_categories=["network"], event_error_codes=[],
+                      stdout_sha256="a" * 64, stderr_sha256="b" * 64)
     code = "# Synthetic program\n# needs a repair"
     def invoke(role, inputs, schema):
         calls.append(role)
@@ -35,6 +39,8 @@ def test_rewrite_exhaustion_consumes_slot_and_fresh_edits_must_execute_and_pass(
         elif role == "rebuttal_coder" and inputs["previous"]:
             if calls.count(role) < 5:
                 raise BackendError("Codex reported a failed turn")
+            if network:
+                raise BackendError("Codex reported a failed turn; " + json.dumps(diagnostic, sort_keys=True))
             raise BackendError("Codex invocation timed out. Response discarded.")
         elif role == "rebuttal_coder":
             payload = dict(code=code, rationale="test", additional_files=[])
@@ -56,14 +62,33 @@ def test_rewrite_exhaustion_consumes_slot_and_fresh_edits_must_execute_and_pass(
         def cycle():
             return experiment_cycle(Ledger(store, config, worker), project, worker, store.root, "round-000",
                                     project.tex, {}, None, [])
-        with pytest.raises(BackendError, match="timed out"):
+        with pytest.raises(BackendError, match="failed turn" if network else "timed out"):
             cycle()
         before = verify_operations(store)
-        with pytest.raises(BackendError, match="Blocked"):
+        with pytest.raises(BackendError, match="attempts exhausted" if network else "Blocked"):
             cycle()
         with pytest.raises(IntegrityError):
             confirm_discard(store, before, "other", vars(config))
-        confirm_discard(store, before, before[-1]["key"], vars(config))
+        receipt = tmp_path / "receipt.json"
+        def confirm(operation, detail):
+            receipt.write_text(json.dumps(dict(operation=operation, diagnostic=detail)))
+            confirm_network_discard(store, before, receipt)
+
+        op = before[-1]["key"]
+        with pytest.raises(IntegrityError):
+            confirm(before[-2]["key"], diagnostic)
+        with pytest.raises(IntegrityError):
+            confirm(op, dict(diagnostic, stdout_sha256="c" * 64))
+        with pytest.raises(IntegrityError):
+            confirm(op, dict(diagnostic, diagnostic_categories=["network", "auth"]))
+        if network:
+            with pytest.raises(IntegrityError):
+                confirm_discard(store, before, op, vars(config))
+            confirm(op, diagnostic)
+        else:
+            with pytest.raises(IntegrityError):
+                confirm(op, diagnostic)
+            confirm_discard(store, before, op, vars(config))
         evidence, _ = cycle()
         assert cycle()[0] == evidence
         assert evidence[0]["valid"] and evidence[0]["measured"] == {"results": [2]}

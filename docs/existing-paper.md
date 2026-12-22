@@ -228,6 +228,15 @@ critic. Invalid edits consume a program attempt. Only approved results
 can support revisions. The four-program limit, evidence rules, model
 budget and deadline remain unchanged.
 
+If the fourth dispatch instead ends with a failed Codex turn and status
+reports `inspect_failed_call`, check that the local process group has exited.
+For a network-only failure, pass `--discard-network-rewrite FILE` to
+`revision resume`. Use the same two-field receipt format as for usage limits,
+with the diagnostic from that failed turn. The controller matches the
+recorded error digest and requires exactly the network category and an
+empty event error code list. The same program and budget limits apply.
+An uncertain completion or missing diagnostic cannot authorize this step.
+
 ### Fit an overlength revision
 
 If the last full edit compiles but exceeds the specified page count,

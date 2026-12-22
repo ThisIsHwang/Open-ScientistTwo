@@ -31,25 +31,29 @@ def high_start(store, rows):
     return count
 
 
+def _valid_diagnostic(diagnostic):
+    return (isinstance(diagnostic, dict)
+            and set(diagnostic) == {"diagnostic_categories", "event_error_codes", "stdout_sha256", "stderr_sha256"}
+            and all(isinstance(diagnostic[k], str) and re.fullmatch("[0-9a-f]{64}", diagnostic[k])
+                    for k in ("stdout_sha256", "stderr_sha256")))
+
+
 def _verify_limit(row, result, diagnostic):
     # The old CLI emitted a redacted diagnostic but persisted only the hash
     # of the exception. Match every byte, including the two stream digests.
     if (row["kind"] != "model" or row["status"] != "failed"
             or row["key"].split("/")[-1] not in ("0", "1", "2")
-            or not isinstance(diagnostic, dict)
-            or set(diagnostic) != {"diagnostic_categories", "event_error_codes", "stdout_sha256", "stderr_sha256"}
+            or not _valid_diagnostic(diagnostic)
             or diagnostic["diagnostic_categories"] != ["rate_or_usage_limit"]
             or diagnostic["event_error_codes"] not in ([], ["rate_limit_error"], ["rate_limit_exceeded"],
-                                                        ["usage_limit_reached"])
-            or not all(isinstance(diagnostic[k], str) and re.fullmatch("[0-9a-f]{64}", diagnostic[k])
-                       for k in ("stdout_sha256", "stderr_sha256"))):
+                                                        ["usage_limit_reached"])):
         raise IntegrityError("Expected a discarded CLI limit diagnostic with attempts remaining")
     message = "Codex exited with status 1; response discarded; " + json.dumps(diagnostic, sort_keys=True)
     if result != dict(retry=False, usage=None, reason_sha256=digest(message.encode())):
         raise IntegrityError("Limit diagnostic does not match the recorded failure")
 
 
-def check_limit(store, rows, path):
+def _read_diagnostic(rows, path):
     if not rows or path.is_symlink() or not path.is_file() or path.stat().st_size > 2048:
         raise IntegrityError("Expected a small regular diagnostic file")
     try:
@@ -60,8 +64,13 @@ def check_limit(store, rows, path):
     if (not isinstance(data, dict) or set(data) != {"operation", "diagnostic"}
             or data["operation"] != last["key"]):
         raise IntegrityError("Expected the latest operation and its diagnostic")
-    _verify_limit(last, store.json(last["result_ref"]), data["diagnostic"])
     return data["diagnostic"]
+
+
+def check_limit(store, rows, path):
+    diagnostic = _read_diagnostic(rows, path)
+    _verify_limit(rows[-1], store.json(rows[-1]["result_ref"]), diagnostic)
+    return diagnostic
 
 
 def confirm_limit(store, rows, path):
@@ -82,19 +91,41 @@ class DiscardedProgram(RuntimeError):
     """An exhausted full rewrite has no source. The next design slot can edit its parent."""
 
 
-def discarded_rewrite(row, request, result, config):
+def _repairable_rewrite(row, request):
     if not (re.fullmatch(r"model/round-[0-9]{3}/task-[1-3]/attempt-[12]/code/3", row["key"])
             and row["kind"] == "model" and row["status"] == "failed"
-            and request["role"] == "rebuttal_coder"
-            and row["seconds"] >= config["model_seconds"]
-            and result == dict(retry=False, usage=None, reason_sha256=digest(
-                b"Codex invocation timed out. Response discarded."))):
+            and request["role"] == "rebuttal_coder"):
         return False
     previous = request["inputs"].get("previous", {})
     code = previous.get("code")
     execution = previous.get("execution", {})
     return bool(code and execution.get("source") == digest(code.encode())
                 and (execution.get("ok") is False or previous.get("critique")))
+
+
+def discarded_rewrite(row, request, result, config):
+    return (_repairable_rewrite(row, request) and row["seconds"] >= config["model_seconds"]
+            and result == dict(retry=False, usage=None, reason_sha256=digest(
+                b"Codex invocation timed out. Response discarded.")))
+
+
+def _network_rewrite(row, request, result, diagnostic):
+    if not (_repairable_rewrite(row, request) and _valid_diagnostic(diagnostic)
+            and diagnostic["diagnostic_categories"] == ["network"]
+            and diagnostic["event_error_codes"] == []):
+        return False
+    message = "Codex reported a failed turn; " + json.dumps(diagnostic, sort_keys=True)
+    return result == dict(retry=True, usage=None, reason_sha256=digest(message.encode()))
+
+
+def confirm_network_discard(store, rows, path):
+    diagnostic = _read_diagnostic(rows, path)
+    row = rows[-1]
+    request = store.json(store.get("request/" + row["key"]))
+    if not _network_rewrite(row, request, store.json(row["result_ref"]), diagnostic):
+        raise IntegrityError("Expected an exhausted rewrite with an exact network failure receipt")
+    store.cache("revision/discarded-rewrite/" + row["key"], row,
+                {"terminated": True, "next": "edits", "network": diagnostic})
 
 
 def confirm_discard(store, rows, operation, config):
@@ -111,7 +142,10 @@ def is_discarded(store, row, request, result, config):
     marker = store.cached("revision/discarded-rewrite/" + row["key"], row)
     if marker is None:
         return False
-    if (marker != {"terminated": True, "next": "edits"}
-            or not discarded_rewrite(row, request, result, config)):
-        raise IntegrityError("Invalid program recovery marker")
-    return True
+    expected = {"terminated": True, "next": "edits"}
+    if marker == expected and discarded_rewrite(row, request, result, config):
+        return True
+    if (isinstance(marker, dict) and marker == dict(expected, network=marker.get("network"))
+            and _network_rewrite(row, request, result, marker["network"])):
+        return True
+    raise IntegrityError("Invalid program recovery marker")
