@@ -169,7 +169,7 @@ available for pilot studies.
 
 The rebuttal planner can select a different development evaluation for each
 reviewer request. On a multi-cell grid, `cell-<id>` names an existing cell for
-a targeted diagnostic. This reuses original data. To offer new datasets,
+a targeted diagnostic. This reuses original data. To predeclare datasets,
 grouped splits or independent balancing draws, add `review_sets` to
 `benchmark.json` **before freezing the manifest**. Each set has a unique
 `id` (up to 96 ASCII letters, digits, underscores and hyphens, with the
@@ -194,12 +194,39 @@ manifest["review_sets"] = [{
 
 The default research workflow exposes the available set IDs in the rebuttal
 contract. The agent can request `review_set="transfer"` with an unchanged
-repeat, matched comparison or modified experiment. Omitting the field selects
+repeat, matched comparison or modified experiment. Omitting both data selectors selects
 the original full development grid. A missing set is recorded as unfulfilled.
 The planner cannot supply arbitrary paths, fetch data during execution, replace
 a scorer or unlock protected grading. The host binds the selected cells to
 each operation, both arms of a pair, the manuscript evidence and score replay.
 An additional evaluation cannot qualify a candidate for promotion.
+
+### Downloading a new public evaluation
+
+For new live version 2 CSV grid studies, `--allow-literature-network`
+also permits public dataset retrieval during review. The planner can
+request a dataset during rebuttal without pre-registering a domain or a
+manifest entry. It may specify one `download` per task in place of
+`review_set`. The host fetches labeled UTF-8 CSV, TSV, JSON arrays or JSONL
+over public HTTPS. Only the declared features and target are imported.
+The host assigns IDs and keeps evaluation answers outside the study container.
+The original benchmark, scorer, verification and promotion rules stay fixed.
+
+Supply a descriptive `dataset`, a direct `url`, a `format` and optional
+`columns` entries mapping each `source` to its `destination`. Omitted
+columns use the existing names. The planner chooses the evaluation design.
+
+* Use `train_cell` to train on an existing cell and evaluate on external rows.
+* Use `train_url` for a separate labeled source with the same column mapping.
+* Omit both for a seeded 80/20 row split, stratified for classification.
+
+Up to eight sources per plan batch and 64 MiB per source are supported.
+Use public URLs without credentials or private content. Public hosts see
+the requested path and query. The host checks each redirect and rejects
+private destinations. It never executes downloaded files or grants the
+experiment a network socket. The source bytes and split hashes are recorded
+for offline replay. An unavailable source leaves the task unfulfilled.
+A different URL or digest alone cannot demonstrate independent sampling.
 
 CSV classifiers that return labels can declare `balanced_accuracy` as a
 secondary metric with direction `maximize`. Each test cell must contain every

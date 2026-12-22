@@ -48,6 +48,14 @@ class ReviewSet(Record):
     cells: list[BenchmarkCell] = Field(min_length=1)
     cell_aggregation: Literal["mean", "weighted_mean"] = "mean"
 
+    def all_cells(self):
+        return self.cells
+
+    def public_entry(self):
+        return {"description": self.description, "data_source": self.data_source,
+                "cell_aggregation": self.cell_aggregation,
+                "cells": [c.model_dump(include={"id", "dataset", "split", "weight"}) for c in self.cells]}
+
 
 class BenchmarkGrid(Record):
     schema_version: Literal[1]
@@ -119,10 +127,7 @@ class BenchmarkGrid(Record):
 
     def review_catalog(self):
         # Never serialize filesystem paths, answer manifests or cell scoring state.
-        return {g.id: {"description": g.description, "data_source": g.data_source,
-                       "cell_aggregation": g.cell_aggregation,
-                       "cells": [c.model_dump(include={"id", "dataset", "split", "weight"}) for c in g.cells]}
-                for g in self._groups()}
+        return {g.id: g.public_entry() for g in self._groups()}
 
     def for_review(self, name):
         group = next((g for g in self._groups() if g.id == name), None)

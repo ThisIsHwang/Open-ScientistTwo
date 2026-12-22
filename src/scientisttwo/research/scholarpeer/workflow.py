@@ -685,7 +685,11 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
     plans = PaperSupplementaryPlans.model_validate(
         store.json(store.get("research-supplementary-plan/" + key))
     )
+    from ...live import download_sets
     contract = request["inputs"]["action_contract"]
+    if "downloads" in contract:
+        contract = {**contract, "review_sets": download_sets.catalog(
+            store, designs, contract.get("review_sets"))}
     incumbent = request["inputs"]["incumbent"]
     if issubclass(schema, ReviewerTasks) and (
         contract["execution_kinds"] != ["repeat", "paired_control", "reviewer_experiment"]
@@ -743,7 +747,7 @@ def _verify_review_handoff(store, method, index, trace, ref, bundle, *, rebuttal
         paths = getattr(plan, "changed_files", None) or (
             [plan.changed_file] if plan.changed_file else []
         )
-        if design.model_dump(exclude={"change_plan"}) != plan.model_dump(
+        if download_sets.plan_fields(design) != plan.model_dump(
             exclude={"changed_file", "changed_files", "candidate", "coding_failure_ref"}
         ) or paths != (design.change_plan.changed_files if design.change_plan else []):
             raise IntegrityError("Supplementary execution differs from the planner request")

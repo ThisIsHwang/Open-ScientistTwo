@@ -582,7 +582,7 @@ class PaperStages:
             repeat = self.runner.execute(
                 replay_keys[obs.id], source, obs.phase, seeds=protocol["seeds"]
             )
-            passed = matches(self.config, obs, repeat, protocol=protocol)
+            passed = matches(self.config, obs, repeat, protocol=protocol, store=self.store)
             refs[obs.id] = self.store.put_json(
                 {
                     "original": self.store.put_json(obs),

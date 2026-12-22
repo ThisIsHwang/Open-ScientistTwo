@@ -213,7 +213,8 @@ def audit_live(output, *, reexecute_evaluators=False):
             name = evaluation_set(store, result.id, result.phase) if grid else None
             partition = partition_name(result.phase, name)
             if name and name not in grid_views:
-                view = adapter.for_review(name)
+                from .download_sets import review_adapter
+                view = review_adapter(adapter, name, store)
                 _prepared_partition(store, view, result.phase, partition=partition)
                 grid_views[name] = view
             active = grid_views.get(name, adapter)

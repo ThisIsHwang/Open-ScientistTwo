@@ -284,7 +284,8 @@ class DevelopmentRunner:
         # Keep the primary adapter immutable. A different partition must not
         # affect a subsequent matched run or a resumed primary measurement.
         view = copy(self)
-        view.adapter = self.adapter.for_review(name)
+        from .download_sets import review_adapter
+        view.adapter = review_adapter(self.adapter, name, self.store)
         if not self.store.get("prepared/" + partition):
             root = self.store.root / "development" / partition
             prepared = validate_prepared(view.adapter.prepare(phase, root), root)

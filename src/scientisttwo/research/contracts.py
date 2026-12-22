@@ -3,6 +3,7 @@ from typing import Literal
 from pydantic import Field, StrictInt, model_validator
 from pydantic.json_schema import SkipJsonSchema
 from ..models import CriticDecision, Record
+from ..live.download_sets import Download, MAX_SOURCES
 from ..live.parent_edits import MethodChange, ParentChangePlan, ParentPatch
 from ..live.models import Candidate, Hypothesis
 from ..live.supplementary import ConcernDisposition, SupplementaryDiagnostic
@@ -300,9 +301,32 @@ class GridReviewerTasks(TypedReviewerTasks):
     plans: list[GridReviewerTask]
 
 
-def paper_supplementary_schema(workflow, *, recorded_schema=None, review_sets=None):
+class DownloadTask(GridReviewerTask):
+    download: Download | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def one_source(self):
+        if self.download and self.review_set is not None:
+            raise ValueError("Choose either a supplied review set or a download")
+        return self
+
+
+class DownloadTasks(GridReviewerTasks):
+    plans: list[DownloadTask]
+
+    @model_validator(mode="after")
+    def source_budget(self):
+        urls = {u for t in self.plans if t.download for u in (t.download.url, t.download.train_url) if u}
+        if len(urls) > MAX_SOURCES or len({t.download.name for t in self.plans if t.download}) > MAX_SOURCES:
+            raise ValueError("Too many external datasets in one rebuttal")
+        return self
+
+
+def paper_supplementary_schema(workflow, *, recorded_schema=None, review_sets=None, downloads=False):
     if workflow.version != 2:
         return PaperSupplementaryDesigns
+    if recorded_schema == DownloadTasks.model_json_schema() or recorded_schema is None and downloads:
+        return DownloadTasks
     if recorded_schema is not None and recorded_schema == ReviewerTasks.model_json_schema():
         return ReviewerTasks
     if (recorded_schema == GridReviewerTasks.model_json_schema()

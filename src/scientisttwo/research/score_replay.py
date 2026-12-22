@@ -155,7 +155,7 @@ def measurement_checks(store, integrity, checks):
     return measured
 
 
-def _grid_matches(config, original, replay, protocol):
+def _grid_matches(config, original, replay, protocol, store):
     """Reject cancelling drift even if each seed aggregate appears reproducible."""
     from ..live.benchmark_grid import require_paper_grid, verify_observation
 
@@ -167,7 +167,8 @@ def _grid_matches(config, original, replay, protocol):
     if name:
         if protocol is None:
             return False
-        grid = grid.for_review(name)
+        from ..live.download_sets import review_grid
+        grid = review_grid(grid, name, store)
     seeds = grid.phase_seeds(original.phase)
     if protocol is not None:
         if (digest(canonical(protocol)) != original.protocol_hash or protocol["phase"] != original.phase
@@ -188,7 +189,7 @@ def _grid_matches(config, original, replay, protocol):
     return True
 
 
-def matches(config, original, replay, *, protocol=None):
+def matches(config, original, replay, *, protocol=None, store=None):
     """Check the executable, protocol and every declared aggregate, seed and cell score."""
     if (
         replay.id != "paper-recheck/" + digest(canonical(original))
@@ -203,7 +204,7 @@ def matches(config, original, replay, *, protocol=None):
     if (original.benchmark_grid_sha256 or replay.benchmark_grid_sha256
             or config.development.benchmark_grid):
         try:
-            if not _grid_matches(config, original, replay, protocol):
+            if not _grid_matches(config, original, replay, protocol, store):
                 return False
         except (OSError, KeyError, ValueError, TypeError, OverflowError):
             return False
@@ -239,7 +240,7 @@ def verify(store, config, integrity):
                 or proof.get("passed") is not True or original.id != name
                 or canonical(store.json(proof["original"])) != canonical(original)
                 or canonical(store.json(proof["repeat"])) != canonical(repeat)
-                or not matches(config, original, repeat, protocol=store.json(original.protocol_ref))
+                or not matches(config, original, repeat, protocol=store.json(original.protocol_ref), store=store)
                 or executed_proposal(store, original) != executed_proposal(store, repeat)):
             raise IntegrityError("Score re-execution mismatch for " + name)
     if "research/score_claims.py" in config.implementation:

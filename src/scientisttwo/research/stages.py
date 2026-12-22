@@ -713,12 +713,13 @@ class ResearchStages(PaperStages, DiagnosticStages):
 
     def research_supplementary_plans(self, key, best, inputs, seeds, metrics):
         from .contracts import (
-            GridReviewerTasks, RepeatHandoff, SupplementaryDesigns, TypedReviewerTasks, paper_supplementary_schema,
+            DownloadTasks, GridReviewerTasks, RepeatHandoff, SupplementaryDesigns, TypedReviewerTasks, paper_supplementary_schema,
         )
         from ..live.supplementary import (
             Concern, MultiFileSupplementaryPlan, PaperSupplementaryPlans, ReviewerExperiment,
             SupplementaryPlan, SupplementaryPlans, negotiate,
         )
+        from ..live import download_sets
         original = Candidate.model_validate(best["candidate"])
         concerns = [Concern.model_validate(c) for c in inputs["concerns"]]
         design_type = SupplementaryDesigns
@@ -735,8 +736,15 @@ class ResearchStages(PaperStages, DiagnosticStages):
             recorded = previous["schema"] if previous else None
             catalog = inputs["action_contract"].get("review_sets")
             design_type = paper_supplementary_schema(
-                self.config.workflow, recorded_schema=recorded, review_sets=catalog)
-            if design_type is not GridReviewerTasks:
+                self.config.workflow, recorded_schema=recorded, review_sets=catalog,
+                downloads=bool(self.allow_network_literature and self.config.development.benchmark_grid
+                               and self.config.development.adapter == "csv"
+                               and hasattr(self.adapter, "cell_adapter")))
+            if design_type is DownloadTasks:
+                inputs["action_contract"]["downloads"] = download_sets.contract(self.adapter)
+                if previous and previous["inputs"]["action_contract"].get("review_sets") != catalog:
+                    raise IntegrityError("Supplied review sets changed during replay")
+            elif design_type is not GridReviewerTasks:
                 inputs["action_contract"].pop("review_sets", None)
                 if previous:
                     # Do not advertise new analyses when replaying an older paid request.
@@ -766,21 +774,37 @@ class ResearchStages(PaperStages, DiagnosticStages):
             )
             if self.config.workflow.version == 2:
                 inputs["action_contract"]["allowed_new_files"] = parent["new_files"]
+                scope = ("Use the declared data selectors and preserve scoring." if design_type is DownloadTasks
+                         else "No changes to data permissions or scoring.")
                 inputs["instruction"] += (
                     " For any other reviewer-directed experiment use reviewer_experiment. "
                     "Describe the intervention in purpose and declare its changes to the selected "
                     "code, including any needed allowed_new_files. Each task gets its own run "
                     "on the declared development protocol and metrics. It need not be a component "
-                    "removal or have a matched arm. No changes to data permissions or scoring."
+                    f"removal or have a matched arm. {scope}"
                     " Choose the number of tasks needed for this review. Split large groups "
                     "across plans or dispositions to fit the per-item identifier and diagnostic "
                     "limits. Reusing the same matched run does not add independent repetitions."
                 )
-            if design_type is GridReviewerTasks:
+            if design_type is DownloadTasks:
+                inputs["instruction"] += (
+                    " To evaluate new data, set download to a public HTTPS URL dataset specification "
+                    "and review_set to null. No host allowlist. Never put secrets, unpublished text or "
+                    "private data in URLs. Use direct CSV, TSV, JSON object array or JSONL labeled rows. "
+                    "Map source columns to the declared feature names and target via columns, with "
+                    "identical names by default. IDs are assigned automatically. Use train_cell for "
+                    "transfer from an original training split, train_url for separate labeled training "
+                    "data, or neither for a seeded external 80/20 split. Only use compatible sources "
+                    "you have reason to believe exist. A failed download remains unfulfilled. "
+                    "Otherwise leave download null."
+                )
+            if issubclass(design_type, GridReviewerTasks):
+                default_set = ("Leaving both download and review_set null"
+                               if design_type is DownloadTasks else "Null")
                 inputs["instruction"] += (
                     " Choose review_set from action_contract.review_sets when an external benchmark, "
                     "held-out split, subgroup or other supplied evaluation addresses a concern. "
-                    "Null selects the original development grid. Use repeat for an unchanged method, "
+                    f"{default_set} selects the original development grid. Use repeat for an unchanged method, "
                     "paired_control for two arms on identical cells and seeds, reviewer_experiment "
                     "for a modified implementation. A named set or new fit seed does not establish "
                     "independence. Never substitute a development slice for unavailable fresh data. "
@@ -812,7 +836,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
 
         def compile_plan(plan):
             paths = plan.change_plan.changed_files if plan.change_plan else []
-            values = plan.model_dump(exclude={"change_plan"})
+            values = download_sets.plan_fields(plan)
             if plan.execution_kind == "reviewer_experiment":
                 if (not self.paper_mode or self.config.workflow.version != 2
                         or not set(paths) <= set(parent["editable_paths"])):
@@ -837,6 +861,18 @@ class ResearchStages(PaperStages, DiagnosticStages):
 
         designs = self.ask(key + "/plans", "rebuttal_planner", inputs, design_type,
                            validator=lambda value: checked(value))
+        if self.paper_mode and design_type is DownloadTasks:
+            def fetch(spec):
+                if self.store.get("download-set/" + spec.name):
+                    return
+                if not self.allow_network_literature or self.backend.synthetic:
+                    raise IntegrityError("A live network-enabled reviewer is required for new downloads")
+                download_sets.acquire(self.store, self.adapter, spec, self.budget.remaining)
+
+            # Construct a separate resolved contract. The paid planner request
+            # and every subsequent replay retain their original input bytes.
+            inputs["action_contract"] = {**inputs["action_contract"], "review_sets": download_sets.catalog(
+                self.store, designs, inputs["action_contract"].get("review_sets"), fetch=fetch)}
         initial, decision = checked(designs)
         plans = []
         for index, (design, resolved) in enumerate(zip(designs.plans, decision.decisions, strict=True)):
@@ -849,8 +885,8 @@ class ResearchStages(PaperStages, DiagnosticStages):
             self.admit_block(code_key, model_calls=1,
                              experiments=2 if kind == "paired_control" else 1, closing=True)
             candidate = original
-            evaluation = ({"review_evaluation": inputs["action_contract"]["review_sets"][design.review_set]}
-                          if getattr(design, "review_set", None) else {})
+            evaluation = ({"review_evaluation": inputs["action_contract"]["review_sets"][plan.review_set]}
+                          if getattr(plan, "review_set", None) else {})
             try:
                 if kind == "reviewer_experiment":
                     candidate = self.implement_change(

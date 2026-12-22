@@ -1133,6 +1133,8 @@ class ResearchController(ResearchStages):
             if negotiation_options.get("review_sets"):
                 inputs["action_contract"]["review_sets"] = negotiation_options["review_sets"]
             plans = self.research_supplementary_plans(key, best, inputs, seeds, metrics)
+            if "downloads" in inputs["action_contract"]:
+                negotiation_options["review_sets"] = inputs["action_contract"]["review_sets"]
             negotiation_options["supported_diagnostics"] = inputs["action_contract"]["supported_diagnostics"]
             validate_request(plans)
         else:

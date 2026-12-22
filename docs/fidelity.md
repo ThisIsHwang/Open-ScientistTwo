@@ -92,7 +92,8 @@ that this implementation reproduces either upstream project's results.
 
 Section 3.5 describes reviewer-directed tasks without specifying a data
 authorization protocol. [Named supplementary evaluations](benchmark-grid.md#supplementary-evaluations-requested-during-review)
-are a local implementation choice. New runs can evaluate the selected method
+and planner-selected public HTTPS downloads for CSV grids are local
+implementation choices. New runs can evaluate the selected method
 on additional frozen data or individual cells without changing the main
 benchmark. The planner records unsupported requests explicitly. It cannot
 infer an independent holdout from a new random seed.
