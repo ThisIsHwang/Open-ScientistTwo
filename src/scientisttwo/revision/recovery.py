@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ..integrations.paperorchestra.cli import readonly_campaign
 from ..store import IntegrityError, canonical
+from .paths import method_name, result_name, verify_resolution
 from .dispatch import discarded_rewrite, high_start, is_discarded
 from .ledger import retry_allowed, terminated_timeout, verify_operations
 from .workflow import SCHEDULE, sources
@@ -36,14 +37,14 @@ def _check_searches(root):
 def _outcome(store, terminal, count, schedule):
     last = f"round-{count - 1:03d}"
     ref = store.get(last + "/verdict")
-    path = store.root / "result.json"
+    path = store.root / (result_name(store) + ".json")
     if (not ref or not schedule or terminal["schedule"] != schedule or terminal["verdict"] != ref
             or path.is_symlink() or path.read_bytes() != canonical(terminal)):
         raise IntegrityError("Invalid terminal outcome")
     submission = terminal["submission"]
     verdict = store.json(ref)
     meta = verdict["meta"]["decision"]
-    method = store.get(last + "/method")
+    method = store.get(last + "/" + method_name(store, last))
     if (submission["round"] != count - 1 or submission["meta_for_decision"] is not True
             or submission["score"] != verdict["review"]["score"] or submission["meta"] != meta
             or terminal["synthetic"] != verdict["synthetic"] or terminal["refinement"] != method
@@ -115,7 +116,8 @@ def inspect_run(inputs, output):
         schedule = store.get("revision/schedule")
         if schedule and store.json(schedule)["policy"] != SCHEDULE:
             raise IntegrityError("Revision schedule changed")
-        result = store.get("revision/result")
+        verify_resolution(store, inputs)
+        result = store.get("revision/" + result_name(store))
         if result:
             state, action = _outcome(store, store.json(result), verdicts, schedule), "inspect_result"
         return dict(state=state, action=action, source_changed=changed, deadline=deadline,

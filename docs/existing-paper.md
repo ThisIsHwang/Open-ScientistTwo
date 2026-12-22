@@ -266,3 +266,16 @@ placement passing the original compilation checks records its changed lines
 in `page-fit-selected.json`. Check figure proximity and reading order before
 submission. This fallback is intended for templates permitting ordinary
 LaTeX float placement.
+
+### Resolve an annotated path in a sealed proposal
+
+If a method plan failed before any comparison because its filename field
+contained a trailing unavailability note, check the original inventory.
+Use `revision resume` with `--resume-with-fix --resolve-annotated-paths`
+only when each annotated entry names a unique existing frozen file.
+The controller replays the original outcome offline, checks its receipts,
+and removes recognized availability notes only. It cannot add a new file,
+replace an absent source, revise the hypothesis, change the target or
+repeat an empirical decision. No earlier score is regenerated. The original
+result and failed proposal remain on disk. The linked continuation writes
+`method-resolved-*` receipts and `result-resolved.json` under the same limits.

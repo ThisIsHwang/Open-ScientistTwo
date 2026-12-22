@@ -13,6 +13,7 @@ from ..research.writer_models import CODEX_WRITER_EFFORT, CODEX_WRITER_MODEL
 from ..store import IntegrityError, canonical, digest
 from .dispatch import confirm_discard, confirm_limit, confirm_network_discard, enable_high
 from .ledger import check_allowance, confirm_timeout, verify_operations
+from .paths import authorize_resolution
 from .project import Inputs
 from .recovery import inspect_run
 from .sandbox import Worker
@@ -58,6 +59,7 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
                None, help="Confirm termination of an exhausted full rewrite and use remaining edits only."),
            discard_network_rewrite: Path | None = typer.Option(
                None, help="Confirm termination with the final network failure receipt and use remaining edits."),
+           resolve_annotated_paths: bool = typer.Option(False, "--resolve-annotated-paths"),
            retry_after_limit: Path | None = typer.Option(
                None, help="After checking capacity, provide the exact redacted CLI limit receipt for one retry."),
            all_high: bool = typer.Option(False, "--all-high", help="Pin all future Codex roles to high reasoning.")):
@@ -65,7 +67,8 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
     if not (output / "campaign.sqlite").is_file():
         raise typer.BadParameter("An existing revision output directory is required")
     _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
-           retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite)
+           retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite,
+           resolve_annotated_paths)
 
 
 @app.command("until-accept")
@@ -77,10 +80,11 @@ def until_accept(manifest: Path, output: Path, allow_live: bool = False,
 
 
 def _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
-           retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite=None):
+           retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite=None,
+           resolve_annotated_paths=False):
     actions = [retry_after_limit, retry_terminated_timeout, discard_timed_out_rewrite, discard_network_rewrite]
     recovering = sum(a is not None for a in actions)
-    if recovering > 1:
+    if recovering + int(resolve_annotated_paths) > 1:
         raise typer.BadParameter("Specify one recovery action")
     if not (allow_live and allow_experiments and allow_literature_network):
         raise typer.BadParameter("Requires --allow-live --allow-experiments --allow-literature-network")
@@ -91,6 +95,8 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
         raise typer.BadParameter("Use an empty or previously initialized output directory")
     if (output / "campaign.sqlite").exists():
         report = inspect_run(inputs, output)
+        if resolve_annotated_paths and (not resume_with_fix or report["state"] != "retained_incumbent"):
+            raise typer.BadParameter("Requires an inspected pre-comparison failure and --resume-with-fix")
         if report["state"] == "busy":
             raise typer.BadParameter("This campaign is already running")
         if report["source_changed"] and not resume_with_fix:
@@ -130,4 +136,10 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
             if all_high:
                 enable_high(store, rows)
         backend = CodexBackend(store.root, inputs.config.model, allow_live=True, route_writing=True)
+        if resolve_annotated_paths:
+            if store.get("revision/result") is None:
+                raise IntegrityError("Original result required for path recovery")
+            # Replay the sealed outcome offline before recording a distinct continuation.
+            run(store, inputs, backend, worker, resume_with_fix=resume_with_fix)
+            authorize_resolution(store, inputs)
         run(store, inputs, backend, worker, resume_with_fix=resume_with_fix)

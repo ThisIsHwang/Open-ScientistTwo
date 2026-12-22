@@ -44,7 +44,7 @@ def cycle(project, tmp_path, monkeypatch):
                     incumbent="Original", hypothesis="Test normalized estimates",
                     modification="Normalize input", metric="error", metric_excerpt="error in meters",
                     direction="minimize", unit="meters", protocol="all units", n=9,
-                    components=["normalization"], files=["example.py"]), limitations="Synthetic")
+                    components=["normalization"], files=[getattr(ctx, "file", "example.py")]), limitations="Synthetic")
             elif role == "full_set_engineer":
                 payload = dict(code="def evaluate(method, omit): pass", rationale="test", additional_files=[])
             elif role == "ablation_planner":
@@ -232,3 +232,38 @@ def test_explicit_v1_upgrade_reuses_early_meta_rebuttal_and_original_deadline(cy
         assert store.get("round-000/verdict") == previous
         assert store.json(store.get("revision/schedule"))["prior_rebuttals"] == ["round-000"]
         assert canonical(store.json(previous)) == (c.root / "round-000/review.json").read_bytes()
+
+
+def test_path_recovery_does_not_replan_or_rescore(cycle):
+    from scientisttwo.revision.paths import authorize_resolution
+
+    c = cycle
+    c.file = "example.py is missing"
+    c.run()
+    original = (c.root / "result.json").read_bytes()
+    assert inspect_run(c.project, c.root)["state"] == "retained_incumbent"
+    assert not c.executions
+    with closing(Store(c.root)) as store:
+        authorize_resolution(store, c.project)
+        with pytest.raises(IntegrityError):
+            authorize_resolution(store, c.project)
+    scores = c.run()
+    assert len(scores) == 2 and c.calls.count("method_disposition") == 1
+    assert len(c.executions) == 2
+    assert inspect_run(c.project, c.root)["state"] == "meta_accepted"
+    assert (c.root / "result.json").read_bytes() == original
+    assert (c.root / "result-resolved.json").exists()
+    before = c.calls[:]
+    assert c.run() == scores and before == c.calls
+    (c.root / "result.json").write_bytes(b"changed")
+    with pytest.raises(IntegrityError):
+        inspect_run(c.project, c.root)
+
+
+@pytest.mark.parametrize("bad", ["missing.py", "other.py missing", "example.py or missing.py",
+                                  "example.py", "../example.py missing"])
+def test_refuse_new_or_unverified_paths(bad):
+    from scientisttwo.revision.paths import resolve
+
+    with pytest.raises(IntegrityError):
+        resolve([bad], {"example.py": "hash"})

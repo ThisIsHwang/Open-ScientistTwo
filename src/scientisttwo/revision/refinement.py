@@ -10,6 +10,7 @@ from ..models import Profile, Record
 from ..research.contracts import ResultComparison
 from ..research.paper import Attribution
 from ..store import IntegrityError, canonical, digest
+from .paths import INVALID_PLAN, MARKER, method_name
 from .ledger import Ledger, publish
 from .project import public_text
 from .sandbox import Worker
@@ -290,7 +291,7 @@ def refine_method(ledger, inputs, worker, folder, key, tex, review, meta, histor
 
     def finish(reason, evidence=None):
         report = dict(promoted=bool(evidence), reason=reason, evidence=evidence or [])
-        publish(folder / "method-assessment.json", canonical(report))
+        publish(folder / (method_name(ledger.store, key) + "-assessment.json"), canonical(report))
         return evidence or [], reason
 
     common = dict(manuscript=tex, review=review, meta_review=meta, previous_experiments=history,
@@ -318,12 +319,18 @@ def refine_method(ledger, inputs, worker, folder, key, tex, review, meta, histor
     def normalize(value):
         return " ".join(value.casefold().split())
 
+    if method_name(ledger.store, key) == "method-resolved":
+        marker = ledger.store.json(ledger.store.get(MARKER))
+        if marker["plan"] != digest(canonical(strategy)):
+            raise IntegrityError("Path correction does not match original strategy")
+        proposal = proposal.model_copy(update=dict(files=marker["files"]))
+        publish(folder / "method-resolved-proposal.json", canonical(proposal))
     excerpt = normalize(proposal.metric_excerpt)
     if (excerpt not in normalize(tex) or normalize(proposal.metric) not in excerpt
             or normalize(proposal.incumbent) == normalize(proposal.hypothesis)
             or len(set(proposal.components)) != len(proposal.components)
             or not set(proposal.files) <= inputs.files.keys()):
-        return finish("The method, target or frozen inputs could not be established.")
+        return finish(INVALID_PLAN)
 
     prior, parent = [], None
     limits = [strategy.limitations]

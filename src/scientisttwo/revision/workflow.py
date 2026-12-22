@@ -12,6 +12,7 @@ from ..research.reviews import validate_live_review_scale
 from ..research.scholarpeer.search import ScholarSearch
 from ..research.scholarpeer.workflow import CALLS, run_review
 from ..store import IntegrityError, canonical, digest, file_digest
+from .paths import method_name, result_name, verify_resolution
 from .ledger import Ledger, guarded_transport, publish, write
 from .refinement import refine_method
 from .stages import compile_once, experiment_cycle, revise, visible
@@ -129,13 +130,13 @@ def finish(ledger, scores, key, outcome):
     """Keep the last reviewed submission, including a non-accepting decision."""
     store = ledger.store
     result = dict(outcome=outcome, submission=scores[-1], verdict=store.get(key + "/verdict"),
-                  schedule=store.get("revision/schedule"), refinement=store.get(key + "/method"),
+                  schedule=store.get("revision/schedule"), refinement=store.get(key + "/" + method_name(store, key)),
                   synthetic=ledger.backend.synthetic)
     ref = store.put_json(result)
-    if store.get("revision/result") not in (None, ref):
+    if store.get("revision/" + result_name(store)) not in (None, ref):
         raise IntegrityError("Terminal revision outcome changed")
-    publish(store.root / "result.json", canonical(result))
-    store.set("revision/result", ref)
+    publish(store.root / (result_name(store) + ".json"), canonical(result))
+    store.set("revision/" + result_name(store), ref)
     ledger.status("fixture_complete" if ledger.backend.synthetic else outcome, outcome=outcome, scores=scores)
     return scores
 
@@ -143,8 +144,8 @@ def finish(ledger, scores, key, outcome):
 def refine(ledger, inputs, worker, folder, key, tex, review, meta, history, *, saved):
     """Seal the comparison and attribution results before a method redraft."""
     store = ledger.store
-    previous = store.get(key + "/method")
-    if (saved or store.get("revision/result")) and not previous:
+    previous = store.get(key + "/" + method_name(store, key))
+    if (saved or store.get("revision/" + result_name(store))) and not previous:
         raise IntegrityError("Missing method comparison")
     with offline(ledger) if previous else nullcontext():
         evidence, limits = refine_method(ledger, inputs, worker, folder, key, tex, review, meta, history)
@@ -154,16 +155,17 @@ def refine(ledger, inputs, worker, folder, key, tex, review, meta, history, *, s
                     promoted=bool(evidence))
     if previous and store.json(previous) != decision:
         raise IntegrityError("Method comparison changed")
-    publish(folder / "method-checkpoint.json", canonical(decision))
+    publish(folder / (method_name(store, key) + "-checkpoint.json"), canonical(decision))
     if not previous:
-        store.set(key + "/method", store.put_json(decision))
+        store.set(key + "/" + method_name(store, key), store.put_json(decision))
     return evidence, limits
 
 
 def run(store, inputs, backend, worker, *, resume_with_fix=False):
     schedule = bind(store, inputs, resume_with_fix)
+    verify_resolution(store, inputs)
     ledger = Ledger(store, inputs.config, backend)
-    ledger.replay = bool(store.get("revision/result"))
+    ledger.replay = bool(store.get("revision/" + result_name(store)))
     history = []
     scores = []
     scores_path = store.root / "scores.json"
@@ -243,7 +245,7 @@ def run(store, inputs, backend, worker, *, resume_with_fix=False):
         checkpoint = dict(source=store.put(new_tex.encode(), "tex"), pdf=store.put(new_pdf, "pdf"),
                           evidence=store.put_json(evidence), verdict=store.get(report_key))
         if at_meta:
-            checkpoint["method"] = store.get(key + "/method")
+            checkpoint["method"] = store.get(key + "/" + method_name(store, key))
         if saved:
             if store.json(saved) != checkpoint:
                 raise IntegrityError("Revision parent, evidence or compiled output changed")
