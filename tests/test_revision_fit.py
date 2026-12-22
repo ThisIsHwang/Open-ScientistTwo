@@ -131,3 +131,30 @@ def test_worker_timeout_does_not_reject_manuscript(monkeypatch):
     monkeypatch.setattr(worker, "run", lambda *a, **kw: SimpleNamespace(timed_out=True))
     with pytest.raises(RuntimeError, match="Compilation timed out"):
         worker.compile("example")
+
+
+def test_section_fit_respects_tex_boundaries_and_protected_numbers(tmp_path):
+    from scientisttwo.revision.fit import section_fit, prose_blocks
+
+    draft = "\n".join([r"\begin{document}", LONG, r"\section{Introduction}", LONG, "", LONG,
+                       r"\begin{table}", LONG, r"\end{table}", r"\[", LONG, r"\]",
+                       r"\section{Next}", LONG, r"\begin{thebibliography}{99}", LONG, r"\end{document}"])
+    assert prose_blocks(draft) == {4: (r"\section{Introduction}", [4, 6]), 14: (r"\section{Next}", [14])}
+
+    def ask(key, role, data, schema):
+        assert len(data["blocks"]) == 2 and role == "draft_enhancer"
+        return Fit(alternatives=[Condensation(line=4, text=SHORT + " " + SHORT),
+                                 Condensation(line=14, text=SHORT.replace("42", "73")),
+                                 Condensation(line=8, text=SHORT)])
+    expected = draft.replace(LONG + "\n\n" + LONG, SHORT + " " + SHORT) + "\n"
+    def build(ledger, worker, candidate):
+        assert candidate == expected
+        return b"verified"
+
+    with closing(Store(tmp_path / "ledger")) as store:
+        ledger = SimpleNamespace(store=store, replay=False, ask=ask)
+        cfg = SimpleNamespace(job=lambda candidate: None, author_guidelines="", pages=10)
+        args = (ledger, None, tmp_path, "round-000", draft, draft, "parent", cfg, [], build, visible)
+        assert section_fit(*args) == (expected, b"verified")
+        ledger.replay = True
+        assert section_fit(*args) == (expected, b"verified")

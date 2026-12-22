@@ -348,3 +348,13 @@ to nine distinct groups. It leaves captions, body, margins and all other
 placement flags intact. The first valid build must pass the same numerical
 verification before review. A compilation timeout now interrupts fitting
 without caching the source as a rejected manuscript.
+
+For continued overflow after line and float placement attempts, the editor
+can condense disjoint blocks of adjacent prose within a section. One pass
+covers at most three groups of 32 blocks. The controller keeps the original
+ordering of numeric literals, inline math and citation commands, rejects
+edits outside the selected blocks, and never changes the class, font
+size, margins or page count. This consumes normal model and time budgets.
+The selected candidate goes through the same compilation and numerical
+audit as other fitted revisions. This procedure cannot guarantee semantic
+equivalence or turn a failed scientific check into acceptance.

@@ -126,6 +126,7 @@ def fit(ledger, worker, folder, key, tex, parent, cfg, problem, evidence, compil
             publish(folder / "page-fit-selected.json", canonical(dict(
                 **binding, float_lines=changed, pdf=digest(pdf), **{"pass": "float-fit"})))
             return placement, pdf
+        return section_fit(ledger, worker, folder, key, tex, original, parent, cfg, evidence, compile_once, visible)
     raise RuntimeError("No verified prose fit. No new review dispatched.")
 
 
@@ -235,3 +236,138 @@ def placements(tex):
         for i in selected:
             copy[i] = copy[i].replace("[H]", mode)
         yield [i + 1 for i in selected], "".join(copy)
+
+
+def prose_blocks(tex):
+    """Select body prose only. A block cannot cross an environment or a section boundary."""
+    lines = tex.splitlines()
+    blocks = {}
+    active = False
+    section = ""
+    nested = []
+    display = False
+    current = []
+    for i, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if stripped == r"\begin{document}":
+            active = True
+            continue
+        if not active or stripped.startswith((r"\begin{thebibliography}", r"\end{document}",
+                                               r"\bibliography", r"\appendix")):
+            if active:
+                break
+            continue
+        if stripped.startswith("%"):
+            current = []
+            continue
+        if (r"\[" in line or r"\]" in line or "$$" in line):
+            display = (display or r"\[" in line) and r"\]" not in line
+            if line.count("$$") % 2:
+                display = not display
+            current = []
+            continue
+        if display:
+            continue
+        for kind, env in re.findall(r"\\(begin|end)\{([^}]+)\}", stripped.split("%", 1)[0]):
+            if kind == "begin":
+                nested.append(env)
+            elif nested and nested[-1] == env:
+                nested.pop()
+        if not nested and re.match(r"\\(?:sub)*section\*?\{", stripped):
+            section = stripped
+        if (not section or nested or not stripped or not stripped[0].isalpha()
+                or any(x in line for x in ("&", r"\\", r"\begin", r"\end", r"\label", r"\caption"))
+                or re.search(r"(?<!\\)%", line) or line.count("{") != line.count("}")
+                or line.count("$") % 2):
+            if stripped:
+                current = []
+            continue
+        if current and (i - current[-1] > 2 or len(line) + sum(len(lines[j-1]) for j in current) > 850):
+            current = []
+        if not current:
+            current = []
+            blocks[i] = (section, current)
+        current.append(i)
+    return {i: (section, indexes) for i, (section, indexes) in blocks.items()
+            if sum(len(lines[j-1]) for j in indexes) >= 100}
+
+
+def section_fit(ledger, worker, folder, key, tex, original, parent, cfg, evidence, compile_once, visible):
+    """One bounded pass over disjoint paragraphs; never move across structural TeX."""
+    from .numeric import literals
+
+    blocks = prose_blocks(tex)
+    before, base = original.splitlines(), tex.splitlines()
+    working = base.copy()
+    budget = {}
+    for i, (section, indices) in blocks.items():
+        text = " ".join(base[j-1] for j in indices)
+        fixed = sum(map(len, protected(text)))
+        minimum = max(int(0.45 * sum(len(before[j-1]) for j in indices)), fixed + 20)
+        target = max(minimum, fixed + int(0.56 * (len(text) - fixed)))
+        if len(text) - target >= 22:
+            budget[i] = dict(line=i, section=section, text=text, target=target, minimum=minimum)
+    ranked = sorted(budget, key=lambda i: budget[i]["target"] - len(budget[i]["text"]))
+    applied = []
+    following = f"round-{int(key.removeprefix('round-')) + 1:03d}"
+    for chunk in range(3):
+        ids = ranked[chunk*32:(chunk+1)*32]
+        if not ids:
+            break
+        tag = f"section-fit-{chunk}"
+        request = dict(
+            instruction=(
+                "The manuscript still exceeds its page limit after line edits. Each block contains "
+                "one or more neighboring paragraphs already joined in reading order within one section. "
+                "Produce one coherent compact paragraph per block, using its starting line ID. Rewrite "
+                "at the sentence level, combining overlapping explanations. Target the given character "
+                "count in the original language. Minimize repeated framing. Preserve every result, "
+                "qualification, definition, methodological distinction, negative finding and uncertainty. "
+                "Reproduce the exact ordered sequence of numbers, math, TeX commands, arguments and "
+                "citations, with their meanings unchanged. Do not add layout controls, comments or "
+                "headings. Return one unnumbered line starting with a letter for each change. Skip unsafe "
+                "condensations. Do not edit outside the supplied blocks."),
+            source=digest(tex.encode()), evidence=digest(canonical(evidence)), guidelines=cfg.author_guidelines,
+            blocks=[budget[i] for i in ids])
+        plan = ledger.ask(key + "/" + tag, "draft_enhancer", request, Fit)
+        publish(folder / (tag + ".json"), canonical(plan))
+        approved = {}
+        for item in plan.alternatives:
+            i, new = item.line, item.text.strip()
+            if i not in ids or i in approved:
+                continue
+            old = budget[i]["text"]
+            if (not budget[i]["minimum"] <= len(new) < len(old) or len(new.splitlines()) != 1
+                    or not new[0].isalpha() or "^^" in new or protected(new) != protected(old)
+                    or literals(old) != literals(new)):
+                continue
+            approved[i] = public_text(new)
+        for n, (i, replacement) in enumerate(approved.items(), 1):
+            _, indexes = blocks[i]
+            working[i-1] = replacement
+            for j in range(i, indexes[-1]):
+                working[j] = None
+            applied.append(i)
+            if n % 8 and n != len(approved):
+                continue
+            candidate = "\n".join(x for x in working if x is not None) + "\n"
+            reviewed = ledger.store.get("reviewed/" + digest(visible(candidate).encode()))
+            if (visible(candidate) == visible(parent)
+                    or reviewed and not (ledger.replay and reviewed == following)):
+                raise IntegrityError("Section fitting would repeat an earlier manuscript")
+            binding = dict(parent=digest(tex.encode()), source=digest(candidate.encode()),
+                           plan=digest(canonical(plan)), pages=cfg.pages, lines=applied[:])
+            record = f"{key}/{tag}/{n}"
+            if ledger.store.cached(record, binding) is not None:
+                continue
+            try:
+                cfg.job(candidate)
+                pdf = compile_once(ledger, worker, candidate)
+            except ValueError as exc:
+                if ledger.replay:
+                    raise IntegrityError("Unrecorded section fit failure") from exc
+                ledger.store.cache(record, binding, dict(problem=str(exc)[:2800]))
+                continue
+            publish(folder / "page-fit-selected.json", canonical({**binding, "pass": tag, "pdf": digest(pdf)}))
+            return candidate, pdf
+    raise RuntimeError("No verified section fit. No new review dispatched.")
