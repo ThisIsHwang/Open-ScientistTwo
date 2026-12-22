@@ -99,3 +99,35 @@ def test_placement_changes_only_whole_late_single_column_float_anchors():
         assert draft.replace("[!htbp]", "[H]").replace("[!tbp]", "[H]") == tex
         assert draft.count("[!htbp]") + draft.count("[!tbp]") == len(lines)
     assert not list(placements(TEX))
+
+
+def test_inherited_float_locations_are_reconsidered_without_changing_text():
+    from scientisttwo.revision.fit import placements
+
+    tex = r"""\begin{document}
+\begin{table}[!tbp]
+\caption{Keep [!tbp] in prose}
+\end{table}
+\begin{figure*}[!tbp]
+\end{figure*}
+\begin{figure}[!htbp]
+\end{figure}
+\begin{thebibliography}{2}
+\begin{table}[!tbp]
+"""
+    variants = list(placements(tex))
+    assert [ids for ids, _ in variants] == [[7], [2], [2, 7]]
+    assert len(set(v for _, v in variants)) == len(variants)
+    for ids, body in variants:
+        assert body.replace("[!htbp]", "[!tbp]") == tex.replace("[!htbp]", "[!tbp]")
+        assert [i for i, (a, b) in enumerate(zip(tex.splitlines(), body.splitlines()), 1) if a != b] == ids
+
+
+def test_worker_timeout_does_not_reject_manuscript(monkeypatch):
+    from scientisttwo.revision.sandbox import Worker
+
+    inputs = SimpleNamespace(config=SimpleNamespace(tex_image="fixture", docker_context=None), paper=None)
+    worker = Worker(inputs)
+    monkeypatch.setattr(worker, "run", lambda *a, **kw: SimpleNamespace(timed_out=True))
+    with pytest.raises(RuntimeError, match="Compilation timed out"):
+        worker.compile("example")

@@ -341,3 +341,10 @@ Earlier calls replay against their original requests. The next program
 slot and subsequent experiments use the expanded read-only archive at
 `/src`. The scientific task, existing review and schedule stay fixed.
 Preserve both trees for subsequent resumes. Further changes fail closed.
+
+If a later revision has no fixed anchors but inherits ordinary single-column
+`[!tbp]` or `[!htbp]` settings, the fitter can toggle the here option in up
+to nine distinct groups. It leaves captions, body, margins and all other
+placement flags intact. The first valid build must pass the same numerical
+verification before review. A compilation timeout now interrupts fitting
+without caching the source as a rejected manuscript.

@@ -193,6 +193,7 @@ def placements(tex):
     """Let TeX place whole single-column floats. Never change the template or float contents."""
     lines = tex.splitlines(keepends=True)
     positions = []
+    movable = {}
     in_document = False
     for i, line in enumerate(lines):
         if line.strip() == r"\begin{document}":
@@ -201,6 +202,27 @@ def placements(tex):
             break
         if in_document and re.fullmatch(r"\s*\\begin\{(?:figure|table)\}\[H\]\s*", line):
             positions.append(i)
+        if in_document and re.fullmatch(r"\s*\\begin\{(?:figure|table)\}\[!h?tbp\]\s*", line):
+            movable[i] = "[!htbp]" if "[!tbp]" in line else "[!tbp]"
+    if not positions and movable:
+        # On later revisions the manuscript can already use our non-fixed
+        # placements. Retain ordinary float pages and top/bottom placement.
+        indexes = list(movable)
+        mid = len(indexes) // 2
+        groups = [indexes[-n:] for n in (1, 2, 4, 8) if n < len(indexes)]
+        groups += [indexes[:mid], indexes[mid:], indexes,
+                   [i for i in indexes if "{table}" in lines[i]],
+                   [i for i in indexes if "{figure}" in lines[i]]]
+        seen = set()
+        for group in groups:
+            if not group or tuple(group) in seen:
+                continue
+            seen.add(tuple(group))
+            updated = lines[:]
+            for i in group:
+                updated[i] = re.sub(r"\[!h?tbp\]", movable[i], lines[i])
+            yield [i + 1 for i in group], "".join(updated)
+        return
     # Try moving the fewest anchors first, keeping floats of each type in source order.
     if not positions:
         return

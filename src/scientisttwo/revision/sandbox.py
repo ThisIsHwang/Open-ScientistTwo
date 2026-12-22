@@ -85,7 +85,11 @@ class Worker:
         cfg = self.inputs.config
         result = self.run(self.inputs.paper, cfg.tex_image, ["sh", "-c", COMPILE],
                           tex, seconds, compiler=True)
-        if result.code or result.timed_out or result.stdout_truncated:
+        if result.timed_out:
+            # This is not a deterministic TeX rejection. A resume must be
+            # free to compile the identical source after Docker recovers.
+            raise RuntimeError("Compilation timed out. Check the local worker and resume.")
+        if result.code or result.stdout_truncated:
             raise ValueError("Compilation failed: " + result.stderr[-2400:])
         header, _, data = result.stdout.partition("\n")
         if not re.fullmatch(r"Pages:\s+\d+", header):
