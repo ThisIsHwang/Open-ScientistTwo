@@ -157,9 +157,41 @@ def _dataset_metadata(task):
     return result
 
 
-def _native_task(store, protocols):
+def _writer_spec_ref(store, ledger):
+    """Preserve the original numeric sources for an inherited, sealed ledger."""
+    current = store.get("live_spec_ref")
+    fact = ledger.get("entries", {}).get("method:writer_context", {})
+    if not current or fact.get("metadata_contract") != CONTEXT_VERSION:
+        return current
+    context = store.json(fact["evidence_ref"])
+    if digest(canonical(context)) != fact.get("context_sha256"):
+        raise IntegrityError("Writer method context identity differs")
+    task = context.get("task", {})
+    if task.get("status") != "recorded_native_task_declaration" or task.get("ref") == current:
+        return current
+
+    # A matching projection alone is insufficient. Require an archived ancestor
+    # and compare complete specifications, including settings hidden from writers.
+    original = task.get("ref")
+    archived = store.db.execute(
+        "SELECT 1 FROM metadata WHERE key GLOB 'handoff/*/live_spec_ref' AND value=?",
+        (canonical(original).decode(),),
+    ).fetchone()
+    if not archived:
+        raise IntegrityError("Writer specification is not a recorded campaign predecessor")
+    previous, active = (store.json(ref) for ref in (original, current))
+    for spec in (previous, active):
+        LiveSpec.model_validate(spec)
+        for name in ("implementation", "token_stop_threshold", "max_calls", "campaign_seconds", "call_seconds"):
+            spec.pop(name, None)
+        spec.get("workflow", {}).pop("paperorchestra_root", None)
+    if canonical(previous) != canonical(active):
+        raise IntegrityError("Writer campaign handoff changed the frozen research specification")
+    return original
+
+
+def _native_task(store, protocols, ref):
     """Typed declaration only: no native argv, mounts, raw settings or data."""
-    ref = store.get("live_spec_ref")
     if not ref:
         return {"status": "unavailable"}
     config = LiveSpec.model_validate(store.json(ref))
@@ -338,7 +370,7 @@ def build_writer_context(store, ledger, *, max_source_chars=32000):
                       "sha256": digest(canonical(split)), "stratified": split["stratified"],
                       "datasets": datasets, "contains_indices_or_labels": False}
     else:
-        task_info = _native_task(store, protocols)
+        task_info = _native_task(store, protocols, _writer_spec_ref(store, ledger))
     value = {"schema_version": CONTEXT_VERSION, "status": "available", "includes_final": False,
              "task": task_info, "partition_counts": counts, "protocols": protocols,
              "execution_and_source": safe,
@@ -449,7 +481,8 @@ def verify_context_method_fact(store, fact, observations):
     if (context.get("schema_version") != CONTEXT_VERSION or context.get("includes_final") is not False
             or fact.get("context_sha256") != digest(canonical(context))):
         raise IntegrityError("Writer method context identity differs")
-    expected = build_writer_context(store, {"includes_final": False, "observations": observations},
+    expected = build_writer_context(store, {"includes_final": False, "observations": observations,
+        "entries": {"method:writer_context": fact}},
         max_source_chars=context.get("execution_and_source", {}).get("source_excerpt_limit", 32000))
     # Later experimental history cannot enlarge the original source/protocol
     # scope. Numeric fields use only these stable allowlisted projections.

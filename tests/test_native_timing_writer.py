@@ -232,3 +232,29 @@ def test_fixture_table_and_figure_selection_is_bounded_and_prefers_cited_items()
     assert len(manuscript.table_ids) == len(manuscript.figure_ids) == 128
     assert "table:199" in manuscript.table_ids and "figure:199" in manuscript.figure_ids
     assert canonical(ledger) == before
+
+
+def test_inherited_writer_context_requires_archived_spec_and_identical_science(paired):
+    store, adapter, runner = paired
+    observed = measured(store, adapter, runner)
+    original = store.get("live_spec_ref")
+    fact = context_method_fact(store, build_evidence_ledger(store, [observed]))
+    ledger = build_evidence_ledger(store, [observed], method_facts={"writer_context": fact})
+    child = runner.config.model_copy(deep=True)
+    child.token_stop_threshold = 500000
+    child.max_calls += 3
+    child.implementation = {"writer.py": "a" * 64}
+    child.workflow.paperorchestra_root = "/new/checkout"
+    store.set("live_spec_ref", store.put_json(child))
+    with pytest.raises(IntegrityError, match="recorded campaign predecessor"):
+        verify_evidence_ledger(store, ledger)
+    store.set("handoff/previous/live_spec_ref", original)
+    verify_evidence_ledger(store, ledger)
+    assert build_writer_context(store, ledger) == store.json(fact["evidence_ref"])
+    fresh = build_writer_context(store, build_evidence_ledger(store, [observed]))
+    assert fresh["task"]["ref"] == store.get("live_spec_ref")
+    # Even an invisible change to adapter settings invalidates the predecessor.
+    child.development.settings["hidden_change"] = True
+    store.set("live_spec_ref", store.put_json(child))
+    with pytest.raises(IntegrityError, match="frozen research specification"):
+        verify_evidence_ledger(store, ledger)
