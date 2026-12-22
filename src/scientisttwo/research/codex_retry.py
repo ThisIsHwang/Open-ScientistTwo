@@ -490,6 +490,20 @@ def _attempt_rows(store, key):
     return rows
 
 
+def physical_attempts(store, key):
+    """The original invocation and its output corrections share one dispatch cap."""
+    from .output_recovery import MAX_CORRECTIONS, split_key, step_key
+    base, requested = split_key(key)
+    total, previous = 0, True
+    for i in range(MAX_CORRECTIONS + 1):
+        rows = _attempt_rows(store, step_key(base, i))
+        _require(i >= requested or rows, "missing output correction predecessor")
+        _require(not rows or previous, "output correction attempts are not contiguous")
+        total += len(rows)
+        previous = bool(rows)
+    return total
+
+
 def _check_rows(store, request, rows, *, output_ref=None):
     previous = None
     for row in rows:
@@ -546,12 +560,16 @@ def reconcile(store, policy, *, completed):
     logical = {name.removeprefix("model/").rsplit("/", 1)[0] for name in operations}
     calls = {row["key"].removeprefix("live-agent/"): row for row in store.db.execute(
         "SELECT * FROM calls WHERE key LIKE 'live-agent/%'")}
-    from .output_recovery import PREFIX, SUFFIX, verify_chain
+    from .output_recovery import PREFIX, split_key, verify_chain
     rejected = {row[0].removeprefix(PREFIX) for row in store.db.execute(
         "SELECT key FROM calls WHERE key GLOB ?", (PREFIX + "*",))}
     _require(calls.keys() <= logical, "cached response without a model operation")
     _require(rejected <= logical - calls.keys(), "rejected response was cached or lost")
     for key in logical:
+        base, number = split_key(key)
+        if number:
+            _require(base in logical, "orphan output correction")
+            physical_attempts(store, key)
         request = store.json(store.get("request/" + key))
         rows = _attempt_rows(store, key)
         call = calls.get(key)
@@ -559,8 +577,6 @@ def reconcile(store, policy, *, completed):
             _require(call["input_hash"] == digest(canonical(request)), "cached request changed")
         proof = _check_rows(store, request, rows, output_ref=call["output_ref"] if call else None)
         if key in rejected:
-            _require(not any(k.startswith(key + "/output-correction/") and k != key + SUFFIX
-                             for k in logical), "unexpected validation correction")
             verify_chain(store, key, request, rows[-1], proof, completed=completed)
         elif completed:
             _require(call, "unresolved model invocation")
@@ -679,13 +695,17 @@ class LocalPaperAttempts:
             return schema.model_validate(AgentResult.model_validate(result).payload)
         if previous and not self._authorized(previous):
             raise BackendError("Local Codex failure is not eligible for automatic retry: " + key)
+        used = physical_attempts(store, key)
         for ordinal in range(len(rows), MAX_RETRIES + 1):
+            if used >= MAX_RETRIES + 1:
+                break
             operation = f"model/{key}/{ordinal}"
             if previous:
                 self._verify_retry(previous)
             if ordinal and store.get("research-admission/dispatch/" + key):
                 controller.admit_block("retry-dispatch/" + operation, model_calls=1)
             _require(not budget.reserve(operation, "model", request), "duplicate model reservation")
+            used += 1
             controller.backend.timeout = min(controller.config.call_seconds, budget.remaining())
             started = time.monotonic()
             _require(self.active is None, "nested model attempt")

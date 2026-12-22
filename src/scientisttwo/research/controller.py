@@ -241,27 +241,24 @@ class ResearchController(ResearchStages):
         # restage within that turn. A completed, rejected repair cannot start
         # another turn without a new experiment and critique.
         search_repair = self.paper_mode and schema in {EngineeredCandidate, EngineeredPatch}
+        from . import output_recovery as recovery
         corrections = 0 if search_repair else self.config.agent_output_retries
-        rejected, rejection, validation_feedback = None, None, None
+        if type(corrections) is not int or not 0 <= corrections <= recovery.MAX_CORRECTIONS:
+            raise IntegrityError("Invalid agent output correction allowance")
+        feedback = None
         for correction in range(corrections + 1):
-            call_key = key if correction == 0 else f"{key}/output-correction/{correction}"
+            call_key = recovery.step_key(key, correction)
             current_inputs = deepcopy(original_inputs)
             if correction:
-                current_inputs["output_correction"] = validation_feedback or {
-                    "attempt": correction,
-                    "maximum_corrections": corrections,
-                    "rejected_output": rejected,
-                    "errors": [rejection],
-                    "instruction": "Return a complete corrected artifact following the supplied contracts and validation feedback. Preserve the scientific intent; do not invent observations, widen edit scope or claim an unexecuted experiment.",
-                }
+                current_inputs["output_correction"] = feedback
             try:
                 parsed = self._ask_once(call_key, role, current_inputs, schema)
             except BackendError:
-                if not self.paper_attempts or correction or not corrections:
+                if (not self.paper_attempts or correction >= corrections
+                        or not recovery.can_advance(self.store, key, correction)):
                     raise
-                from .output_recovery import reject
-                validation_feedback = reject(self, key, schema)
-                if not validation_feedback:
+                feedback = recovery.reject(self, call_key, schema)
+                if not feedback:
                     raise
                 continue
             row = self.store.db.execute(
@@ -269,11 +266,17 @@ class ResearchController(ResearchStages):
             ).fetchone()
             if row is None:
                 raise IntegrityError("Completed agent output has no durable response")
+            prior = self.store.get("agent-output/" + call_key)
+            maximum = (self.store.json(prior)["maximum_corrections"] if prior else
+                       feedback["maximum_corrections"] if correction else corrections)
+            recovery.verify_limit(self.store, maximum, corrections, config=self.config)
+            if correction and maximum != feedback["maximum_corrections"]:
+                raise IntegrityError("Correction proof differs from its request allowance")
             proof = {
                 "invocation_key": key, "response_key": call_key,
                 "request_ref": self.store.get("request/" + call_key),
                 "response_ref": row[0], "reference_contract": original_inputs["reference_contract"],
-                "correction": correction, "maximum_corrections": corrections,
+                "correction": correction, "maximum_corrections": maximum,
                 "scope": "Reference/seed contracts and declared action/source constraints; not scientific sufficiency or semantic method-code equivalence",
             }
             try:
@@ -287,18 +290,18 @@ class ResearchController(ResearchStages):
                     validator(parsed)
             except AgentOutputError as error:
                 proof.update(status="rejected", error=str(error))
-                self.store.set("agent-output/" + call_key,
-                               self.store.put_json(proof, "agent-output-validation"))
+                recovery.commit_proof(self.store, call_key, proof, prior)
                 self.store.event("agent-output/" + call_key + "/rejected",
                                  self.store.get("live_state", {"stage": "created"})["stage"], str(error))
-                if correction == corrections:
+                if (correction == corrections or (self.paper_attempts
+                        and not recovery.can_advance(self.store, key, correction))):
                     raise AgentOutputError(f"{role}: {error}; output-correction allowance exhausted") from error
-                rejected, rejection = parsed.model_dump(mode="json"), str(error)
+                feedback = recovery.semantic_feedback(
+                    self.store, key, proof, parsed.model_dump(mode="json"), corrections
+                )
             else:
                 proof["status"] = "accepted"
-                ref = self.store.put_json(proof, "agent-output-validation")
-                self.store.set("agent-output/" + call_key, ref)
-                self.store.set("accepted-agent-output/" + key, ref)
+                recovery.commit_proof(self.store, call_key, proof, prior)
                 return parsed
         raise AssertionError("Output correction loop must return or raise")
 
