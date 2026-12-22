@@ -122,6 +122,15 @@ def test_direct_concurrent_figures_preserve_keys_receipts_and_observed_threshold
     assert len(p.calls) == 2
 
 
+def test_resumed_figure_wave_records_just_one_running_event(paired):
+    store = paired.store
+    store.set("live_state", {"stage": "draft", "status": "blocked", "outcome": "blocked"})
+    assert paired.run() == [("caption-1", 1), ("caption-2", 2)]
+    assert store.get("live_state")["status"] == "running"
+    event, = store.db.execute("SELECT * FROM events WHERE key GLOB 'live/resumed/*'")
+    assert event["stage"] == "draft" and event["key"].startswith("live/resumed/model/draft/upstream/")
+
+
 def test_one_remaining_call_is_never_reserved_twice(paired):
     p = paired
     p.config.max_calls = 1

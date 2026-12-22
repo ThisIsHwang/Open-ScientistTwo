@@ -132,6 +132,8 @@ PROMPTS.update(ROLE_INSTRUCTIONS)
 PROMPTS.update(PAPER_PROMPTS)
 PROMPTS.update(PEER_ROLES)
 
+TERMINAL_BLOCKS = {"invalid_agent_output", "manuscript_revision_limit", "baseline_alignment_failed"}
+
 ALLOWED = {
     "created": {"limitations"},
     "limitations": {"baseline", "complete"},
@@ -192,10 +194,28 @@ class ResearchController(ResearchStages):
         state = self.store.get("live_state", {"stage": "created"})
         if stage not in ALLOWED[state["stage"]]:
             raise IntegrityError(f"Illegal live transition: {state['stage']} -> {stage}")
+        self._running(state, key, stage, reason)
+
+    def resumed_dispatch(self, operation):
+        """Replaying a stage or reserving a call alone does not resume work."""
+        state = self.store.get("live_state", {})
+        if (state.get("status") not in {"blocked", "interrupted"}
+                or state.get("outcome") in TERMINAL_BLOCKS
+                or self.store.get("live_frozen") or self.store.get("live_final") or self.store.get("paper/result")):
+            return
+        self._running(state, "resumed/" + operation, state["stage"], "Resumed local model dispatch")
+
+    def _running(self, state, key, stage, reason):
+        event_reason = reason
+        if state.get("status") in {"blocked", "interrupted"}:
+            # Keep the exact prior stop without echoing private error text in events.
+            prior = self.store.put_json(state, "prior-live-state")
+            event_reason += f" (previous {state['status']} state in {prior})"
+            state.pop("outcome", None)
         state.update(stage=stage, status="running", reason=reason)
         with self.store.db:
             self.store.db.execute(
-                "INSERT INTO events VALUES(?,?,?,?)", ("live/" + key, time.time(), stage, reason)
+                "INSERT INTO events VALUES(?,?,?,?)", ("live/" + key, time.time(), stage, event_reason)
             )
             self.store.db.execute(
                 "INSERT OR REPLACE INTO metadata VALUES('live_state',?)",
@@ -1645,9 +1665,7 @@ class ResearchController(ResearchStages):
         if saved.get("status") == "complete":
             self.restore_review_state()
             return self.finish(saved["outcome"], saved["reason"])
-        if saved.get("status") == "blocked" and saved.get("outcome") in {
-            "invalid_agent_output", "manuscript_revision_limit", "baseline_alignment_failed"
-        }:
+        if saved.get("status") == "blocked" and saved.get("outcome") in TERMINAL_BLOCKS:
             # Exhaustion is terminal for this frozen configuration. Inspecting
             # or resuming it cannot grant another paid correction allowance.
             self.restore_review_state()

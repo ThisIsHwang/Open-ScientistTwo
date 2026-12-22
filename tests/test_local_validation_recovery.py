@@ -232,7 +232,11 @@ def test_prior_completed_rejection_can_use_separate_pinned_claims(campaign, monk
         return original(controller, key, schema, predecessor=parent)
 
     monkeypatch.setattr(output_recovery, "reject", correction)
+    c.store.set("live_state", {"stage": "review", "status": "blocked", "outcome": "blocked"})
     assert run(c).answer == "paid-once"
+    event, = c.store.db.execute("SELECT * FROM events WHERE key GLOB 'live/resumed/*'")
+    assert event["key"] == "live/resumed/model/" + NEXT + "/0"
+    assert c.store.get("live_state")["status"] == "running" and not c.store.get("live_state").get("outcome")
     assert len(c.cli.calls) == 2 and c.budget.summary()[0] == first
     assert {path: path.read_bytes() for path in parent.claims.glob("*/*.json")} == seal
     live_pilot.paper_dispatches(c.store, c.config, completed=True)

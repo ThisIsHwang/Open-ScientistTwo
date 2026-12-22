@@ -56,6 +56,91 @@ def ask(controller):
     return controller.ask("first", "verify_limitations", {"evidence": "fixed"}, Answer)
 
 
+@pytest.mark.parametrize("status", ["blocked", "interrupted"])
+def test_resumed_stage_stays_stopped_until_fresh_dispatch(local, monkeypatch, watcher, status):
+    store = local.store
+    store.set("live_spec_ref", store.put_json(local.config))
+    store.set("paper/protocol", store.put_json({"fixture": True}))
+    store.set("live_backend", {"backend": "codex", "model": local.config.model, "synthetic": False})
+    store.event("live/review", "review", "Original review")
+    prior = {"status": status, "outcome": status, "stage": "review", "reason": "private diagnostics"}
+    store.set("live_state", prior)
+    invoke = MockCLI.__call__
+
+    def inspect_dispatch(cli, *args, **kwargs):
+        state = store.get("live_state")
+        assert state["stage"] == "review" and state["status"] == "running"
+        assert not state.get("outcome") and prior["reason"] not in state["reason"]
+        assert watcher.inspect(store.root, paper=True).action == "active"
+        assert watcher.diagnose(store.root, store.db, paper=True).reason == "model_outcome_uncommitted"
+        return invoke(cli, *args, **kwargs)
+
+    def run(self):
+        self.transition("review", "review", "Cached transition")
+        if not local.cli.calls:
+            assert store.get("live_state") == prior
+        answer = ask(self)
+        if not local.waits:
+            raise ConnectionResetError("after committed attempt")
+        return answer
+
+    monkeypatch.setattr(MockCLI, "__call__", inspect_dispatch)
+    monkeypatch.setattr(ResearchController, "run", run)
+    assert local.run().answer == "paid-once"
+    assert local.waits == [1] and controller_resume.resume_count(store.db) == 1
+    assert watcher.inspect(store.root, paper=True).action == "resume"
+    event, = store.db.execute("SELECT * FROM events WHERE key GLOB 'live/resumed/*'")
+    assert event["key"] == "live/resumed/model/first/0"
+    (prior_ref,), = store.db.execute("SELECT path FROM artifacts WHERE kind='prior-live-state'")
+    assert prior_ref in event["reason"] and prior["reason"] not in event["reason"]
+    assert store.json(prior_ref) == prior
+    # A second operator resume that only reads settled work cannot clear a new stop.
+    store.set("live_state", prior)
+    assert local.run().answer == "paid-once"
+    assert len(local.cli.calls) == 1 and store.get("live_state") == prior
+    assert watcher.inspect(store.root, paper=True).reason == "paper_controller_stopped"
+
+
+@pytest.mark.parametrize("outcome", ["invalid_agent_output", "manuscript_revision_limit", "baseline_alignment_failed"])
+def test_terminal_replay_without_dispatch_preserves_stop(local, outcome):
+    prior = {"stage": "review", "status": "blocked", "outcome": outcome, "reason": "terminal"}
+    local.store.set("live_state", prior)
+    assert local.run() == prior and local.store.get("live_state") == prior
+    assert not local.cli.calls and not local.store.db.execute("SELECT 1 FROM events").fetchone()
+
+
+def test_relay_rejection_before_cli_keeps_prior_stop(local, monkeypatch):
+    prior = {"stage": "review", "status": "blocked", "outcome": "blocked", "reason": "earlier stop"}
+    local.store.set("live_state", prior)
+
+    def run(self):
+        self.store.set("live_spec_ref", self.store.put_json(self.config))
+        self.paper_attempts.service.executable_sha256 = "0" * 64
+        return ask(self)
+
+    monkeypatch.setattr(ResearchController, "run", run)
+    with pytest.raises(live_pilot.relay.RelayError, match="executable changed"):
+        local.run()
+    assert not local.cli.calls and local.store.get("live_state") == prior
+    assert not local.store.db.execute("SELECT 1 FROM events WHERE key GLOB 'live/resumed/*'").fetchone()
+
+
+def test_fresh_stage_clears_stale_outcome_and_archives_stop(local, monkeypatch):
+    prior = {"stage": "draft", "status": "interrupted", "outcome": "interrupted", "reason": "private"}
+    local.store.set("live_state", prior)
+
+    def run(self):
+        self.transition("review", "review", "Review")
+        return self.store.get("live_state")
+
+    monkeypatch.setattr(ResearchController, "run", run)
+    assert local.run() == {"stage": "review", "status": "running", "reason": "Review"}
+    event, = local.store.db.execute("SELECT * FROM events WHERE key='live/review'")
+    (ref,), = local.store.db.execute("SELECT path FROM artifacts WHERE kind='prior-live-state'")
+    assert ref in event["reason"] and "private" not in event["reason"]
+    assert local.store.json(ref) == prior
+
+
 @pytest.mark.parametrize("point", ["before", "after", "memoizing"])
 def test_committed_boundary_reuses_call_and_deadline(local, monkeypatch, point):
     def run(self):
