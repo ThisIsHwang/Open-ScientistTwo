@@ -54,3 +54,23 @@ def test_only_current_local_codex_configs_enable_writer_routing(tmp_path):
     assert writer_models(WRITER) == (WRITER,)
     assert backend_model(object(), BASE, "draft", {}) == BASE
     assert backend_model(CodexBackend(tmp_path, BASE), BASE, "draft", {}) == BASE
+
+
+@pytest.mark.parametrize("synthetic,declared", [(False, None), (False, BASE), (True, BASE)])
+def test_audit_rejects_unlabelled_live_or_mismatched_responses(tmp_path, synthetic, declared):
+    from contextlib import closing
+
+    from scientisttwo.models import AgentResult
+    from scientisttwo.research.audit import _agent
+    from scientisttwo.store import Store
+
+    with closing(Store(tmp_path / "agent-audit")) as store:
+        request = {"role": "draft_enhancer", "inputs": {}}
+        if declared is not None:
+            request["model"] = declared
+        result = AgentResult(payload={}, model=WRITER, synthetic=synthetic,
+                             backend="fixture" if synthetic else "codex")
+        store.set("request/revision", store.put_json(request))
+        store.cache("live-agent/revision", request, result)
+        with pytest.raises(IntegrityError, match="requested model"):
+            _agent(store, "revision")

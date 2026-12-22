@@ -112,7 +112,9 @@ def _agent(store, key):
     if row is None or row["input_hash"] != digest(canonical(request)):
         raise IntegrityError("Scientific response is not bound to its request")
     response = AgentResult.model_validate(store.json(row["output_ref"]))
-    if response.model != request["model"]:
+    # Some offline handoff fixtures predate model labels on requests.
+    # Real operations and all labelled fixtures must match exactly.
+    if (not response.synthetic or "model" in request) and response.model != request.get("model"):
         raise IntegrityError("Scientific response differs from its requested model")
     operations = [
         r
