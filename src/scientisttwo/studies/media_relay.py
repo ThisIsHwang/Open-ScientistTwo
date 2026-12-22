@@ -633,7 +633,7 @@ class LocalService:
         started = time.time()
         observed_tokens, usage_status = 0, "known"
         cli_diagnostics = None
-        read_failures = []
+        sideband = {}
         # A crash/exception from this point intentionally leaves an unknown claim.
         with tempfile.TemporaryDirectory(prefix="scientisttwo-local-codex-") as temporary:
             directory = Path(temporary)
@@ -704,8 +704,8 @@ class LocalService:
                     "jsonl": jsonl_diagnostic,
                     "agent_messages": structured_message_diagnostic(raw.stdout),
                 }
-                if use_tools and not execution:
-                    read_failures = paper_tools.read_failure_reasons(directory)
+                if use_tools and not execution and (failures := paper_tools.read_failure_reasons(directory)):
+                    sideband["workspace_read_failures"] = failures
                 if delivered is not None:
                     cli_diagnostics["paper_execution"] = delivered
                 if execution:
@@ -764,7 +764,7 @@ class LocalService:
                     if (timeouts is not None and not event_error and usage_status == "known"
                             and not (use_tools or use_diagram or execution or wave is not None)):
                         from ..research.output_recovery import safe_metadata
-                        if not safe_metadata(raw):
+                        if not safe_metadata(raw, pure_text=not request["media"]):
                             cli_diagnostics["validation_recovery_blocked"] = True
                     if use_diagram and not event_error:
                         try:
@@ -781,7 +781,9 @@ class LocalService:
                             event_error = "Missing or invalid ScientistTwo tool receipt"
                     if event_error:
                         if self.paper_harness and not self.synthetic and event_error == FAILED_EVENT:
-                            from ..research.codex_retry import transient_event
+                            from ..research.codex_retry import (
+                                stderr_filter_matches, transient_event, transport_notice_counts,
+                            )
 
                             cli_diagnostics["failed_event_counts"] = timeout_error_counts(raw.stdout)
                             message = cli_diagnostics["agent_messages"]
@@ -811,6 +813,9 @@ class LocalService:
                                 cli_diagnostics["paper_transient"] = marker
                             else:
                                 cli_diagnostics["transient_blocked"] = blocked
+                                sideband["transport_notice_counts"] = transport_notice_counts(raw.stdout)
+                                if blocked == "stderr_denial":
+                                    sideband["stderr_filter_matches"] = stderr_filter_matches(raw.stderr)
                                 result["stderr"] = json.dumps({
                                     **strict_json_loads(result["stderr"]), "transient_blocked": blocked,
                                 }, sort_keys=True)
@@ -848,12 +853,13 @@ class LocalService:
             "status": "completed", "synthetic": self.synthetic, "model": request["model"],
             "reasoning_effort": effort,
         }
-        if read_failures:
+        if sideband:
             # Keep this optional sideband outside the validated trace and wire
             # response. Diagnostics must never push a receipt past its replay cap.
-            cli_diagnostics["workspace_read_failures"] = read_failures
+            cli_diagnostics.update(sideband)
             if len(canonical(receipt)) > 16 * 1024:
-                del cli_diagnostics["workspace_read_failures"]
+                for field in sideband:
+                    del cli_diagnostics[field]
         publish_new(entry / "dispatch.json", receipt)
         publish_new(entry / "response.json", response)
         return response

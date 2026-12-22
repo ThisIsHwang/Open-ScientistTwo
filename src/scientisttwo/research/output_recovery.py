@@ -163,17 +163,33 @@ def _feedback(error, schema, *, role, attempt, maximum):
     }
 
 
-def safe_metadata(raw):
+def safe_metadata(raw, *, pure_text=True):
     """Called before redaction. Never infer permission from arbitrary log text."""
-    if retry._DENIED.search(retry._transport_stderr(raw.stderr)):
+    startup = retry.known_startup_warning(raw.stderr)
+    if startup:
+        if (not pure_text or raw.code or raw.timed_out or raw.limit_exceeded
+                or raw.stdout_truncated or raw.stderr_truncated or raw.stderr_bytes != len(raw.stderr.encode())):
+            return False
+    elif retry._DENIED.search(retry._transport_stderr(raw.stderr)):
         return False
+    expected = iter(("thread.started", "turn.started", "item.completed", "turn.completed"))
     for event in map(strict_json_loads, jsonl_lines(raw.stdout)):
         item = event.get("item", {})
-        if not retry._unambiguous_metadata(event, item):
+        if not isinstance(item, dict) or not retry._unambiguous_metadata(event, item):
             return False
-        if isinstance(item, dict) and item.get("phase") == "commentary":
+        if item.get("phase") == "commentary":
             return False
-    return True
+        if startup:
+            if event["type"] != next(expected, None):
+                return False
+            if event["type"] == "item.completed" and (item.get("type") != "agent_message"
+                    or not isinstance(item.get("text"), str) or not item["text"].strip()):
+                return False
+            if event["type"] == "turn.completed":
+                usage = event["usage"]
+                if not {"input_tokens", "output_tokens"} <= usage.keys() or retry._tokens(usage) <= 0:
+                    return False
+    return not startup or next(expected, None) is None
 
 
 def _eligible(request, dispatch, response):

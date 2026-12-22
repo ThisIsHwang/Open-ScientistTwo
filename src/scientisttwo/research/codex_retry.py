@@ -19,11 +19,15 @@ MAX_RETRIES = 3
 # The ordinary classifier intentionally emits only broad categories. Explicit
 # refusals must win even when a network error appears in the same event stream.
 _DENIED = re.compile(
-    r"authenticat|authori[sz]ation|unauthori[sz]ed|forbidden|permission|access.(?:denied|rejected)|sign.in|log.in|\b(?:login|signin)\b|"
-    r"api.key|quota|usage.limit|rate.limit|billing|credits?|capacity.limit|limit.reached|"
-    r"policy|safety|refus|content.filter|moderat|guardrail|disallowed|not.allowed|denied|rejected|\bblocked\b|"
-    r"validat|invalid|schema|sandbox|tool.denied|configuration|unsupported|"
-    r"context.(length|window)|token.limit|certificate|\b(?:400|401|402|403|413|422|429)\b",
+    r"(?P<access>authenticat|authori[sz]ation|unauthori[sz]ed|forbidden|permission|access.(?:denied|rejected)|"
+    r"sign.in|log.in|\b(?:login|signin)\b|api.key)"
+    r"|(?P<usage>quota|usage.limit|rate.limit|billing|credits?|capacity.limit|limit.reached)"
+    r"|(?P<policy>policy|safety|refus|content.filter|moderat|guardrail|disallowed|not.allowed|denied|rejected|\bblocked\b)"
+    r"|(?P<validation>validat|invalid|schema)"
+    r"|(?P<configuration>sandbox|tool.denied|configuration|unsupported)"
+    r"|(?P<context>context.(length|window)|token.limit)"
+    r"|(?P<certificate>certificate)"
+    r"|(?P<status>\b(?:400|401|402|403|413|422|429)\b)",
     re.I,
 )
 
@@ -50,6 +54,48 @@ def _transport_stderr(stderr):
     text = re.sub(r"\blogging\b(?![ _-]+in\b)", "", text, flags=re.I)
     text = re.sub(r"\b(?:retry in |elapsed[=: ]+|took )[0-9]+ *(?:ms|milliseconds?)\b", "", text, flags=re.I)
     return re.sub(r"\b(?:response|output)-schema\.json\b", "", text, flags=re.I)
+
+
+# Codex exec 0.177.4 emits this static startup advisory even on successful
+# image requests. Match the entire stream, never a substring or a byte count.
+_APPROVAL_ADVISORY = (
+    'WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.\n'
+    '- To review requests yourself, run this turn from the TUI.\n'
+    '- To change the thread\'s saved reviewer, pass `--config \'approvals_reviewer="auto_review"\'` to `codex exec resume`.\n'
+    '- To disable approval prompts for this and future turns, pass `--config \'approval_policy="never"\'` to `codex exec resume`.\n'
+)
+_STARTUP_WARNINGS = (_APPROVAL_ADVISORY, "Reading prompt from stdin...\n" + _APPROVAL_ADVISORY)
+
+
+def known_startup_warning(stderr):
+    return stderr in _STARTUP_WARNINGS
+
+
+def stderr_filter_matches(stderr):
+    """Fixed rule names only. These are diagnostic matches, not denial proofs."""
+    if known_startup_warning(stderr):
+        return ["approval_policy_advisory"]
+    labels = {match.lastgroup for match in _DENIED.finditer(_transport_stderr(stderr))}
+    return sorted(labels) or ["logger_metadata"]
+
+
+def transport_notice_counts(stdout):
+    """Separate strict transport notices from broad reconnect hints on a blocked turn."""
+    counts = {"recognized": 0, "unrecognized": 0, "unexpected_metadata": 0}
+    for line in jsonl_lines(stdout):
+        try:
+            event = strict_json_loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict) or event.get("type") != "error":
+            continue
+        message = event.get("message")
+        if (set(event) - {"type", "message", "item"} or event.get("item") is not None
+                or not isinstance(message, str) or not message.strip()):
+            counts["unexpected_metadata"] += 1
+        else:
+            counts["recognized" if _NOTICE.fullmatch(message) else "unrecognized"] += 1
+    return counts
 
 
 def _unambiguous_metadata(event, item):
@@ -125,7 +171,17 @@ def transient_event(raw, diagnostic, *, tools, output, directory, schema, execut
     single = simple and errors == 1 and unknown_response
     stderr_match = _DENIED.search(raw.stderr)
     narrow = bool(stderr_match or null_item or incidental or unknown_response)
-    if stderr_match and (not response_only or _DENIED.search(_transport_stderr(raw.stderr))):
+    startup = known_startup_warning(raw.stderr)
+    if startup:
+        # Ignore this one known startup advisory only on a billed, response-only
+        # notice turn. A missing file, unrecognized error or extra stderr stops it.
+        if not (simple and notices and unknown_response and output
+                and agent.get("phase") in (None, "final_answer") and raw.code == 0
+                and not (raw.timed_out or raw.limit_exceeded or raw.stdout_truncated or raw.stderr_truncated)
+                and raw.stderr_bytes == len(raw.stderr.encode())
+                and diagnostic.get("stderr_sha256") == digest(raw.stderr.encode())):
+            return None, "stderr_denial"
+    elif stderr_match and (not response_only or _DENIED.search(_transport_stderr(raw.stderr))):
         return None, "stderr_denial"
     if narrow and not (notices or single):
         if unknown_response:
@@ -167,10 +223,14 @@ def transient_event(raw, diagnostic, *, tools, output, directory, schema, execut
             return None, "response_schema"
     usage = next(event["usage"] for event in map(strict_json_loads, jsonl_lines(safe))
                  if event["type"] == "turn.completed")
+    if startup and _tokens(usage) <= 0:
+        return None, "unsafe_event_stream"
     marker = {"kind": "completed_cli_error", "usage": usage}
     if narrow:
         if notices:
             marker["notice_count"] = errors
+            if startup:
+                marker["startup_warning"] = "approval_policy_advisory"
         else:
             marker["kind"] = "completed_response_error"
     return marker, None
@@ -366,6 +426,14 @@ def _retryable(dispatch, process, request):
     usage = marker["usage"]
     diagnostic = strict_json_loads(process["stderr"])
     single = marker["kind"] == "completed_response_error"
+    startup = next((text for text in _STARTUP_WARNINGS
+                    if diagnostic.get("stderr_sha256") == digest(text.encode())), None)
+    if startup is not None or "startup_warning" in marker:
+        _require(startup is not None and raw["stderr_bytes"] == len(startup.encode())
+                 and marker.get("startup_warning") == "approval_policy_advisory"
+                 and not single and "notice_count" in marker and dispatch["observed_tokens"] > 0
+                 and diagnostic["diagnostic_categories"] == ["unknown"],
+                 "invalid startup advisory evidence")
     if single or "notice_count" in marker:
         from . import diagram, paper_tools
 

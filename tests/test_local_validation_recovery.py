@@ -9,7 +9,7 @@ from scientisttwo.backends import BackendError
 from scientisttwo.live.output_contracts import AgentOutputError
 from scientisttwo.live.runtime import LiveBudgetExhausted
 from scientisttwo.models import Record
-from scientisttwo.research import controller_resume, live_pilot, output_recovery
+from scientisttwo.research import codex_retry, controller_resume, live_pilot, output_recovery
 from scientisttwo.research.audit import _agent
 from scientisttwo.research.contracts import ReviewerTasks
 from scientisttwo.store import IntegrityError, canonical
@@ -68,6 +68,49 @@ def test_paid_domain_failure_uses_only_existing_correction_slot(campaign):
     assert controller_resume.settled(c.store, allow_timeout_retries=False)
     assert run(c).answer == "paid-once" and len(c.cli.calls) == 2
     assert c.budget.summary() == [first, second]
+
+
+@pytest.mark.parametrize("variant", [0, 1])
+def test_verified_startup_advisory_allows_only_strict_text_validation_correction(campaign, variant):
+    c = campaign
+    stderr = codex_retry._STARTUP_WARNINGS[variant]
+    setup(c, stderr=stderr)
+    c.cli.options = {"stderr_bytes": len(stderr.encode())}
+    assert run(c).answer == "paid-once" and len(c.cli.calls) == 2
+    assert [row["status"] for row in c.budget.summary()] == ["failed", "success"]
+    live_pilot.paper_dispatches(c.store, c.config, completed=True)
+
+
+@pytest.mark.parametrize("bad", [
+    "media", "extra", "invalid_phase", "denial", "tool", "mixed", "missing", "modified", "usage", "unbilled",
+])
+def test_verified_startup_advisory_cannot_bypass_metadata_validation(campaign, bad):
+    from scientisttwo.process import ProcessResult
+
+    c = campaign
+    stderr = codex_retry._STARTUP_WARNINGS[1]
+    setup(c, stderr=stderr)
+    events = c.cli.events
+    if bad == "extra":
+        events.insert(1, {"type": "turn.started"})
+    elif bad == "invalid_phase":
+        events[2]["item"]["phase"] = "commentary"
+    elif bad == "denial":
+        events[2]["item"]["refusal"] = "denied"
+    elif bad == "tool":
+        events[2]["item"]["type"] = "mcp_tool_call"
+    elif bad == "mixed":
+        stderr += "permission denied"
+    elif bad == "missing":
+        events.pop()
+    elif bad == "modified":
+        stderr = stderr.rstrip()
+    elif bad in {"usage", "unbilled"}:
+        events[-1] = {"type": "turn.completed", "usage": (
+            {"input_tokens": 0, "output_tokens": 0} if bad == "unbilled" else {}
+        )}
+    raw = ProcessResult(0, "\n".join(map(json.dumps, events)), stderr, .1, stderr_bytes=len(stderr.encode()))
+    assert not output_recovery.safe_metadata(raw, pure_text=bad != "media")
 
 
 def test_metric_validation_sends_a_fixed_hint_without_echoing_the_rejected_plan(campaign):

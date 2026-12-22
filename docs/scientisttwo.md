@@ -114,9 +114,21 @@ that meets these checks. This includes individual figure critiques running
 concurrently. Only the affected request repeats. Tool, experiment and diagram
 generation roles cannot use this exception.
 
+Codex exec 0.177.4 can print a startup advisory mentioning
+`approval_policy`. The relay recognizes the exact four lines, optionally
+preceded by its standard stdin notice. Additional stderr disqualifies this
+exception. An accounted response-only turn still needs recognized transport
+notices, a single final message, a matching output file and a valid wire
+response. The same advisory can appear on a successful text-only turn with
+the exact four-event sequence required for validation recovery. Neither case
+changes permissions, timeout policy or the shared retry limit.
+
 A failed event with an accounted completion records event counts, the
 message digest and whether a discarded response file matches it. The relay
 records a fixed reason in `transient_blocked` when it rejects a retry.
+Optional `transport_notice_counts` distinguish exact transport notices from
+unrecognized messages and extra metadata. `stderr_filter_matches` names the
+rules triggered by stderr. Rule matches alone do not prove a denial.
 The controller discards the failed answer in every case.
 
 Attempts use `model/<request>/0` through `model/<request>/3` in

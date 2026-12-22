@@ -14,7 +14,7 @@ from scientisttwo.integrations.paperorchestra.plotting import Plotting
 from scientisttwo.integrations.paperorchestra.runtime import RuntimeConfig, _Runtime, bundled_upstream_root
 from scientisttwo.live.runtime import Budget, LiveBudgetExhausted
 from scientisttwo.process import ProcessResult
-from scientisttwo.research import live_pilot
+from scientisttwo.research import codex_retry, live_pilot
 from scientisttwo.research.controller import ResearchController
 from scientisttwo.store import IntegrityError, Store, canonical
 
@@ -45,8 +45,8 @@ def paired(tmp_path, monkeypatch):
         elif config.max_calls > 1:
             assert right.wait(5)
         completed = {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": int(which)}}
-        if faults == ["completed_error"] and which == invocations[1]:
-            faults.pop()
+        if faults in (["completed_error"], ["reconnect"]) and which == invocations[1]:
+            fault = faults.pop()
             discarded = json.dumps({"output": "discard this caption"})
             Path(argv[argv.index("--output-last-message") + 1]).write_text(discarded)
             events = [
@@ -55,8 +55,13 @@ def paired(tmp_path, monkeypatch):
                 {"type": "item.completed", "item": {"type": "agent_message", "text": discarded}},
                 completed,
             ]
+            if fault == "reconnect":
+                events[2:3] = [{"type": "error", "message": f"Reconnecting... {i}/5"} for i in (1, 2)]
+                stderr = codex_retry._STARTUP_WARNINGS[1]
+                return ProcessResult(0, "\n".join(map(json.dumps, events)), stderr, .05,
+                                     stderr_bytes=len(stderr.encode()))
             return ProcessResult(0, "\n".join(map(json.dumps, events)), "logging started", 0.05)
-        if which == "2" and faults and faults != ["completed_error"]:
+        if which == "2" and faults and faults not in (["completed_error"], ["reconnect"]):
             failure = faults.pop()
             if failure == "unknown":
                 return ProcessResult(1, "", "", 0.05)
@@ -173,9 +178,10 @@ def test_unknown_completion_keeps_successful_sibling_and_blocks_resume(paired):
     assert len(p.calls) == 2
 
 
-def test_accounted_response_error_retries_only_the_affected_figure_with_unchanged_media(paired):
+@pytest.mark.parametrize("fault", ["completed_error", "reconnect"])
+def test_accounted_response_error_retries_only_the_affected_figure_with_unchanged_media(paired, fault):
     p = paired
-    p.faults.append("completed_error")
+    p.faults.append(fault)
     expected = [("caption-1", 1), ("caption-2", 2)]
     assert p.run() == expected
     assert len(p.calls) == 3 and p.calls[0] != p.calls[1] == p.calls[2]
@@ -185,6 +191,11 @@ def test_accounted_response_error_retries_only_the_affected_figure_with_unchange
     folder = p.store.root / "model-ledger/claims" / identifier
     dispatch = json.loads((folder / "dispatch.json").read_bytes())
     assert len(dispatch["concurrent_figures"]) == 1 and len(dispatch["media"]) == 1
-    assert dispatch["cli_diagnostics"]["paper_transient"]["kind"] == "completed_response_error"
+    marker = dispatch["cli_diagnostics"]["paper_transient"]
+    if fault == "reconnect":
+        assert marker["kind"] == "completed_cli_error" and marker["notice_count"] == 2
+        assert marker["startup_warning"] == "approval_policy_advisory"
+    else:
+        assert marker["kind"] == "completed_response_error"
     live_pilot.paper_dispatches(p.store, p.config, completed=True)
     assert p.run() == expected and len(p.calls) == 3

@@ -456,6 +456,95 @@ def test_completed_reconnect_never_reuses_a_discarded_answer(campaign, stderr):
                                {"role": "verify_limitations", "inputs": {}})
 
 
+def test_exact_approval_advisory_is_pinned_to_the_two_offline_cli_forms():
+    # Both byte streams were independently reproduced with Codex exec 0.177.4.
+    assert [digest(text.encode()) for text in codex_retry._STARTUP_WARNINGS] == [
+        "18bb64a8388f492c4638fe8f387229b501668a762abf30c28b986e0ce4d569de",
+        "fb55543e4f8332fbf0d7b1ac16468080b0add5a7e0950d4f3e793d6d769dd754",
+    ]
+    for text in codex_retry._STARTUP_WARNINGS:
+        assert codex_retry.known_startup_warning(text)
+        assert not codex_retry.known_startup_warning(text.rstrip())
+        assert not codex_retry.known_startup_warning(text + "permission denied")
+
+
+@pytest.mark.parametrize("variant", [0, 1])
+def test_exact_startup_advisory_two_reconnects_and_billed_matching_file(campaign, variant):
+    c = campaign
+    c.config.token_stop_threshold = 200_000
+    stderr = codex_retry._STARTUP_WARNINGS[variant]
+    response_turn(c, stderr)
+    c.cli.options = {"stderr_bytes": len(stderr.encode())}
+    c.cli.events.insert(3, {"type": "error", "message": "Reconnecting... 2/5"})
+    c.cli.events[-1] = {"type": "turn.completed", "usage": {"input_tokens": 147700, "output_tokens": 56}}
+    kwargs = {"role": "paperorchestra_model", "inputs": {"upstream_role": "figure_critic", "prompt": "review"}}
+    assert c.run(**kwargs).answer == "paid-once"
+    assert c.run(**kwargs).answer == "paid-once" and len(c.cli.calls) == 2
+    first, last = c.budget.summary()
+    assert c.cli.calls[0] == c.cli.calls[1] and [first["tokens"], last["tokens"]] == [147756, 12]
+    folder = c.store.root / "model-ledger/claims" / c.store.json(first["result_ref"])["dispatch_id"]
+    dispatch = json.loads((folder / "dispatch.json").read_bytes())
+    response = json.loads((folder / "response.json").read_bytes())
+    info = dispatch["cli_diagnostics"]
+    assert info["paper_transient"]["startup_warning"] == "approval_policy_advisory"
+    assert info["paper_transient"]["notice_count"] == 2
+    assert response["response"] is None and info["discarded_response"]["matches_message"]
+    assert "Reconnecting" not in json.dumps([dispatch, response])
+    live_pilot.paper_dispatches(c.store, c.config, completed=True)
+    if variant:
+        del info["paper_transient"]["startup_warning"]
+    else:
+        info["original_process"]["stderr_bytes"] -= 1
+    with pytest.raises(IntegrityError, match="startup advisory"):
+        codex_retry._retryable(dispatch, response["process"], kwargs)
+
+
+@pytest.mark.parametrize("bad", [
+    "modified", "HTTP 429", "login required", "refusal", "access denied", "quota", "permission",
+    "authorization failed", "policy violation", "extra", "other_notice", "metadata", "mixed",
+    "missing", "commentary", "tools", "bad_schema", "bad_length", "zero_tokens",
+])
+def test_approval_advisory_does_not_hide_denials_or_relax_notice_requirements(campaign, bad):
+    c = campaign
+    stderr = codex_retry._STARTUP_WARNINGS[1]
+    secret = "omit-this-event-text"
+    response_turn(c, stderr)
+    c.cli.events.insert(3, {"type": "error", "message": "Reconnecting... 2/5"})
+    if bad == "modified":
+        c.cli.stderr = stderr.replace("WARNING", "Warning")
+    elif bad == "other_notice":
+        c.cli.events[3]["message"] += " " + secret
+    elif bad == "metadata":
+        c.cli.events[3]["code"] = secret
+    elif bad == "mixed":
+        c.cli.events[3]["message"] += " refusal"
+    elif bad == "missing":
+        c.cli.failed_output = None
+    elif bad == "commentary":
+        c.cli.events[4]["item"]["phase"] = "commentary"
+    elif bad == "bad_schema":
+        c.cli.failed_output = c.cli.events[4]["item"]["text"] = '{"wrong":42}'
+    elif bad == "zero_tokens":
+        c.cli.events[-1] = {"type": "turn.completed", "usage": {"input_tokens": 0, "output_tokens": 0}}
+    elif bad not in {"tools", "bad_length"}:
+        c.cli.stderr += bad + " " + secret
+    c.cli.options = {"stderr_bytes": len(c.cli.stderr.encode()) - int(bad == "bad_length")}
+    with pytest.raises(BackendError):
+        c.run(role="paper_alignment" if bad == "tools" else "verify_limitations")
+    assert len(c.cli.calls) == 1
+    folder, = (c.store.root / "model-ledger/claims").iterdir()
+    text = (folder / "dispatch.json").read_text()
+    assert secret not in text + (folder / "response.json").read_text()
+    info = json.loads(text)["cli_diagnostics"]
+    assert "paper_transient" not in info
+    if bad in {"other_notice", "metadata"}:
+        assert info["stderr_filter_matches"] == ["approval_policy_advisory"]
+        counts = info["transport_notice_counts"]
+        assert counts["recognized"] == counts["unexpected_metadata" if bad == "metadata" else "unrecognized"] == 1
+    if bad == "HTTP 429":
+        assert info["stderr_filter_matches"] == ["policy", "status"]
+
+
 @pytest.mark.parametrize("stderr,reason", [
     ("login required", "stderr_denial"), ("logging started HTTP 429", "stderr_denial"),
     ("Access rejected", "stderr_denial"), ("logging in", "stderr_denial"), ("logging started, refused", "stderr_denial"),
@@ -565,6 +654,20 @@ def test_single_completed_response_error_needs_unambiguous_evidence(campaign, pr
     assert len(c.cli.calls) == 1
     row, = c.budget.summary()
     assert row["tokens"] == 12 and not c.store.json(row["result_ref"])["retryable"]
+
+
+def test_approval_advisory_reconnects_keep_one_shared_retry_cap(campaign):
+    c = campaign
+    stderr = codex_retry._STARTUP_WARNINGS[1]
+    response_turn(c, stderr)
+    c.cli.options = {"stderr_bytes": len(stderr.encode())}
+    c.cli.events.insert(3, {"type": "error", "message": "Reconnecting... 2/5"})
+    c.cli.failures = 10
+    for _ in range(2):
+        with pytest.raises(BackendError, match="retry limit"):
+            c.run()
+    assert len(c.cli.calls) == 4 and len(set(c.cli.calls)) == 1
+    assert [row["tokens"] for row in c.budget.summary()] == [12] * 4
 
 
 def test_completed_response_error_cannot_reset_the_attempt_limit(campaign):
