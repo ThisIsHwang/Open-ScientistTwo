@@ -227,3 +227,16 @@ edits, executes the entire program and submits the result to the same
 critic. Invalid edits consume a program attempt. Only approved results
 can support revisions. The four-program limit, evidence rules, model
 budget and deadline remain unchanged.
+
+### Fit an overlength revision
+
+If the last full edit compiles but exceeds the specified page count,
+the editor can propose one ranked set of independent prose condensations.
+The controller filters them by original line, length, numeric literals,
+math, commands and citations. It tests cumulative batches of six changes
+(up to eight builds) with the original compiler, page requirement and
+review checks. The first passing build is retained. The remaining choices
+are never scored. The proposal, selected lines and document hashes are
+recorded. No passing build means no further review. This pass consumes the
+same model and time budgets. Mechanical checks cannot establish semantic
+equivalence. Authors should verify the wording of the condensed passages.

@@ -7,6 +7,7 @@ from pydantic import Field
 from ..models import Record
 from ..store import IntegrityError, canonical, digest
 from .dispatch import DiscardedProgram
+from .fit import fit, overflow
 from .ledger import publish
 from .project import public_text
 
@@ -262,6 +263,13 @@ def revise(ledger, inputs, worker, folder, key, tex, review, meta, evidence, lim
         if error_path.exists():
             raise IntegrityError("Accepted edit conflicts with an earlier rejection")
         return candidate, pdf
+    if cfg.pages and overflow(feedback["problem"], cfg.pages):
+        # Recover the last complete draft from the immutable edit receipt.
+        # All previous scientific decisions and the page gate stay in force.
+        draft = apply_edits(tex, revision, evidence)
+        cfg.job(draft)
+        return fit(ledger, worker, folder, key, draft, tex, cfg, feedback["problem"], evidence,
+                   compile_once, visible)
     raise RuntimeError("Manuscript corrections exhausted. No new review dispatched.")
 
 
