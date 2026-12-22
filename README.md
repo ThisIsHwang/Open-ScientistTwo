@@ -7,6 +7,13 @@ and command are `scientisttwo`. This project is unaffiliated with the paper
 authors. Cite this repository revision for the implementation and the paper
 for the method.
 
+## Start from an existing paper
+
+Use [manuscript revision](docs/existing-paper.md) for a TeX manuscript and
+a shareable reproduction package. The optional `scientisttwo revision until-accept`
+command runs ScholarPeer, budgeted supplementary experiments, evidence checks,
+manuscript editing and re-review. Its stopping score is internal.
+
 ## Run a study
 
 [Prepare the task, source paper and PDF worker](docs/scientisttwo.md#prepare-a-run)

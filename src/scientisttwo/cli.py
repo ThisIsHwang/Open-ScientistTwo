@@ -23,6 +23,7 @@ from .benchmarks.cli import app as benchmark_app
 from .live.cli import app as live_app
 from .research.cli import app as workflow_app
 from .research.scholarpeer.cli import app as scholarpeer_app
+from .revision.cli import app as revision_app
 from .research.stanford.cli import app as stanford_app
 from .integrations.paperorchestra.cli import app as paperorchestra_app
 from .studies.cli import app as study_app
@@ -37,6 +38,7 @@ app.add_typer(benchmark_app, name="benchmark")
 app.add_typer(live_app, name="live")
 app.add_typer(workflow_app, name="workflow")
 app.add_typer(scholarpeer_app, name="scholarpeer")
+app.add_typer(revision_app, name="revision")
 app.add_typer(stanford_app, name="stanford")
 app.add_typer(paperorchestra_app, name="paperorchestra")
 app.add_typer(study_app, name="study")

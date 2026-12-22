@@ -1,0 +1,196 @@
+"""Review-led supplementary experiments and evidence-bound manuscript edits."""
+from difflib import SequenceMatcher
+import re
+
+from pydantic import Field
+
+from ..models import Record
+from ..store import canonical, digest
+from .ledger import publish
+from .project import public_text
+
+
+class Task(Record):
+    question: str = Field(min_length=1)
+    design: str = Field(min_length=1)
+    files: list[str] = Field(max_length=18)
+
+
+class Plan(Record):
+    tasks: list[Task] = Field(min_length=1, max_length=3)
+    limitations: str
+
+
+class Program(Record):
+    code: str = Field(min_length=20, max_length=60000)
+    rationale: str
+    additional_files: list[str] = Field(max_length=8)
+
+
+class Judgment(Record):
+    valid: bool
+    explanation: str
+
+
+class Edit(Record):
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    replacement: str
+
+
+class Revision(Record):
+    edits: list[Edit] = Field(min_length=1, max_length=70)
+    evidence_used: list[str] = Field(min_length=1)
+    response_to_review: str
+
+
+def visible(tex):
+    return re.sub(r"\s+", "", re.sub(r"(?m)(?<!\\)%.*$", "", tex))
+
+
+def apply_edits(tex, revision, evidence):
+    lines = tex.splitlines()
+    ids = {result["id"] for result in evidence if result["valid"]}
+    if not ids or set(revision.evidence_used) != ids:
+        raise ValueError("Account for every validated experiment by its exact ID")
+    prev = len(lines) + 1
+    for edit in sorted(revision.edits, key=lambda e: -e.start_line):
+        if not edit.start_line <= edit.end_line < prev:
+            raise ValueError("Overlapping or invalid original line ranges")
+        prev = edit.start_line
+        lines[prev - 1:edit.end_line] = edit.replacement.splitlines()
+    amended = public_text("\n".join(lines) + "\n")
+    if amended.split(r"\begin{document}")[0].split(r"\title{")[0] != (
+            tex.split(r"\begin{document}")[0].split(r"\title{")[0]):
+        raise ValueError("Do not change the original document class or layout commands")
+    if re.findall(r"(?m)^\\(?:title|englishtitle)\{.*", amended) != re.findall(
+            r"(?m)^\\(?:title|englishtitle)\{.*", tex):
+        raise ValueError("Keep title lines unchanged")
+    if re.search(r"\\(?:write18|openout|input|include|catcode|special|newwrite|readline)\b",
+                 "\n".join(edit.replacement for edit in revision.edits)):
+        raise ValueError("Unsafe or external TeX directive in edits")
+    a, b = (visible(t.split(r"\begin{document}")[-1].split(r"\end{document}")[0]) for t in (tex, amended))
+    # Ignore cosmetic changes and comments. Require new body content, not just a new hash.
+    matcher = SequenceMatcher(None, a, b, autojunk=True)
+    added = sum(j2 - j1 for op, _, _, j1, j2 in matcher.get_opcodes() if op != "equal")
+    if a == b or added < 40:
+        raise ValueError("The paper body must change substantively")
+    return amended
+
+
+def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, history):
+    ask = ledger.ask
+    common = dict(manuscript=tex, review=review, meta_review=meta,
+                  author_requirements=inputs.config.author_guidelines,
+                  available_materials=inputs.catalog, previous_experiments=history,
+                  all_paths=sorted(inputs.files))
+    plan = ask(key + "/plan", "rebuttal_planner", dict(
+        **common, instruction=(
+            "Design one to three new, decisive, feasible offline supplementary experiments addressing "
+            "the most consequential review requests. Plan negative controls and computational cross-checks. "
+            "Account for unanswerable questions in limitations. Do not repeat prior analyses or manufacture "
+            "unavailable data. Request exact file paths for each coder in priority order (up to 120000 "
+            "characters total per task). Prefer executable sources, input definitions and README files. "
+            "The coder can inspect more files through an explicit request. Only Python and the supplied "
+            "frozen materials are available.")), Plan)
+    publish(folder / "plan.json", canonical(plan))
+    results = []
+    for index, task in enumerate(plan.tasks, 1):
+        identifier = f"{key}/task-{index}"
+        files = list(task.files)
+        failure = {}
+        for attempt in range(4):
+            name = f"{identifier}/attempt-{attempt}"
+            source = ask(name + "/code", "rebuttal_coder", dict(
+                **common, task=task.model_dump(), files=inputs.excerpts(files), previous=failure,
+                instruction=(
+                    "Write a complete standalone Python experiment as code. It runs in an isolated offline "
+                    "container, python -I -B -, cwd /work (writable), materials read-only at /src. Add module "
+                    "directories explicitly to sys.path. Use absolute paths. Avoid __file__ for the stdin program. "
+                    "Do not run the experiment yourself. Use CPU, bounded memory (<2 GiB), fixed seeds, genuine "
+                    "data and explicit assertions. Respect data splits and labels. Avoid hard-coded outcomes. "
+                    "Check the implementation, comparisons and denominators. Print ONLY one JSON object "
+                    "with nonempty results and checks plus limitations, units, sample sizes and uncertainty "
+                    "where applicable. Maximum 40000 characters, no NaN or infinity. Avoid extraneous stdout. "
+                    "Never read credentials, use the network or write to /src. If essential file contents are "
+                    "missing, request exact additional_files instead of guessing and return a descriptive Python "
+                    "comment in code. Otherwise additional_files must be []. On failure repair the complete code. "
+                    f"Time limit {inputs.config.experiment_seconds} seconds. Attempt {attempt + 1} of 4."
+                )), Program)
+            if source.additional_files:
+                files = source.additional_files + files
+                failure = dict(reason="Requested sources now supplied where available. Return runnable code.")
+                continue
+            code = public_text(source.code)
+            stem = folder / f"task-{index}-attempt-{attempt}"
+            publish(stem.with_suffix(".py"), code.encode())
+            result = ledger.experiment(name, worker, code, task.model_dump())
+            publish(stem.with_suffix(".json"), canonical(result))
+            failure = dict(code=code, execution=result)
+            if result["source"] != digest(code.encode()):
+                raise ValueError("Execution source changed")
+            if result["ok"]:
+                verdict = ask(name + "/check", "experiment_critic", dict(
+                    instruction="Check that the code and actual output address the planned question using the "
+                    "supplied sources. Reject leakage, fabricated comparisons, implementation mistakes or "
+                    "unjustified inferences. Negative or inconclusive results are valid. Request repairs only "
+                    "for substantive defects. Explain the evidentiary limits.",
+                    task=task.model_dump(), files=inputs.excerpts(files), **failure), Judgment)
+                publish(folder / f"{stem.name}-check.json", canonical(verdict))
+                failure["critique"] = verdict.explanation
+                if verdict.valid:
+                    results.append(dict(id=identifier, valid=True, question=task.question, method=source.rationale,
+                                        source=result["source"], measured=result["output"],
+                                        interpretation_limits=verdict.explanation))
+                    break
+        else:
+            results.append(dict(id=identifier, valid=False, question=task.question,
+                                reason=failure.get("critique", "No verified execution within retry allowance")))
+    publish(folder / "evidence.json", canonical(results))
+    if not any(item["valid"] for item in results):
+        raise RuntimeError("No successful supplementary experiment. Review loop stopped.")
+    return results, plan.limitations
+
+
+def revise(ledger, inputs, worker, folder, key, tex, review, meta, evidence, limits):
+    feedback = {}
+    cfg = inputs.config
+    for attempt in range(4):
+        revision = ledger.ask(f"{key}/write/{attempt}", "draft_enhancer", dict(
+            instruction=(
+                "Revise this manuscript for readers and respond to the reviews using only the supplied "
+                "evidence. Return precise edits against the ORIGINAL numbered lines, inclusive, 1-based, "
+                "non-overlapping. Use complete replacement lines without the number prefixes. Preserve the "
+                "title, language, template, layout and review anonymity. Respect page limits by replacing "
+                "weaker material. Include each validated experiment with its exact ID in evidence_used and "
+                "report its relevant measured findings and limitations in the body. Never add internal IDs, "
+                "feedback, scores or reviewer-facing instructions to the paper. Never invent evidence or "
+                "citations. Keep negative findings and unresolved limitations. Address prior edit or TeX "
+                "errors by returning the complete corrected set of edits against the original."
+            ), guidelines=cfg.author_guidelines, pages=cfg.pages, review=review, meta_review=meta,
+            evidence=evidence, unavailable=limits, previous_attempt=feedback,
+            manuscript="\n".join(f"{i} | {line}" for i, line in enumerate(tex.splitlines(), 1))), Revision)
+        publish(folder / f"edits-{attempt}.json", canonical(revision))
+        try:
+            candidate = apply_edits(tex, revision, evidence)
+            cfg.job(candidate)
+            if ledger.store.get("reviewed/" + digest(visible(candidate).encode())):
+                raise ValueError("A previous submission cannot be resubmitted")
+            pdf = compile_once(ledger, worker, candidate)
+        except ValueError as exc:
+            feedback = dict(edits=revision.model_dump(), problem=str(exc)[:2800])
+            publish(folder / f"edit-error-{attempt}.json", canonical(feedback))
+            continue
+        return candidate, pdf
+    raise RuntimeError("Manuscript corrections exhausted. No new review dispatched.")
+
+
+def compile_once(ledger, worker, tex):
+    key = "compiled/" + digest(tex.encode())
+    ref = ledger.store.get(key)
+    if ref:
+        return ledger.store.read(ref)
+    ledger.status("compiling", source=digest(tex.encode()))
+    pdf = worker.compile(tex, min(180, ledger.budget.remaining()))
+    ledger.store.set(key, ledger.store.put(pdf, "pdf", "compiled-manuscript"))
+    return pdf
