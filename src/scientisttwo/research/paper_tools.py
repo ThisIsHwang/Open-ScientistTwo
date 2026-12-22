@@ -6,9 +6,12 @@ in a virtual tree, never filesystem paths. No task imports, evaluator or shell.
 
 from collections import defaultdict
 from difflib import unified_diff
+import fcntl
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 import time
 
@@ -299,6 +302,53 @@ def _apply_edits(inputs, original, patch, plan):
     return result
 
 
+# Private, call-local diagnostics. Only one-byte enum indices cross from the
+# isolated server to the relay. The model's error text is never an input.
+_READ_LOG = ".read-errors"
+_READ_LIMIT = 32
+_READ_REASONS = ("invalid_arguments", "invalid_offset", "missing_path", "invalid_path", "file_unavailable", "other")
+
+
+def _read_failure(args, error):
+    if not isinstance(args, dict):
+        return "invalid_arguments"
+    offset = args.get("offset", 0)
+    if type(offset) is not int or offset < 0:
+        return "invalid_offset"
+    if "path" not in args:
+        return "missing_path"
+    if not isinstance(args["path"], str):
+        return "invalid_path"
+    return "file_unavailable" if isinstance(error, KeyError) else "other"
+
+
+def read_failure_reasons(directory, *, record=None):
+    """Best effort only. The server appends a code, the relay reads fixed labels."""
+    flags = os.O_RDONLY if record is None else os.O_RDWR | os.O_APPEND | os.O_CREAT
+    try:
+        fd = os.open(directory / _READ_LOG, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            # A restarted server must share the same bound without waiting on a lock.
+            if record is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_size > _READ_LIMIT):
+                return []
+            data = os.read(fd, _READ_LIMIT + 1)
+            if len(data) != info.st_size or any(code >= len(_READ_REASONS) for code in data):
+                return []
+            if record is None:
+                return [_READ_REASONS[code] for code in data]
+            if info.st_size < _READ_LIMIT:
+                os.write(fd, bytes([_READ_REASONS.index(record)]))
+            return []
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return []
+
+
 class Workspace:
     def __init__(self, directory):
         self.directory = directory
@@ -465,6 +515,8 @@ class Workspace:
             SyntaxError,
         ) as exc:
             text, error = str(exc)[:500], True
+            if not self.execution and isinstance(params, dict) and params.get("name") == "read_file":
+                read_failure_reasons(self.directory, record=_read_failure(params.get("arguments", {}), exc))
         return {"content": [{"type": "text", "text": text}], "isError": error}
 
 

@@ -246,6 +246,14 @@ controller checks tool events, the digest and the role's output contract.
 An unchanged repeat requires the exact parent snapshot, command and accepted
 fresh seeds. Missing tool evidence or a mismatched parent blocks the handoff.
 
+When the workspace rejects a `read_file` request, the local relay can record
+up to 32 reason labels in `dispatch.json` under
+`cli_diagnostics.workspace_read_failures`. These describe exceptions observed
+by the workspace in order, without arguments, paths, file contents or error text.
+A CLI failure outside the workspace may have no label. An offset past the end
+of a file is a successful empty read. The optional labels do not affect
+inspection, staging, acceptance, retries or replay.
+
 The approved coding output leads to an execution turn. The agent calls
 `run_experiment` without arguments. This turn has its own model-call cost.
 The trusted executor runs the approved candidate on the specified subset or

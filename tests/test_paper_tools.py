@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -109,6 +110,9 @@ def test_real_mcp_server_and_local_dispatch(tmp_path, role):
         inputs["idea"] = {"hypothesis": "A unit offset reduces error"}
         artifact["revised_hypothesis"] = "Doubling the offset reduces error further"
 
+    secret = "private-absent-name"
+    bad_reads = [{"path": secret}, {"path": "train.py", "offset": -2}, {}, {"path": []}] if role == "implement" else []
+
     def executor(argv, timeout, *, stdin, max_output_bytes):
         assert 'model_reasoning_effort="max"' in argv
         assert argv[argv.index("--sandbox") + 1] == "read-only"
@@ -131,6 +135,7 @@ def test_real_mcp_server_and_local_dispatch(tmp_path, role):
             ("stage_artifact", artifact),
             ("show_diff", {"path": "train.py"}),
         ]
+        calls += [("tools/call", {"name": "read_file", "arguments": args}) for args in bad_reads]
         calls += [("tools/call", {"name": name, "arguments": args}) for name, args in work]
         data = "".join(
             json.dumps({"id": index, "jsonrpc": "2.0", "method": method, "params": params}) + "\n"
@@ -149,7 +154,9 @@ def test_real_mcp_server_and_local_dispatch(tmp_path, role):
         assert results[1]["tools"][3]["inputSchema"] == structured_schema(
             schema.model_json_schema()
         )
-        values = [json.loads(r["content"][0]["text"]) for r in results[2:]]
+        failed = results[2:2 + len(bad_reads)]
+        assert all(r["isError"] for r in failed)
+        values = [json.loads(r["content"][0]["text"]) for r in results[2 + len(bad_reads):]]
         assert values[0]["text"] == "x = 1\n" and values[1]["python_parsed"] == ["train.py"]
         assert "+x = 2" in values[2]
         proof = {"artifact_sha256": values[1]["artifact_sha256"]}
@@ -169,6 +176,14 @@ def test_real_mcp_server_and_local_dispatch(tmp_path, role):
             }
             for name, _ in work
             if not (name == "read_file" and fault == "bypass")
+        ]
+        # Neither the CLI-reported cause nor the tool result is diagnostic evidence.
+        events[:0] = [
+            {"type": "item.completed", "item": {
+                "type": "mcp_tool_call", "server": tools.SERVER, "tool": "read_file", "status": "failed",
+                "error": "invalid_offset " + secret, "result": reply,
+            }}
+            for reply in (failed or [{"forged": secret}])
         ]
         events.insert(
             0, {"type": "item.completed", "item": {"type": "error", "message": "omitted"}}
@@ -212,6 +227,19 @@ def test_real_mcp_server_and_local_dispatch(tmp_path, role):
         "stage_artifact",
         "show_diff",
     ]
+    reasons = records[1]["cli_diagnostics"].get("workspace_read_failures")
+    assert secret not in json.dumps(records)
+    if bad_reads:
+        assert reasons == ["file_unavailable", "invalid_offset", "missing_path", "invalid_path"]
+        assert "workspace_read_failures" not in json.dumps([records[0], records[2], backend.events])
+        legacy = deepcopy(records)
+        del legacy[1]["cli_diagnostics"]["workspace_read_failures"]
+        assert _validated_dispatches([legacy], direct.policy, paper_harness=True)["tokens"] == 34
+        before = (folder / "dispatch.json").read_bytes()
+        assert direct.service.serve(records[0]["request"]) == records[2]
+        assert (folder / "dispatch.json").read_bytes() == before
+    else:
+        assert reasons is None
     assert _validated_dispatches([records], direct.policy, paper_harness=True)["tokens"] == 34
     store = Store(tmp_path)
     try:
@@ -377,6 +405,58 @@ def test_full_set_mcp_stages_plan_hypothesis_and_edits_together(tmp_path):
     assert workspace.stage(artifact)["changed"] == ["train.py"]
     assert "+x = 2" in workspace.call("show_diff", {"path": "train.py"})
     assert json.loads((tmp_path / "staged.json").read_bytes()) == artifact
+
+
+def test_enhancer_read_diagnostics_preserve_errors_and_inspection_rules(tmp_path):
+    inputs = {"upstream_role": "content_refinement", "paper_draft_enhancement": True,
+              "prompt": "--- CURRENT LATEX SOURCE ---\nTitle A\n\nINSTRUCTION: edit"}
+    (tmp_path / "workspace.json").write_bytes(tools.encode({"inputs": inputs, "schema": {"properties": {"output": {}}}}))
+    workspace = tools.Workspace(tmp_path)
+
+    def read(args):
+        return workspace.handle("tools/call", {"name": "read_file", "arguments": args})
+
+    assert read({"path": "@revision", "offset": None}) == {
+        "content": [{"type": "text", "text": "Expected a nonnegative offset"}], "isError": True,
+    }
+    assert read({"path": "@revision", "offset": True})["isError"]
+    assert read(None)["isError"]
+    assert read({"path": tools._READ_LOG})["isError"]
+    assert not read({"path": "@revision", "offset": 1000000})["isError"]
+    assert not workspace.inspected and tools._READ_LOG not in workspace.call("list_files", {})
+    with pytest.raises(ValueError, match="Inspect"):
+        workspace.stage({"output": "Title B"})
+    assert tools.read_failure_reasons(tmp_path) == [
+        "invalid_offset", "invalid_offset", "invalid_arguments", "file_unavailable",
+    ]
+    for _ in range(64):
+        assert read({"path": "unavailable"})["isError"]
+    assert len(tools.read_failure_reasons(tmp_path)) == (tmp_path / tools._READ_LOG).stat().st_size == 32
+    assert not read({"path": "@revision"})["isError"] and workspace.inspected
+    assert workspace.stage({"output": "Title B"})["changed"] == ["@revision"]
+
+
+@pytest.mark.parametrize("fault", ["symlink", "hardlink", "fifo", "public", "invalid", "oversized"])
+def test_invalid_read_diagnostics_are_optional_and_never_follow_links(tmp_path, fault):
+    path, target = tmp_path / tools._READ_LOG, tmp_path / "private"
+    target.write_bytes(b"\x00")
+    target.chmod(0o600)
+    if fault == "symlink":
+        path.symlink_to(target)
+    elif fault == "hardlink":
+        path.hardlink_to(target)
+    elif fault == "fifo":
+        os.mkfifo(path, 0o600)
+    else:
+        path.write_bytes({"public": b"\x00", "invalid": b"\x01\xff", "oversized": b"\x00" * 33}[fault])
+        path.chmod(0o644 if fault == "public" else 0o600)
+    assert tools.read_failure_reasons(tmp_path) == []
+    original_size = path.lstat().st_size
+    (tmp_path / "workspace.json").write_bytes(tools.encode({"inputs": {}, "schema": {}}))
+    workspace = tools.Workspace(tmp_path)
+    assert workspace.handle("tools/call", {"name": "read_file", "arguments": {}})["isError"]
+    assert not workspace.inspected and target.read_bytes() == b"\x00"
+    assert path.lstat().st_size == original_size and tools.read_failure_reasons(tmp_path) == []
 
 
 @pytest.mark.parametrize("phase", ["content_refinement", "format_revision"])
