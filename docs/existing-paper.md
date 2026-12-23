@@ -351,7 +351,10 @@ original campaign limits.
   bibliography keys, looks up titles through OpenAlex and Semantic Scholar
   under the publication cutoff and supplies retrieved metadata to a reviewer.
   Use standard BibTeX titles or inline bibliography entries with the title
-  in the first `\newblock`. Unresolved keys prevent a pass.
+  in the first `\newblock`. When a subtitle separator or length limit
+  prevents a literal title search, the lookup uses bounded title keywords.
+  The retrieved title must still match the entire normalized bibliography
+  title. Unsafe queries stay unresolved. Unresolved keys prevent a pass.
 * **Method-code alignment.** A coding reviewer compares the submitted TeX
   with executed source and results. The writer can make one corrective
   pass using the reports. A compiled correction receives a fresh citation

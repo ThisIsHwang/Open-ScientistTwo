@@ -7,7 +7,7 @@ from ..live.output_contracts import AgentOutputError
 from ..research.literature import LiteratureConfig, retrieve_literature
 from ..research.live_pilot_cli import locked_store
 from ..research.paper import PAPER_PROMPTS, ReferenceFinding, finding_cleared
-from ..research.scholarpeer.search import normalize
+from ..research.scholarpeer.search import _terms, normalize
 from ..store import IntegrityError
 from .ledger import guarded_transport
 from .project import public_text
@@ -50,12 +50,36 @@ def bibliography(inputs, tex):
     return {k: entries.get(k, []) for k in sorted(citation_keys(tex, entries))}
 
 
+def _title_query(title):
+    """Keep valid cache keys. Only derive alternate terms from safe public titles."""
+    if not normalize(title) or len(title) > 1000:
+        return None
+    try:
+        _terms(title)
+        return title
+    except ValueError:
+        # Never turn a rejected address, path, URL or opaque identifier into public terms.
+        if (any(ch in title for ch in ("/", "@", "\\", "\n", "\r"))
+                or re.search(r"(?i)\b(?:mailto|file|data|https?|ftp|before|after|site):", title)):
+            return None
+    words = re.findall(r"[\w-]+", title)
+    if any(len(word) > 60 for word in words):
+        return None
+    query = " ".join(words[:22])
+    while len(query) > 240:
+        query = query.rsplit(" ", 1)[0]
+    return _terms(query) if query else None
+
+
 def lookup(ledger, cache, title):
+    query = _title_query(title)
+    if not query:
+        return None
     cutoff = date.fromisoformat(ledger.config.cutoff_date) + timedelta(days=1)
     bundle = retrieve_literature(
         cache, LiteratureConfig(providers=["openalex_s2"], max_requests=400, max_sources=10,
                                 max_results_per_provider=5, retrieve_arxiv_html=False),
-        f"{title} before:{cutoff}", [], allow_network=True, replay_only=ledger.replay,
+        f"{query} before:{cutoff}", [], allow_network=True, replay_only=ledger.replay,
         remaining=None if ledger.replay else ledger.budget.remaining,
         transport=guarded_transport if ledger.config.free_index_only else None)
     for row in bundle["sources"]:

@@ -152,3 +152,28 @@ def test_verified_reference_correction_and_replay(project, tmp_path, monkeypatch
         assert coe.audit(store, project, backend, worker, set()) == report
         assert calls == ["experiment", "paper_rules", "paper_references", "paper_alignment",
                          "draft_enhancer", "paper_references", "paper_alignment"]
+
+
+def test_title_query_preserves_cache_and_checks_full_title(monkeypatch):
+    from scientisttwo.research.scholarpeer.search import _terms
+
+    queries = []
+    def retrieve(cache, config, query, local, **kwargs):
+        queries.append(query)
+        _terms(query.split(" before:")[0])
+        return dict(provenance={"operation_key": "cached"}, sources=[dict(
+            title="Learning policies", scholarly=True, metadata_status="verified", doi="10.1/x",
+            year=2025, authors=["A"], arxiv_id=None, url="link", content_sha256="a" * 64, passages=[])])
+    monkeypatch.setattr(references, "retrieve_literature", retrieve)
+    ledger = SimpleNamespace(config=SimpleNamespace(free_index_only=True, cutoff_date="2026-01-31"), replay=True)
+    assert references.lookup(ledger, None, "Learning policies: A survey") is None
+    assert queries == ["Learning policies A survey before:2026-02-01"]
+    assert references.lookup(ledger, None, "Learning policies")["search"] == "cached"
+    assert references._title_query("Title (v2), revised!") == "Title (v2), revised!"
+    long_title = "An extended discussion: " + "measurement " * 40
+    assert references.lookup(ledger, None, long_title) is None
+    assert len(queries[-1].split(" before:")[0]) <= 240
+    for value in ("", ":", "test@example.com", "Title: https://example.org", "Before:2020",
+                  "/private/example", r"C:\file", "abc\nxyz", "A: " + "x" * 61):
+        assert references.lookup(ledger, None, value) is None
+    assert len(queries) == 3
