@@ -87,6 +87,9 @@ def confirmed_limit(store, row, result):
     return True
 
 
+SOURCES_REQUESTED = "Requested sources now supplied where available. Return runnable code."
+
+
 class DiscardedProgram(RuntimeError):
     """A confirmed failure consumes its program slot, with no scientific result."""
 
@@ -103,6 +106,13 @@ def _next_program(row, request):
     previous = inputs.get("previous")
     if not isinstance(previous, dict):
         return None
+    if (role == "rebuttal_coder" and re.fullmatch(
+            r"model/round-[0-9]{3}/task-[1-3]/attempt-[12]/code/[0-2]", key)
+            and previous == {"reason": SOURCES_REQUESTED}
+            and inputs.get("task") and inputs.get("manuscript") and "review" in inputs
+            and "author_requirements" in inputs and "verified_inputs" not in inputs
+            and isinstance(inputs.get("files"), dict) and isinstance(inputs.get("all_paths"), list)):
+        return "split_next"
     if (role == "rebuttal_coder" and re.fullmatch(
             r"model/round-[0-9]{3}/task-[1-3]/attempt-3/code/3", key)
             and inputs.get("task") and inputs.get("manuscript") and isinstance(inputs.get("files"), dict)
@@ -151,8 +161,10 @@ def _next_program(row, request):
     return None
 
 
-def discarded_rewrite(row, request, result, config):
-    return (bool(_next_program(row, request)) and row["seconds"] >= config["model_seconds"]
+def discarded_rewrite(row, request, result, config, *, include_optional=True):
+    action = _next_program(row, request)
+    return (bool(action) and (include_optional or action != "split_next")
+            and row["seconds"] >= config["model_seconds"]
             and result == dict(retry=False, usage=None, reason_sha256=digest(
                 b"Codex invocation timed out. Response discarded.")))
 
@@ -171,8 +183,22 @@ def _network_rewrite(row, request, result, diagnostic):
                                      (False, "Codex exited with status 1; response discarded; ")))
 
 
+def can_split(store, row, request):
+    if _next_program(row, request) != "split_next":
+        return False
+    # A later file request can hide a previous execution in the prompt. Check the ledger too.
+    task = row["key"].removeprefix("model/").rsplit("/attempt-", 1)[0]
+    return (digest(canonical(request)) == row["request_hash"]
+            and not store.db.execute(
+                "SELECT 1 FROM live_operations WHERE rowid <= (SELECT rowid FROM live_operations WHERE key=?) "
+                "AND (key GLOB ? OR key GLOB ?) LIMIT 1",
+                (row["key"], f"experiment/{task}/*", f"model/{task}/*/functions/*")).fetchone())
+
+
 def _action(store, row, request):
     action = _next_program(row, request)
+    if action == "split_next" and not can_split(store, row, request):
+        raise IntegrityError("Split delivery requires an unexecuted task and the frozen request")
     if action == "assemble":
         prefix = row["key"].rsplit("/", 1)[0]
         attempts = store.db.execute(
@@ -185,7 +211,12 @@ def _action(store, row, request):
 
 
 def _unexecuted(store, row, request):
-    if _next_program(row, request) != "assemble":
+    action = _next_program(row, request)
+    if action == "split_next":
+        if store.db.execute("SELECT key FROM live_operations ORDER BY rowid DESC LIMIT 1").fetchone()[0] != row["key"]:
+            raise IntegrityError("Cannot reopen a used implementation slot")
+        return
+    if action != "assemble":
         return
     slot = row["key"].removeprefix("model/").rsplit("/code/", 1)[0]
     if store.db.execute("SELECT 1 FROM live_operations WHERE key=? OR key GLOB ? LIMIT 1",

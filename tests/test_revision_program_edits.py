@@ -187,9 +187,10 @@ def test_program_discard_requires_remaining_slot_and_matching_parent():
     assert _next_program(dict(method, key="model/round-004/method/comparison-3/code/3"), engineer) is None
 
 
-@pytest.mark.parametrize("timeout", [True, False])
-def test_assemble_only_an_unfilled_last_slot(project, tmp_path, monkeypatch, timeout):
-    from scientisttwo.revision.dispatch import _action
+@pytest.mark.parametrize("slot,dispatch,timeout", [
+    (1, 0, True), (1, 2, True), (2, 0, True), (2, 2, True), (3, 3, True), (3, 3, False)])
+def test_assembly_after_discard(project, tmp_path, monkeypatch, timeout, slot, dispatch):
+    from scientisttwo.revision.dispatch import _action, can_split, discarded_rewrite
     from scientisttwo.revision.screening import enable
     from scientisttwo.revision.stages import Plan, run_plan
 
@@ -215,9 +216,9 @@ def test_assemble_only_an_unfilled_last_slot(project, tmp_path, monkeypatch, tim
             payload = dict(body="return dict(results=[1], checks=[True], limitations=[])")
         elif role == "rebuttal_coder":
             attempts.append(inputs)
-            if len(attempts) == 7 and timeout:
+            if len(attempts) == slot + dispatch + 1 and timeout:
                 raise BackendError("Codex invocation timed out. Response discarded.")
-            if len(attempts) > 3:
+            if len(attempts) > slot:
                 raise BackendError(error)
             payload = dict(code="# More materials required", rationale="source", additional_files=["example.py"])
         elif role == "paper_rules":
@@ -247,9 +248,29 @@ def test_assemble_only_an_unfilled_last_slot(project, tmp_path, monkeypatch, tim
             run()
         rows = verify_operations(store)
         op = rows[-1]["key"]
-        assert op.endswith("attempt-3/code/3") and not executions
-        with pytest.raises(IntegrityError, match="four failed"):
-            _action(store, dict(rows[-1], request_hash="a" * 64), store.json(store.get("request/" + op)))
+        assert op.endswith(f"attempt-{slot}/code/{dispatch}") and not executions
+        req = store.json(store.get("request/" + op))
+        if slot == 3:
+            with pytest.raises(IntegrityError, match="four failed"):
+                _action(store, dict(rows[-1], request_hash="a" * 64), req)
+        else:
+            row = rows[-1]
+            result = store.json(row["result_ref"])
+            assert can_split(store, row, req)
+            assert not can_split(store, dict(row, request_hash="a" * 64), req)
+            assert not discarded_rewrite(row, req, result, vars(config), include_optional=False)
+            assert not discarded_rewrite(row, req, dict(result, retry=True), vars(config))
+            assert not discarded_rewrite(row, dict(req, role="paper_meta"), result, vars(config))
+            assert not discarded_rewrite(row, req, result, {"model_seconds": 6000})
+            store.db.execute("SAVEPOINT prior_experiment")
+            try:
+                store.db.execute("UPDATE live_operations SET key='experiment/round-000/task-1/attempt-0' "
+                                 "WHERE key=?", (rows[0]["key"],))
+                with pytest.raises(IntegrityError, match="unexecuted task"):
+                    confirm_discard(store, rows, op, vars(config))
+            finally:
+                store.db.execute("ROLLBACK TO prior_experiment")
+                store.db.execute("RELEASE prior_experiment")
         if timeout:
             confirm_discard(store, rows, op, vars(config))
         else:
@@ -261,8 +282,10 @@ def test_assemble_only_an_unfilled_last_slot(project, tmp_path, monkeypatch, tim
         assert outcome[0][0]["valid"] and calls[-2:] == ["paper_rules", "experiment_critic"]
         after = verify_operations(store)
         assert after[:len(rows)] == rows
-        assert after[len(rows)]["key"].endswith("/attempt-3/functions/layout/0")
-        assert [r["key"] for r in after if r["kind"] == "experiment"] == ["experiment/round-000/task-1/attempt-3"]
+        delivery = min(3, slot + 1)
+        assert after[len(rows)]["key"].endswith(f"/attempt-{delivery}/functions/layout/0")
+        assert [r["key"] for r in after if r["kind"] == "experiment"] == [
+            f"experiment/round-000/task-1/attempt-{delivery}"]
         assert not any("attempt-4/" in r["key"] for r in after)
         with pytest.raises(IntegrityError, match="used implementation"):
             if timeout:

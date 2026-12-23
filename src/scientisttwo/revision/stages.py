@@ -6,7 +6,7 @@ from pydantic import Field
 
 from ..models import Record
 from ..store import IntegrityError, canonical, digest
-from .dispatch import DiscardedProgram
+from .dispatch import DiscardedProgram, SOURCES_REQUESTED
 from .extension import ArchiveTransition, activate
 from .fit import fit, overflow, section_fit
 from .ledger import publish
@@ -170,10 +170,10 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
         identifier = f"{key}/task-{index}"
         files = list(task.files)
         failure = {}
-        use_edits = False
+        use_edits = split_task = False
         for attempt in range(4):
             name = f"{identifier}/attempt-{attempt}"
-            if functions:
+            if functions or split_task:
                 from .fragments import build
                 source = build(ledger, inputs, folder, name, task, common, files, verified, failure)
             elif use_edits:
@@ -231,6 +231,10 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                             raise IntegrityError("Unexpected supplementary assembly")
                         source = build(ledger, inputs, folder, name, task, common, files, None, failure)
                     else:
+                        if discard.next_action == "split_next":
+                            if verified is not None or attempt not in (1, 2) or failure != {"reason": SOURCES_REQUESTED}:
+                                raise IntegrityError("Unexpected supplementary split")
+                            split_task = True
                         if discard.next_action == "compact":
                             if verified is None or compact:
                                 raise IntegrityError("Unexpected reconciliation transition")
@@ -243,7 +247,7 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                         continue
             if source.additional_files:
                 files = source.additional_files + files
-                failure = dict(reason="Requested sources now supplied where available. Return runnable code.")
+                failure = dict(reason=SOURCES_REQUESTED)
                 continue
             code = public_text(source.code)
             protocol = task.model_dump()

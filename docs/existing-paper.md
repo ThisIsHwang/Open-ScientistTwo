@@ -253,6 +253,17 @@ result for the discarded slot. A missing or inconsistent execution receipt
 for an existing source cannot authorize a fresh implementation. Exhausting
 the final program slot cannot create more attempts.
 
+An earlier timeout after a supplementary coder requested files can leave
+a task without any executed implementation. When status shows both
+`confirm_local_termination` and `can_split_next`, first check the local
+process group has exited. The normal retry remains available. Choosing
+`--discard-timed-out-rewrite OPERATION` instead forfeits the timed-out
+program slot and its remaining dispatches. Only this task switches to
+function assembly in its remaining slots. The controller checks the
+frozen request and prior ledger for any execution or earlier assembly,
+even if a new file request obscured a previous execution. The same
+single-worker execution, screening, critic and budgets apply.
+
 One bounded delivery fallback applies to an unfilled final supplementary
 slot. If all four dispatches of the identical full-program request failed,
 the last one has an exact confirmed timeout or network receipt, and there
