@@ -17,7 +17,8 @@ def test_grouped_literature_values_preserve_sign_and_precision():
     assert grouped_literals("−1,234.56 +2{,}000 3, 456 0.3,0.5") == ["-1234.56", "+2000", "3", "456", "0.3", "0.5"]
 
 
-@pytest.mark.parametrize("case", ["pass", "claim", "source", "spec", "critic", "context"])
+@pytest.mark.parametrize("case", ["pass", "claim", "source", "spec", "critic", "context",
+                                  "resolved", "unresolved", "regressed"])
 def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, case):
     calls = []
     name = "round-000/reconcile/task-1"
@@ -28,7 +29,13 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
 
     def invoke(role, inputs, schema):
         calls.append(role)
-        if role == "rebuttal_planner":
+        if role == "rebuttal_planner" and "findings" in inputs:
+            payload = dict(findings=[dict(issue=1, category="interpretation", lines=[5], action="correct")],
+                           checks=[])
+        elif role == "numerical_auditor" and "revised" in inputs:
+            payload = dict(decisions=[dict(issue=1, resolved=case != "unresolved", explanation="verified")],
+                           regressions=["missing context"] if case == "regressed" else [])
+        elif role == "rebuttal_planner":
             payload = dict(tasks=[dict(question="Half", design="Divide", files=[])], limitations="derived")
         elif role == "rebuttal_coder":
             assert inputs["verified_inputs"] == {"original": {"results": [2400]}}
@@ -50,7 +57,8 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
             payload = dict(issues=[], links=[link], context_only=[])
             if case == "context":
                 payload.update(links=[], context_only=[dict(line=5, literals=["1200"], explanation="context")])
-            if case == "claim":
+            if case == "claim" or (case in ("resolved", "unresolved", "regressed")
+                                   and calls.count("draft_enhancer") <= 3):
                 payload["issues"].append("Unsupported conclusion")
             if case == "source":
                 link["pointer"] = "/missing"
@@ -101,6 +109,30 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
                 with pytest.raises(RuntimeError, match="Reconciliation exhausted"):
                     run(True)
                 assert before == calls
+                assert summary["can_resolve_numbers"]
+                if case in ("resolved", "unresolved", "regressed"):
+                    from scientisttwo.revision.resolve import boundary
+                    original = verify_operations(store)
+                    boundary(store, original, activating=True)
+                    with pytest.raises(IntegrityError):
+                        boundary(store, original, activating=True)
+                    if case == "resolved":
+                        result = run()
+                        assert len(result[2]) == 2
+                        after = calls[:]
+                        assert run(True) == result and calls == after
+                        assert inspect_run(project, store.root)["resolution_bound"]
+                        assert not any(r.startswith("peer_") for r in calls)
+                    else:
+                        with pytest.raises(RuntimeError, match="resolution exhausted"):
+                            run()
+                        assert inspect_run(project, store.root)["state"] == "numeric_resolution_exhausted"
+                        assert not (folder / "reconcile/accepted.json").exists()
+                    assert verify_operations(store)[:len(original)] == original
+                    assert calls.count("worker") == 1
+                    with pytest.raises(IntegrityError):
+                        boundary(store, [dict(original[0], seconds=999)] + original[1:])
+                    return
                 (folder / "reconcile/edits-2.json").write_text("{}")
                 with pytest.raises(IntegrityError, match="reconciliation stop"):
                     inspect_run(project, store.root)

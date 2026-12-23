@@ -9,10 +9,10 @@ STOP = "revision/reconciliation-stop"
 AMENDMENTS = 3
 
 
-def rejection_receipt(store, rows, key, folder):
+def rejection_receipt(store, rows, key, folder, *, historical=False):
     """Bind a terminal rejection to the proposals, audit files and closed operations."""
-    if (folder.is_symlink() or folder.parent.is_symlink() or (folder / "accepted.json").exists()
-            or store.get(key + "/revision")):
+    if (folder.is_symlink() or folder.parent.is_symlink() or not historical and (
+            (folder / "accepted.json").exists() or store.get(key + "/revision"))):
         raise IntegrityError("Conflicting reconciliation stop")
     paths = [folder / f"edits-{i}.json" for i in range(AMENDMENTS)]
     paths += sorted(folder.glob("numbers-reconcile-*.json"))
@@ -87,6 +87,7 @@ def _amend(ledger, inputs, worker, folder, key, parent, failure, evidence, limit
     seen = {visible(base), visible(parent)}
     feedback = {}
     following = f"round-{int(key.removeprefix('round-')) + 1:03d}"
+    final_failure = None
     for n in range(AMENDMENTS):
         tag = f"reconcile-{n}"
         proposal = ledger.ask(f"{key}/reconcile/write/{n}", "draft_enhancer", dict(
@@ -152,11 +153,16 @@ def _amend(ledger, inputs, worker, folder, key, parent, failure, evidence, limit
             verify_draft(ledger, inputs, worker, folder, key, tag, parent, candidate, pdf, evidence,
                          reconciliation=True)
         except NumericalMismatch as exc:
+            if n == AMENDMENTS - 1:
+                final_failure = exc
             feedback = dict(edits=proposal.model_dump(), issues=exc.issues,
                             checked_lines=candidate.splitlines())
             continue
         return candidate, pdf
     store = ledger.store
+    from .resolve import BOUND, resolve
+    if store.get(BOUND) and store.json(store.json(store.get(BOUND))["stop"])["phase"] == key + "/reconcile":
+        return resolve(ledger, inputs, worker, folder, key, parent, final_failure, evidence, limits, seen)
     receipt = rejection_receipt(store, verify_operations(store), key, folder)
     prior = store.get(STOP)
     if prior:

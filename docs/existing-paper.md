@@ -490,6 +490,38 @@ reports, prior verdict and ledger prefix before stopping. An ordinary
 resume cannot reopen this stage or send the failed draft for review.
 This is distinct from exhausting the experiments without verified evidence.
 
+#### Resolve outstanding findings in the final rejected numerical audit
+
+When `revision status` reports both `reconciliation_exhausted` and
+`can_resolve_numbers`, a campaign may opt in to one bounded resolution pass.
+Inspect the rejection and remaining budgets first.
+
+```sh
+scientisttwo revision resume project/job.json campaign --resume-with-fix \
+  --resolve-numbers --allow-live --allow-experiments --allow-literature-network
+```
+
+This extension to ScientistTwo §3.5 stays inside the current rebuttal.
+It pins the rejected amendments, prior verdict, project and operation
+prefix. The last rejected TeX, compiled PDF, findings and evidence must
+replay exactly. A final build failure without a numerical audit is ineligible.
+Use the ordinary resume flags without `--resolve-numbers` after activation.
+
+The planner assigns each original finding exactly once. Missing evidence
+can trigger up to three checks with fixed files and operands, the same
+screen, critic and exact rerun as evidence strengthening. Each check has
+at most three program attempts. An unavailable result must remain explicit.
+The writer gets up to three distinct corrections, using the latest compiled
+candidate and its diagnostics. The normal page and numerical gates still
+compare against the prior peer submission. When the only remaining defect
+is a literal count mismatch, one localized audit can replace the affected
+rows. Both reports are saved. The full counter and signed pointer checks
+run again and distinct prior measurement bindings must survive. A separate
+audit must confirm closure of each original finding and no regressions.
+Failure ends at `numeric_resolution_exhausted`. No extra peer votes,
+meta rounds, budget, deadline changes or automatic retries of a closed
+resolution pass are authorized.
+
 #### Strengthen evidence after an exhausted numerical reconciliation
 
 Use `--strengthen-evidence` when creating a revision campaign to enable one

@@ -17,6 +17,7 @@ from .extension import authorize_extension
 from .paths import authorize_resolution
 from .project import Inputs
 from .recovery import inspect_run
+from .resolve import boundary
 from .sandbox import Worker
 from .strengthen import ENABLED, activate
 from .workflow import SCHEDULE, bind, run, run_schedule as replay_schedule
@@ -66,6 +67,8 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
                None, help="Confirm local termination with a network receipt and adopt extended-materials."),
            retry_interrupted_call: Path | None = typer.Option(
                None, help="Confirm you stopped the local child and verified termination. Supply its discard receipt."),
+           resolve_numbers: bool = typer.Option(False, "--resolve-numbers",
+                                                help="Check and resolve each finding in a rejected final audit."),
            strengthen_evidence: bool = typer.Option(False, "--strengthen-evidence",
                                                     help="Bind one additional round of scoped evidence checks."),
            verify_numbers: bool = typer.Option(False, "--verify-numbers", help="Check each new draft before review."),
@@ -77,7 +80,8 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
         raise typer.BadParameter("An existing revision output directory is required")
     _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite,
-           resolve_annotated_paths, extend_after_discard, retry_interrupted_call, verify_numbers, strengthen_evidence)
+           resolve_annotated_paths, extend_after_discard, retry_interrupted_call, verify_numbers, strengthen_evidence,
+           resolve_numbers)
 
 
 @app.command("until-accept")
@@ -94,11 +98,11 @@ def until_accept(manifest: Path, output: Path, allow_live: bool = False,
 def _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite=None,
            resolve_annotated_paths=False, extend_after_discard=None, retry_interrupted_call=None, verify_numbers=False,
-           strengthen_evidence=False):
+           strengthen_evidence=False, resolve_numbers=False):
     actions = [retry_after_limit, retry_terminated_timeout, discard_timed_out_rewrite, discard_network_rewrite,
                extend_after_discard, retry_interrupted_call]
     recovering = sum(a is not None for a in actions)
-    if recovering + int(resolve_annotated_paths) + int(strengthen_evidence) > 1:
+    if recovering + int(resolve_annotated_paths) + int(strengthen_evidence) + int(resolve_numbers) > 1:
         raise typer.BadParameter("Specify one recovery action")
     if not (allow_live and allow_experiments and allow_literature_network):
         raise typer.BadParameter("Requires --allow-live --allow-experiments --allow-literature-network")
@@ -116,7 +120,10 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
                                     or not report["phase"].endswith("/reconcile")
                                     or report.get("strengthening_bound") or not resume_with_fix):
             raise typer.BadParameter("Expected an unextended failed reconciliation and --resume-with-fix")
-        if report["state"] == "reconciliation_exhausted":
+        if resolve_numbers and (not report.get("can_resolve_numbers") or not resume_with_fix):
+            raise typer.BadParameter("Expected a failed final numerical audit and --resume-with-fix")
+        if (report["state"] in {"reconciliation_exhausted", "numeric_resolution_exhausted"}
+                and not resolve_numbers):
             raise typer.BadParameter("All reconciliation drafts rejected. Inspect the amendment reports.")
         if report["state"] == "evidence_exhausted" and not strengthen_evidence:
             raise typer.BadParameter("No validated evidence after all attempts. Inspect the evidence report.")
@@ -152,11 +159,13 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
     worker = Worker(inputs)
     worker.check()
     with locked_store(output) as store:
-        if strengthen_evidence:
+        if strengthen_evidence or resolve_numbers:
             verify_numbers = True
         if recovering or all_high or verify_numbers:
             bind(store, inputs, resume_with_fix, verify_numbers=verify_numbers)
             rows = verify_operations(store)
+            if resolve_numbers:
+                boundary(store, rows, activating=True)
             if retry_terminated_timeout is not None:
                 confirm_timeout(store, retry_terminated_timeout)
             if retry_interrupted_call is not None:

@@ -5,10 +5,11 @@ import time
 from pathlib import Path
 
 from ..integrations.paperorchestra.cli import readonly_campaign
-from ..store import IntegrityError, canonical, file_digest
+from ..store import IntegrityError, canonical, digest, file_digest
 from .coe import audit_key
 from .numeric import OPT_IN
 from .reconcile import AMENDMENTS, STOP as RECONCILIATION_STOP, rejection_receipt
+from .resolve import BOUND as RESOLUTION, FAILED, FINAL, boundary
 from .screening import BOUNDARY
 from .strengthen import BOUND, validate_boundary
 from ..research.coe import DIMENSIONS, result_stands
@@ -157,13 +158,27 @@ def inspect_run(inputs, output):
             state, action = "evidence_exhausted", "inspect_evidence"
             info.update(phase=stage, unverified_tasks=len(evidence))
         rejected = store.get(RECONCILIATION_STOP)
-        if rejected:
+        bound = boundary(store, rows)
+        if bound:
+            info["resolution_bound"] = True
+            if store.get(FAILED):
+                if (result or store.get(bound["phase"].split("/")[0] + "/revision")
+                        or store.json(store.get(FAILED)) != dict(boundary=store.get(RESOLUTION),
+                                                                 prefix=digest(canonical(rows)))):
+                    raise IntegrityError("Invalid resolution stop")
+                state, action = "numeric_resolution_exhausted", "inspect_amendments"
+                info.update(phase=bound["phase"] + "/resolution")
+        if rejected and (not bound or rejected != store.json(store.get(RESOLUTION))["stop"]):
             last = f"round-{verdicts - 1:03d}"
             if (not verdicts or result or state == "evidence_exhausted"
                     or store.json(rejected) != rejection_receipt(store, rows, last, store.root / last / "reconcile")):
                 raise IntegrityError("Invalid reconciliation stop")
             state, action = "reconciliation_exhausted", "inspect_amendments"
             info.update(phase=last + "/reconcile", amendments=AMENDMENTS)
+            if not bound and FINAL in store.json(rejected)["files"] and info.get("verify_numbers"):
+                final = json.loads((store.root / last / "reconcile" / FINAL).read_bytes())
+                if final["passed"] is False and final["issues"]:
+                    info.update(can_resolve_numbers=True, findings=len(final["issues"]))
         if result:
             terminal = store.json(result)
             outcome = _outcome(store, terminal, verdicts, schedule)
