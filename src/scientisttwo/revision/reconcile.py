@@ -48,6 +48,14 @@ def recover(ledger, inputs, worker, folder, key, parent, evidence, failure):
             "by need. Reject any substantiation that relies only on text or matching values. "
             "Each execution must fit the 40000-character JSON output limit.")), Plan)
     extra, limits = run_plan(ledger, inputs, worker, sub, prefix, plan, common, verified=sources)
+    if not any(item["valid"] for item in extra):
+        from .strengthen import strengthen
+        extra = extra + strengthen(ledger, inputs, worker, sub, prefix, common, sources)
+        limits += (
+            " Use only verified evidence. Map the numbered audit findings to the strengthened results "
+            "using one-based issue_ids. Retain all findings including limitations, negative results and "
+            "failed checks. Withhold unsupported quantitative assertions. Never call archived values or "
+            "deterministic arithmetic independent validation. Use signed scalar values exactly as measured.")
     combined = evidence + extra
     tex, pdf = _amend(ledger, inputs, worker, sub, key, parent, failure, combined, limits)
     publish(sub / "accepted.json", canonical(dict(binding=binding, tex=digest(tex.encode()),

@@ -281,9 +281,22 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
         stop = dict(stage=key, evidence=ledger.store.put_json(results),
                     operations=len(ledger.budget.summary()))
         marker = "revision/evidence-stop"
-        if ledger.store.get(marker) and ledger.store.json(ledger.store.get(marker)) != stop:
+        from .strengthen import BOUND, ENABLED, activate as activate_checks, validate_boundary
+        from .ledger import verify_operations
+        enabled = verified is not None and ledger.store.get(ENABLED)
+        prior = validate_boundary(ledger.store, verify_operations(ledger.store)) if enabled else None
+        if prior and prior["stage"] == key:
+            if ledger.store.json(prior["evidence"]) != results:
+                raise IntegrityError("Replayed rejected evidence changed")
+            return results, plan.limitations
+        saved = ledger.store.get(marker)
+        archived = ledger.store.get(BOUND) and ledger.store.json(ledger.store.get(BOUND))["stop"]
+        if saved and saved != archived and ledger.store.json(saved) != stop:
             raise IntegrityError("Inconsistent evidence stop")
         ledger.store.set(marker, ledger.store.put_json(stop))
+        if enabled and not prior:
+            activate_checks(ledger.store, verify_operations(ledger.store))
+            return results, plan.limitations
         ledger.status("evidence_exhausted", phase=key, tasks=len(results))
         raise RuntimeError("No successful supplementary experiment. Review loop stopped.")
     return results, plan.limitations

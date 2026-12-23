@@ -18,6 +18,7 @@ from .paths import authorize_resolution
 from .project import Inputs
 from .recovery import inspect_run
 from .sandbox import Worker
+from .strengthen import ENABLED, activate
 from .workflow import SCHEDULE, bind, run, run_schedule as replay_schedule
 
 app = typer.Typer(no_args_is_help=True, help="Review, run supplementary experiments and revise a TeX project.")
@@ -65,6 +66,8 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
                None, help="Confirm local termination with a network receipt and adopt extended-materials."),
            retry_interrupted_call: Path | None = typer.Option(
                None, help="Confirm you stopped the local child and verified termination. Supply its discard receipt."),
+           strengthen_evidence: bool = typer.Option(False, "--strengthen-evidence",
+                                                    help="Bind one additional round of scoped evidence checks."),
            verify_numbers: bool = typer.Option(False, "--verify-numbers", help="Check each new draft before review."),
            retry_after_limit: Path | None = typer.Option(
                None, help="After checking capacity, provide the exact redacted CLI limit receipt for one retry."),
@@ -74,26 +77,28 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
         raise typer.BadParameter("An existing revision output directory is required")
     _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite,
-           resolve_annotated_paths, extend_after_discard, retry_interrupted_call, verify_numbers)
+           resolve_annotated_paths, extend_after_discard, retry_interrupted_call, verify_numbers, strengthen_evidence)
 
 
 @app.command("until-accept")
 def until_accept(manifest: Path, output: Path, allow_live: bool = False,
                  allow_experiments: bool = False, allow_literature_network: bool = False,
+                 strengthen_evidence: bool = typer.Option(False, "--strengthen-evidence"),
                  verify_numbers: bool = typer.Option(False, "--verify-numbers", help="Check each draft before review."),
                  resume_with_fix: bool = False, all_high: bool = typer.Option(False, "--all-high")):
     """Run bounded rebuttal and meta-refinement. Only a final meta Accept signals acceptance."""
     _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
-           None, None, all_high, None, verify_numbers=verify_numbers)
+           None, None, all_high, None, verify_numbers=verify_numbers, strengthen_evidence=strengthen_evidence)
 
 
 def _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite=None,
-           resolve_annotated_paths=False, extend_after_discard=None, retry_interrupted_call=None, verify_numbers=False):
+           resolve_annotated_paths=False, extend_after_discard=None, retry_interrupted_call=None, verify_numbers=False,
+           strengthen_evidence=False):
     actions = [retry_after_limit, retry_terminated_timeout, discard_timed_out_rewrite, discard_network_rewrite,
                extend_after_discard, retry_interrupted_call]
     recovering = sum(a is not None for a in actions)
-    if recovering + int(resolve_annotated_paths) > 1:
+    if recovering + int(resolve_annotated_paths) + int(strengthen_evidence) > 1:
         raise typer.BadParameter("Specify one recovery action")
     if not (allow_live and allow_experiments and allow_literature_network):
         raise typer.BadParameter("Requires --allow-live --allow-experiments --allow-literature-network")
@@ -102,11 +107,16 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
         raise typer.BadParameter("Place output outside the input directory")
     if output.exists() and any(output.iterdir()) and not (output / "campaign.sqlite").is_file():
         raise typer.BadParameter("Use an empty or previously initialized output directory")
-    if (output / "campaign.sqlite").exists():
+    continuing = (output / "campaign.sqlite").exists()
+    if continuing:
         report = inspect_run(inputs, output)
         if resolve_annotated_paths and (not resume_with_fix or report["state"] != "retained_incumbent"):
             raise typer.BadParameter("Requires an inspected pre-comparison failure and --resume-with-fix")
-        if report["state"] == "evidence_exhausted":
+        if strengthen_evidence and (report["state"] != "evidence_exhausted"
+                                    or not report["phase"].endswith("/reconcile")
+                                    or report.get("strengthening_bound") or not resume_with_fix):
+            raise typer.BadParameter("Expected an unextended failed reconciliation and --resume-with-fix")
+        if report["state"] == "evidence_exhausted" and not strengthen_evidence:
             raise typer.BadParameter("No validated evidence after all attempts. Inspect the evidence report.")
         if report["state"] == "busy":
             raise typer.BadParameter("This campaign is already running")
@@ -137,6 +147,8 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
     worker = Worker(inputs)
     worker.check()
     with locked_store(output) as store:
+        if strengthen_evidence:
+            verify_numbers = True
         if recovering or all_high or verify_numbers:
             bind(store, inputs, resume_with_fix, verify_numbers=verify_numbers)
             rows = verify_operations(store)
@@ -154,6 +166,10 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
                 authorize_extension(store, inputs, rows, extend_after_discard)
             if all_high:
                 enable_high(store, rows)
+            if strengthen_evidence:
+                store.set(ENABLED, True)
+                if continuing:
+                    activate(store, rows)
         backend = CodexBackend(store.root, inputs.config.model, allow_live=True, route_writing=True)
         if resolve_annotated_paths:
             if store.get("revision/result") is None:

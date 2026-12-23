@@ -461,6 +461,40 @@ count. A repeated resume will not issue another model call or peer score.
 Inspect the recorded limitations and missing inputs before defining a new
 study. A task without verified evidence cannot support the revised paper.
 
+#### Strengthen evidence after an exhausted numerical reconciliation
+
+Use `--strengthen-evidence` when creating a revision campaign to enable one
+bounded follow-up on a reconciliation with zero verified tasks. For an
+existing campaign stopped specifically at `round-NNN/reconcile`, use:
+
+```sh
+scientisttwo revision resume project/job.json campaign --resume-with-fix \
+  --strengthen-evidence --allow-live --allow-experiments --allow-literature-network
+```
+
+This option enables draft number verification. Later resumes use the usual
+resume flags without the one-time option. The extension binds the exact
+previous verdict, rejected evidence, input identity and operation prefix.
+It does not reopen any exhausted program slot or change the model, clock,
+experiment and model budgets, peer schedule or acceptance criteria.
+
+The planner assigns every audit finding to one of up to ten independently
+scoped checks before the first execution. A finding can include several
+measurements. Each check has up to three program attempts. The code reviewer
+and critic inspect the original scope, frozen operand provenance and result.
+A qualifying execution is repeated in the isolated worker and the complete
+JSON output must match. The additional run is a reproducibility check,
+not another independent observation. Failures and findings without support
+remain explicit. Only a validated result can be linked to a revised claim.
+Archive lookup and arithmetic cannot establish independent replication.
+Only the originally screened execution is submitted to the final CoE
+replay. The normal numeric, page and review gates still apply.
+
+If no check qualifies, `evidence_exhausted` remains terminal. The same flag
+cannot authorize a second pass. This is an engineering extension to
+ScientistTwo sections 3.5 and 4.2, not a claim that the paper specifies
+these implementation limits.
+
 For deterministic project checks, include a reviewed `verify_revision.py`
 at the root of the frozen materials. This reserved file runs as experimental
 code in the same isolated, offline worker on each compiled candidate.

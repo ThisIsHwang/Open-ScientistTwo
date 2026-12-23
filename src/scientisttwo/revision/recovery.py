@@ -9,6 +9,7 @@ from ..store import IntegrityError, canonical, file_digest
 from .coe import audit_key
 from .numeric import OPT_IN
 from .screening import BOUNDARY
+from .strengthen import BOUND, validate_boundary
 from ..research.coe import DIMENSIONS, result_stands
 from .paths import method_name, result_name, verify_resolution
 from .dispatch import discarded_rewrite, high_start, discard_action
@@ -128,11 +129,17 @@ def inspect_run(inputs, output):
         mode = store.get(OPT_IN)
         info = {"verify_numbers": store.json(mode)["enabled"]} if mode else {}
         stop = store.get("revision/evidence-stop")
-        if stop:
+        original_stop = validate_boundary(store, rows)
+        if original_stop:
+            info["strengthening_bound"] = True
+        if stop and (not original_stop or stop != store.json(store.get(BOUND))["stop"]):
             bound = store.json(stop)
             stage = bound["stage"]
             last = f"round-{verdicts - 1:03d}"
-            if (result or stage not in (last, last + "/reconcile")
+            phases = {last, last + "/reconcile"}
+            if original_stop:
+                phases.add(original_stop["stage"] + "/strengthen")
+            if (result or stage not in phases
                     or store.get(last + "/revision") or bound["operations"] != len(rows)):
                 raise IntegrityError("Invalid evidence stop")
             evidence = store.json(bound["evidence"])

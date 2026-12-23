@@ -33,6 +33,8 @@ def _retained(store, rows, count):
             if not item["valid"]:
                 continue
             def belongs(key):
+                if key.endswith("/repeat"):
+                    return False
                 stem = "experiment/" + item["id"]
                 if item["id"].endswith("/comparison"):
                     return key.startswith(stem + "-")
