@@ -15,7 +15,8 @@ from ..store import IntegrityError, canonical, digest, file_digest
 from .paths import method_name, result_name, verify_resolution
 from .ledger import Ledger, guarded_transport, publish, write, verify_operations
 from .extension import activate, verify_extension
-from .numeric import POLICY, bind_numbers
+from .numeric import POLICY, NumericalMismatch, bind_numbers
+from .reconcile import recover
 from .refinement import refine_method
 from .stages import compile_once, experiment_cycle, revise, visible
 
@@ -255,8 +256,11 @@ def run_schedule(store, inputs, backend, worker, *, resume_with_fix=False, histo
                 inputs, worker = activate(inputs, worker, ledger.extension)
             peer += 1
         with offline(ledger) if saved else nullcontext():
-            new_tex, new_pdf = revise(ledger, inputs, worker, folder, key, tex, record["review"],
-                                      record["meta"], evidence, limits)
+            try:
+                new_tex, new_pdf = revise(ledger, inputs, worker, folder, key, tex, record["review"],
+                                          record["meta"], evidence, limits)
+            except NumericalMismatch as failure:
+                new_tex, new_pdf, evidence = recover(ledger, inputs, worker, folder, key, tex, evidence, failure)
         if digest(pdf) == digest(new_pdf):
             raise IntegrityError("Unchanged PDF")
         checkpoint = dict(source=store.put(new_tex.encode(), "tex"), pdf=store.put(new_pdf, "pdf"),

@@ -9,7 +9,7 @@ from scientisttwo.backends import BackendError
 from scientisttwo.models import AgentResult
 from scientisttwo.revision.extension import authorize_extension, verify_extension, expanded
 from scientisttwo.revision.ledger import Ledger, verify_operations
-from scientisttwo.revision.numeric import Audit, changed_numbers, discrepancies
+from scientisttwo.revision.numeric import Audit, NumericalMismatch, changed_numbers, discrepancies
 from scientisttwo.revision.stages import experiment_cycle, revise
 from scientisttwo.revision.workflow import bind
 from scientisttwo.store import IntegrityError, Store, digest
@@ -181,10 +181,12 @@ def test_fitted_numbers_require_distinct_verified_correction(project, tmp_path, 
             assert "0.345" in result[0] and run(True) == result
             assert calls.count("numerical_auditor") == 2
         else:
-            with pytest.raises(RuntimeError, match="No new review"):
+            error, message = ((NumericalMismatch, "disagrees") if case == "wrong"
+                              else (RuntimeError, "No new review"))
+            with pytest.raises(error, match=message):
                 run()
             before = calls[:]
-            with pytest.raises(RuntimeError, match="No new review"):
+            with pytest.raises(error, match=message):
                 run(True)
             assert calls.count("numerical_auditor") == (3 if case == "wrong" else 1)
         assert before == calls
@@ -193,7 +195,6 @@ def test_fitted_numbers_require_distinct_verified_correction(project, tmp_path, 
 
 @pytest.mark.parametrize("bad", [False, True])
 def test_last_overflow_refits_with_independent_numeric_audit(project, tmp_path, bad):
-    from scientisttwo.revision.numeric import NumericalMismatch
     from scientisttwo.revision.stages import correct_fitted
 
     project.config = project.config.model_copy(update={"pages": 1})

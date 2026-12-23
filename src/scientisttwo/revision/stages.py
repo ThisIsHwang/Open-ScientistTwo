@@ -139,6 +139,12 @@ def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, his
             "characters total per task). Prefer executable sources, input definitions and README files. "
             "The coder can inspect more files through an explicit request. Only Python and the supplied "
             "frozen materials are available.")), Plan)
+    return run_plan(ledger, inputs, worker, folder, key, plan, common)
+
+
+def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None):
+    """Use the same worker, execution receipts and critics for all supplementary checks."""
+    ask = ledger.ask
     publish(folder / "plan.json", canonical(plan))
     results = []
     for index, task in enumerate(plan.tasks, 1):
@@ -193,9 +199,15 @@ def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, his
                 failure = dict(reason="Requested sources now supplied where available. Return runnable code.")
                 continue
             code = public_text(source.code)
+            if verified is not None:
+                # Include the immutable operands in the exact standalone script that CoE will replay.
+                code = f"import json\nverified_inputs = json.loads({canonical(verified)!r})\n" + code
             stem = folder / f"task-{index}-attempt-{attempt}"
             publish(stem.with_suffix(".py"), code.encode())
-            result = execute_candidate(ledger, name, worker, code, task.model_dump())
+            protocol = task.model_dump()
+            if verified is not None:
+                protocol.update(verified_inputs=digest(canonical(verified)), scope=common["scope"])
+            result = execute_candidate(ledger, name, worker, code, protocol)
             publish(stem.with_suffix(".json"), canonical(result))
             failure = dict(code=code, execution=result)
             if result["source"] != digest(code.encode()):
@@ -206,7 +218,7 @@ def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, his
                     "supplied sources. Reject leakage, fabricated comparisons, implementation mistakes or "
                     "unjustified inferences. Negative or inconclusive results are valid. Request repairs only "
                     "for substantive defects. Explain the evidentiary limits.",
-                    task=task.model_dump(), files=inputs.excerpts(files),
+                    task=protocol, files=inputs.excerpts(files),
                     **({"additional_materials": inputs.supplement} if hasattr(inputs, "supplement") else {}),
                     **failure), Judgment)
                 publish(folder / f"{stem.name}-check.json", canonical(verdict))
@@ -301,6 +313,12 @@ def revise(ledger, inputs, worker, folder, key, tex, review, meta, evidence, lim
         except NumericalMismatch as exc:
             return correct_fitted(ledger, inputs, worker, folder, key, tex, fitted, pdf, evidence, exc.issues)
         return fitted, pdf
+    if feedback["problem"].startswith("Numerical verification failed."):
+        # Reconstruct the failed check from its bound receipt even after an interrupted resume.
+        candidate = apply_edits(tex, revision, evidence)
+        verify_draft(ledger, inputs, worker, folder, key, attempt, tex, candidate,
+                     compile_once(ledger, worker, candidate), evidence)
+        raise IntegrityError("Recorded numerical rejection did not reproduce")
     raise RuntimeError("Manuscript corrections exhausted. No new review dispatched.")
 
 
@@ -380,6 +398,8 @@ def correct_fitted(ledger, inputs, worker, folder, key, parent, fitted, pdf, evi
             raise IntegrityError("Refit must retain a distinct correction with measurable findings")
         verify_draft(ledger, inputs, worker, folder, key, "correction-refit", parent, candidate, compiled, evidence)
         return candidate, compiled
+    if previous["kind"] == "numbers":
+        raise NumericalMismatch(previous["issues"], corrected, compiled)
     raise RuntimeError("Post-fit numerical corrections exhausted. No new review dispatched.") from None
 
 

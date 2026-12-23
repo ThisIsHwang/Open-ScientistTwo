@@ -382,11 +382,39 @@ The controller retains separate `numbers-fit-fix-<attempt>.json` receipts
 for checked corrections. If the last correction only overflows the page
 limit, it can use the same bounded section fitter once with separate
 `correction-` receipts. The resulting text must clear the original
-numerical check. Failure stops before scoring. This grants
+numerical check. An unresolved numerical mismatch can trigger the evidence
+reconciliation below. Other failures stop before scoring. This grants
 no additional votes, acceptance rules, rebuttal rounds or campaign budget.
 Selecting the right measurement and distinguishing background from new
 results still require judgment. The check does not extract raster figures,
 reproduce data collection or prove the validity of an experiment.
+
+#### Recover missing evidence before scoring
+
+A completed numerical mismatch that survives the ordinary correction path
+enters one bounded reconciliation inside the same peer round. Resume a
+stopped run on updated code with `revision resume`, the original options
+and `--resume-with-fix --verify-numbers`. Do not edit any stored receipts.
+The same outcomes replay without repeated execution. No new peer ballot,
+campaign budget, deadline or method change is authorized by reconciliation.
+
+A planner assigns up to three checks. The offline worker receives the frozen
+archive and the validated measurements for this revision as `verified_inputs`.
+Those operands are part of the recorded script so that the final audit can
+replay the exact calculation. The coding reviewer and experiment critic
+screen executions before use. Report archived observations and computations
+as such. Neither constitutes new independent validation. Reconciliation
+cannot supply unavailable measurements, prove source authenticity or turn
+an exploratory comparison into a confirmed result.
+
+The writer has up to three edits of the rejected draft. The original
+rejection and separate `reconcile/` receipts remain available. The controller
+requires a distinct, compilable correction, exact literal coverage on changed
+lines, and a measured link to a reconciliation result. In these new checks,
+commas in conventionally grouped integers are normalized. Use explicit spaces
+between list elements to avoid ambiguity. The auditor still decides whether
+the selected cells and exemptions are appropriate. Unresolved discrepancies
+stop before the next review. The final four integrity checks remain separate.
 
 For deterministic project checks, include a reviewed `verify_revision.py`
 at the root of the frozen materials. This reserved file runs as experimental
