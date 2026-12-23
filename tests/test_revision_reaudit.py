@@ -123,3 +123,60 @@ def test_large_review_sends_all_sources_then_all_results(project, tmp_path):
         assert not result["alignment"]["supported"]
         assert result["scores"]["status"] == "pass"
         assert calls == ["test/method", "test/alignment"]
+
+
+def test_partition_covers_all_programs_and_keeps_negative_findings(tmp_path):
+    from scientisttwo.revision import partitions
+    from scientisttwo.revision.workflow import sources
+
+    inputs = dict(manuscript="the whole paper", instruction="audit", checks={},
+                  artifacts={k: dict(code=k * 500000, output=k) for k in "abc"})
+    seen = []
+
+    def ask(key, role, payload, schema):
+        assert payload["manuscript"] == inputs["manuscript"]
+        bad = "b" in payload.get("artifacts", {})
+        seen.extend(payload.get("artifacts", {}))
+        return schema(supported=not bad, corrections=["one conflict"] if bad else [], reason="compared")
+
+    with closing(Store(tmp_path / "run")) as store:
+        store.set("revision/versions", [store.put_json(sources())])
+        ledger = SimpleNamespace(store=store, ask=ask)
+        result = partitions.compare(ledger, "reaudit", inputs)
+        assert seen == list("abc")
+        assert not result["supported"] and "one conflict" in result["corrections"]
+        inputs["artifacts"]["big"] = dict(code="z" * 1000000)
+        assert partitions.compare(ledger, "reaudit", inputs) is None
+        assert seen == list("abc")
+
+
+def test_only_matching_large_discard_can_partition(project, tmp_path):
+    from scientisttwo.backends import BackendError
+    from scientisttwo.revision import partitions, workflow
+    from scientisttwo.revision.ledger import Ledger, verify_operations
+    from scientisttwo.research.paper import Finding
+
+    diag = dict(diagnostic_categories=["unknown"], event_error_codes=[],
+                stdout_sha256="a" * 64, stderr_sha256="b" * 64)
+    inputs = dict(instruction="audit", artifacts=dict(a="a" * 500000, b="b" * 500000))
+
+    def invoke(*args):
+        raise BackendError("Codex exited with status 1; response discarded; " + json.dumps(diag, sort_keys=True))
+
+    with closing(Store(tmp_path / "run")) as store:
+        workflow.bind(store, project, False)
+        ledger = Ledger(store, project.config, SimpleNamespace(invoke=invoke, synthetic=True))
+        with pytest.raises(BackendError):
+            ledger.ask("reaudit/method", "paper_alignment", inputs, Finding)
+        rows = verify_operations(store)
+        proof = tmp_path / "discard.json"
+        for sha in ("c" * 64, "a" * 64):
+            proof.write_text(json.dumps(dict(operation=partitions.OPERATION, diagnostic=dict(diag, stdout_sha256=sha))))
+            if sha.startswith("c"):
+                with pytest.raises(IntegrityError):
+                    partitions.confirm(store, rows, proof)
+            else:
+                partitions.confirm(store, rows, proof)
+        assert partitions.partitioned(ledger, "reaudit", inputs)
+        with pytest.raises(IntegrityError):
+            partitions.partitioned(ledger, "reaudit", dict(inputs, instruction="changed"))

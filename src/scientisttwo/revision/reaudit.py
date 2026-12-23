@@ -7,6 +7,7 @@ from ..backends import strict_json_loads
 from ..models import Record
 from ..research.coe import result_stands
 from ..store import IntegrityError, canonical, digest
+from . import partitions
 from .coe import _outcomes, _review
 from .coverage import Measurement
 from .dispatch import enable_high
@@ -115,9 +116,14 @@ def execute(ledger, inputs, worker=Worker):
     return artifacts, checks
 
 
-def run(store, inputs, backend, *, worker=Worker, resume_with_fix=False):
+def run(store, inputs, backend, *, worker=Worker, resume_with_fix=False, partition_discarded=None):
     bind(store, inputs, resume_with_fix)
-    enable_high(store, verify_operations(store))
+    rows = verify_operations(store)
+    if partition_discarded is not None:
+        if not resume_with_fix:
+            raise ValueError("Inspect the discarded request and use --resume-with-fix")
+        partitions.confirm(store, rows, partition_discarded)
+    enable_high(store, rows)
     ledger = Ledger(store, inputs.config, backend)
     sealed = store.get("revision/reaudit")
     ledger.replay = bool(sealed)

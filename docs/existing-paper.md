@@ -600,3 +600,15 @@ Repeat the command with the identical package to resume. All roles use high reas
 The ledger freezes the study, budget and implementation and refuses changed inputs.
 Use --resume-with-fix only after checking an implementation change. Inspect coe.json and its
 report and scores.details references. The result stands only if all four checks pass.
+
+Large method comparisons are grouped by complete program. Every partition receives the
+full manuscript. A separate coverage check reconciles the partition reviews, retaining
+all required corrections. An oversized indivisible program remains unverified.
+
+If an older standalone audit stopped on its first large method call with an explicit
+discard, check that the CLI exited. Save the logged operation and exact redacted
+diagnostic in a JSON object with keys `operation` and `diagnostic`. Resume the same
+command with `--resume-with-fix --partition-discarded receipt.json`. This consumes
+the failed attempt and uses the original frozen comparison. A successful, running,
+unrelated, or unconfirmed invocation cannot be replaced. Subsequent resumes omit
+the receipt option. The original deadline, experiment count and token budget hold.

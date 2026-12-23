@@ -182,7 +182,9 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
 
 @app.command()
 def reaudit(manifest: Path, output: Path, allow_live: bool = False, allow_experiments: bool = False,
-            allow_literature_network: bool = False, resume_with_fix: bool = False):
+            allow_literature_network: bool = False, resume_with_fix: bool = False,
+            partition_discarded: Path | None = typer.Option(
+                None, help="Receipt for a terminated, discarded large method call. Review complete trials in parts.")):
     """Re-execute a frozen study and audit the exact TeX/PDF pair without invoking a writer."""
     from .reaudit import Frozen, run as audit_only
 
@@ -202,4 +204,5 @@ def reaudit(manifest: Path, output: Path, allow_live: bool = False, allow_experi
     Worker(inputs).check()
     with locked_store(output) as store:
         backend = CodexBackend(store.root, inputs.config.model, allow_live=True, route_writing=True)
-        audit_only(store, inputs, backend, resume_with_fix=resume_with_fix)
+        audit_only(store, inputs, backend, resume_with_fix=resume_with_fix,
+                   partition_discarded=partition_discarded)

@@ -2,7 +2,7 @@
 from ..research import score_claims
 from ..research.coe import result_stands
 from ..research.manuscript import _measurement_id
-from ..research.paper import AlignmentFinding, Finding, PAPER_PROMPTS, finding_cleared
+from ..research.paper import AlignmentFinding, PAPER_PROMPTS, finding_cleared
 from ..store import IntegrityError, canonical, digest
 from .extension import activate, verify_extension
 from .ledger import Ledger, publish, verify_operations
@@ -11,7 +11,7 @@ from .paths import result_name
 from .project import public_text
 from .references import references
 from .screening import rules, scoped
-from . import coverage
+from . import coverage, partitions
 from .stages import Revision, apply_edits, compile_once
 
 
@@ -167,8 +167,8 @@ def _review(ledger, inputs, folder, key, tex, pdf, artifacts, checks, *,
             "Set supported=false for any required method correction, with precise reasons."))
         payload["artifacts"] = {k: dict(output=v["output"], task={n: x for n, x in v["task"].items()
                                                    if n != "dependencies"}) for k, v in artifacts.items()}
-        if len(canonical(comparison)) <= 1_400_000:
-            method = ledger.ask(key + "/method", "paper_alignment", comparison, Finding).model_dump()
+        method = partitions.compare(ledger, key, comparison)
+        if method is not None:
             payload["method_review"] = method
             payload["instruction"] = (
                 "Bind numeric claims to the reproduced outputs. The full source was separately audited. "
