@@ -426,6 +426,14 @@ data, requested files, audit findings, operands, budget, previous failures,
 critics and evidence requirements remain unchanged. A running claim or
 unconfirmed timeout cannot authorize this transition.
 
+If that compact generation also times out before any worker execution,
+the same confirmed-discard procedure can spend a remaining program slot
+on two to five independent function bodies for the unchanged task. Those
+functions are assembled without executing them on the host. One worker
+runs the combined program within the original limits. The same specification
+reviewer and critic check the complete program. A function is never promoted
+as its own experiment. No extra peer votes or experiment slots are created.
+
 For deterministic project checks, include a reviewed `verify_revision.py`
 at the root of the frozen materials. This reserved file runs as experimental
 code in the same isolated, offline worker on each compiled candidate.

@@ -147,7 +147,7 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
     ask = ledger.ask
     publish(folder / "plan.json", canonical(plan))
     results = []
-    compact = False
+    compact = functions = False
     for index, task in enumerate(plan.tasks, 1):
         identifier = f"{key}/task-{index}"
         files = list(task.files)
@@ -155,7 +155,10 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
         use_edits = False
         for attempt in range(4):
             name = f"{identifier}/attempt-{attempt}"
-            if use_edits:
+            if functions:
+                from .fragments import build
+                source = build(ledger, inputs, folder, name, task, common, files, verified, failure)
+            elif use_edits:
                 proposal = repair_program(ask, name, task, inputs.excerpts(files), failure,
                                           inputs.config.experiment_seconds)
                 publish(folder / f"task-{index}-attempt-{attempt}-edits.json", canonical(proposal))
@@ -208,6 +211,10 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                         if verified is None or compact:
                             raise IntegrityError("Unexpected reconciliation transition")
                         compact = True
+                    if discard.next_action == "functions":
+                        if verified is None or not compact:
+                            raise IntegrityError("Unconfirmed compact reconciliation")
+                        functions = True
                     use_edits = discard.next_action == "edits"
                     continue
             if source.additional_files:

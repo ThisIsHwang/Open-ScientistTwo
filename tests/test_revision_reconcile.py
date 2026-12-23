@@ -89,7 +89,8 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
         assert not any(r.startswith("peer_") for r in calls)
 
 
-def test_compact_coder_needs_explicit_discard_and_keeps_original_task(project, tmp_path):
+@pytest.mark.parametrize("split", [False, True])
+def test_compact_coder_needs_explicit_discard_and_keeps_original_task(project, tmp_path, split):
     from scientisttwo.backends import BackendError
     from scientisttwo.revision.dispatch import confirm_discard
     from scientisttwo.revision.ledger import confirm_timeout
@@ -104,11 +105,17 @@ def test_compact_coder_needs_explicit_discard_and_keeps_original_task(project, t
                   issues=["missing evidence"], all_paths=["example.py"])
 
     def invoke(role, inputs, schema):
-        if role == "rebuttal_coder":
+        if role == "rebuttal_planner":
+            assert split and inputs["task"] == plan.tasks[0].model_dump()
+            payload = dict(parts=[dict(objective="Half", files=["example.py"], evidence_ids=["prior"])] * 2)
+        elif "assigned" in inputs:
+            assert inputs["selected_inputs"] == original and inputs["files"] == attempts[-1]["files"]
+            payload = dict(body="return dict(results=[1], checks=[True], limitations=[])")
+        elif role == "rebuttal_coder":
             attempts.append(inputs)
             if len(attempts) == 1:
                 payload = dict(code="# Need source material", rationale="source", additional_files=["example.py"])
-            elif len(attempts) <= 3:
+            elif len(attempts) <= 3 + int(split):
                 raise BackendError("Codex invocation timed out. Response discarded.")
             else:
                 payload = dict(code="# Synthetic reconciliation", rationale="test", additional_files=[])
@@ -141,8 +148,18 @@ def test_compact_coder_needs_explicit_discard_and_keeps_original_task(project, t
         with pytest.raises(BackendError, match="Blocked"):
             run()
         confirm_discard(store, before, before[-1]["key"], vars(config))
+        if split:
+            with pytest.raises(BackendError, match="timed out"):
+                run()
+            compact = verify_operations(store)
+            with pytest.raises(BackendError, match="Blocked"):
+                run()
+            confirm_discard(store, compact, compact[-1]["key"], vars(config))
         expected = run()
         assert expected == run(True) and len(executed) == 1
+        if split:
+            assert "def _part_1(" in executed[0] and "copy.deepcopy(verified_inputs)" in executed[0]
+            compile(executed[0], "fixture", "exec")
         assert len(attempts) == 4 and attempts[1] == attempts[2]
         assert "manuscript" not in attempts[-1] and "archive_notes" not in attempts[-1]
         for field in ("task", "scope", "verified_inputs", "issues", "files", "all_paths", "previous"):

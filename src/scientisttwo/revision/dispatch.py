@@ -104,6 +104,13 @@ def _next_program(row, request):
     if not isinstance(previous, dict):
         return None
     if (role == "rebuttal_coder" and re.fullmatch(
+            r"model/round-[0-9]{3}/reconcile/task-[1-3]/attempt-[1-2]/code/[0-3]", key)
+            and inputs.get("task") and inputs.get("verified_inputs") and inputs.get("scope")
+            and isinstance(inputs.get("files"), dict) and set(previous) <= {"reason"}
+            and all(isinstance(value, str) for value in previous.values())
+            and "manuscript" not in inputs and "archive_notes" not in inputs):
+        return "functions"
+    if (role == "rebuttal_coder" and re.fullmatch(
             r"model/round-[0-9]{3}/reconcile/task-[1-3]/attempt-[0-2]/code/[1-3]", key)
             and inputs.get("task") and inputs.get("verified_inputs") and inputs.get("scope")
             and isinstance(inputs.get("files"), dict) and set(previous) <= {"reason"}
