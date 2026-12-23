@@ -182,10 +182,11 @@ def inspect_run(inputs, output):
                     if any(v["earlier_id"] for v in report["remaining"]):
                         info["can_recover_prior"] = True
                 if store.get(prior.STOP):
-                    from ..store import digest
-                    record = dict(boundary=store.get(RESOLUTION), prefix=digest(canonical(rows)))
-                    if not store.get(prior.PRIOR) or store.json(store.get(prior.STOP)) != record:
-                        raise IntegrityError("Prior evidence stop changed")
+                    from .findings import FINAL_KEY
+                    if not store.get(prior.PRIOR):
+                        raise IntegrityError("Missing prior evidence boundary")
+                    prefix(store, rows, bound, after_prior=True)
+                    info["prior_comparison_recorded"] = bool(store.get(FINAL_KEY))
                 if not store.get(prior.PRIOR) or store.get(prior.STOP):
                     if result or store.get(bound["phase"].split("/")[0] + "/revision"):
                         raise IntegrityError("Invalid resolution stop")

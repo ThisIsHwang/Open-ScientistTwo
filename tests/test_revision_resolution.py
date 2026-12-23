@@ -148,3 +148,33 @@ def test_historical_source_requires_exact_reexecution_and_applicability(tmp_path
             assert prior.require_links(extra, audit)
             audit.links.append(Link(line=1, literal="3", pointer="/results/x", scale="identity", evidence_id=name))
             assert not prior.require_links(extra, audit)
+
+
+def test_diagnosis_is_scoped_to_its_own_stop(tmp_path):
+    from contextlib import closing
+    from scientisttwo.store import IntegrityError, Store, canonical, digest
+    from scientisttwo.revision.resolve import BOUND
+    from scientisttwo.revision.prior import STOP
+    from scientisttwo.revision.findings import prefix, FINAL_KEY
+
+    with closing(Store(tmp_path / "store")) as store:
+        store.set(BOUND, "bound")
+        stop = dict(phase="round-001/reconcile")
+        base = [dict(key="model/round-001/numbers-resolution-6/audit/0")]
+        store.set(STOP, store.put_json(dict(boundary="bound", prefix=digest(canonical(base)))))
+        rows = base + [dict(key="model/round-001/reconcile/resolution/diagnose-prior/0")]
+        assert prefix(store, rows, stop, after_prior=True)[0] == base
+        with pytest.raises(IntegrityError):
+            prefix(store, rows, stop)
+        with pytest.raises(IntegrityError):
+            prefix(store, rows + [dict(key="model/round-001/peer/0")], stop, after_prior=True)
+        data = dict(original=[], remaining=[])
+        path = store.root / stop["phase"] / "resolution" / "comparison-prior.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(canonical(data))
+        store.set(FINAL_KEY, store.put_json(dict(stop=store.get(STOP), comparison=data,
+                                                 operations=digest(canonical(rows)))))
+        assert prefix(store, rows, stop, after_prior=True)[0] == base
+        path.write_bytes(b"{}")
+        with pytest.raises(IntegrityError):
+            prefix(store, rows, stop, after_prior=True)

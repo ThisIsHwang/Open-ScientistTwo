@@ -540,7 +540,10 @@ reviewed implementation update. The report maps each initial finding
 to an advisory disposition and each remaining issue to its cause and
 possible prior source. The command does not authorize edits, alter the
 stop, publish a draft, promote measurements or dispatch a peer vote.
-Repeated invocations use the same diagnosis receipts.
+Repeated invocations use the same diagnosis receipts. If a historical
+source is subsequently verified and a new draft fails, the command
+compares that later audit in a separate record. It cannot run a second
+source recovery or overwrite the earlier comparison.
 
 #### Strengthen evidence after an exhausted numerical reconciliation
 

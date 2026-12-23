@@ -14,6 +14,7 @@ from .numeric import _number
 from .resolve import BOUND, FAILED, FIT, LAYOUT_FAILED, AMENDMENTS, boundary, complete
 
 KEY = "revision/numeric-comparison"
+FINAL_KEY = "revision/prior-comparison"
 
 
 class Original(Record):
@@ -52,20 +53,24 @@ def validate(report, old, new, earlier):
                 raise AgentOutputError("Invalid historical reference") from exc
 
 
-def prefix(store, rows, stop):
+def prefix(store, rows, stop, *, after_prior=False):
     """Only the finite comparison requests may follow a stopped resolution."""
-    marker = LAYOUT_FAILED if store.get(FIT) else FAILED
+    from .prior import STOP as PRIOR_STOP
+    marker = PRIOR_STOP if after_prior else LAYOUT_FAILED if store.get(FIT) else FAILED
     size = len(rows)
     name = stop["phase"] + "/resolution/diagnose"
+    if after_prior:
+        name += "-prior"
     while size and rows[size - 1]["key"].startswith("model/" + name + "/"):
         size -= 1
     if not store.get(marker) or store.json(store.get(marker)) != dict(
             boundary=store.get(BOUND), prefix=digest(canonical(rows[:size]))):
         raise IntegrityError("Invalid resolution stop")
-    ref = store.get(KEY)
+    ref = store.get(FINAL_KEY if after_prior else KEY)
     if ref:
         record = store.json(ref)
-        path = store.root / stop["phase"] / "resolution" / "comparison.json"
+        path = store.root / stop["phase"] / "resolution" / (
+            "comparison-prior.json" if after_prior else "comparison.json")
         if (record["stop"] != store.get(marker) or not size < len(rows)
                 or record["operations"] != digest(canonical(rows)) or path.is_symlink() or path.parent.is_symlink()
                 or path.read_bytes() != canonical(record["comparison"])):
@@ -79,7 +84,13 @@ def diagnose(ledger):
     stop = boundary(store, rows)
     if not stop:
         raise IntegrityError("Expected a numerical resolution")
-    frozen, name, marker = prefix(store, rows, stop)
+    from .prior import PRIOR, STOP, split
+    after_prior = bool(store.get(STOP))
+    if after_prior and not store.get(PRIOR):
+        raise IntegrityError("Missing prior evidence boundary")
+    earlier_rows = split(store, rows, stop)
+    cache = FINAL_KEY if after_prior else KEY
+    frozen, name, marker = prefix(store, rows, stop, after_prior=after_prior)
     key = stop["phase"].split("/")[0]
     if store.get(key + "/revision"):
         raise IntegrityError("Cannot diagnose an accepted resolution")
@@ -107,8 +118,10 @@ def diagnose(ledger):
     tags = [r["key"].split("/")[2].removeprefix("numbers-") for r in frozen
             if r["key"].startswith(f"model/{key}/numbers-resolution-") and "/audit/" in r["key"]
             and r["status"] == "success"]
-    if not tags:
-        raise IntegrityError("No resolution audit available")
+    if not tags or after_prior and not any(
+            r["key"].startswith(f"model/{key}/numbers-resolution-") and "/audit/" in r["key"]
+            and r["status"] == "success" for r in frozen[len(earlier_rows):]):
+        raise IntegrityError("No new resolution audit available")
     current, outstanding = read(tags[-1], sub)
     earlier = {i: out["output"] for i, _, _, out in _retained(store, frozen, int(key.split("-")[1]))}
     answer = ledger.ask(name, "numerical_auditor", dict(
@@ -127,12 +140,12 @@ def diagnose(ledger):
         outstanding=outstanding, measured=current["measured"], earlier=earlier,
         stop=store.get(marker)), Comparison,
         validator=lambda v: validate(v, len(initial), len(outstanding), earlier))
-    publish(sub / "comparison.json", canonical(answer))
+    publish(sub / ("comparison-prior.json" if after_prior else "comparison.json"), canonical(answer))
     result = dict(stop=store.get(marker), operations=digest(canonical(verify_operations(store))),
                   comparison=answer.model_dump())
-    if not store.get(KEY):
-        store.set(KEY, store.put_json(result))
-    if store.json(store.get(KEY)) != result:
+    if not store.get(cache):
+        store.set(cache, store.put_json(result))
+    if store.json(store.get(cache)) != result:
         raise IntegrityError("Comparison changed on replay")
     summary = dict(original=dict(Counter(x.disposition for x in answer.original)),
                    remaining=dict(Counter(x.kind for x in answer.remaining)),

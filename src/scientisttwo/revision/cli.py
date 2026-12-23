@@ -294,7 +294,7 @@ def diagnose_numbers(manifest: Path, output: Path, allow_live: bool = False, res
     from .ledger import Ledger
     inputs = Inputs(manifest)
     report = inspect_run(inputs, output)
-    if not allow_live or report["state"] != "numeric_resolution_exhausted" or report.get("can_fit_resolution") or report.get("prior_measurements_bound"):
+    if not allow_live or report["state"] != "numeric_resolution_exhausted" or report.get("can_fit_resolution"):
         raise typer.BadParameter("Expected --allow-live and a stopped numerical resolution with an audit")
     login = run_process(["codex", "login", "status"], 30)
     if login.code or "ChatGPT" not in login.stdout + login.stderr:
