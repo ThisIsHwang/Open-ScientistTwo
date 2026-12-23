@@ -219,3 +219,57 @@ def test_worker_distinguishes_invalid_outputs_without_publishing_them(project, m
         assert not result["ok"] and problem in result["error"] and "output" not in result
     else:
         assert result["ok"] and result["output"] == json.loads(stdout)
+
+
+@pytest.mark.parametrize("outcome", ["ok", "timeout", "exhausted"])
+def test_section_fit_returns_to_remaining_amendment_slots(project, tmp_path, monkeypatch, outcome):
+    from scientisttwo.revision import reconcile
+    from scientisttwo.revision.fit import SectionFitExhausted
+
+    project.config = project.config.model_copy(update={"pages": 1})
+    parent = project.tex
+    failed = parent.replace("Initial missing evidence.", "Reported 44.")
+    failure = NumericalMismatch(["Missing scalar."], failed, failed.encode())
+    name = "round-000/reconcile/task-1"
+    calls = []
+
+    def invoke(role, inputs, schema):
+        calls.append(role)
+        if role == "draft_enhancer":
+            if len(calls) > 1:
+                assert inputs["previous_attempt"]["fitting_draft_characters"] == len(failed)
+            text = ("Long draft " * len(calls) + "6." if outcome == "exhausted" or len(calls) == 1
+                    else "Corrected value 6.")
+            payload = dict(edits=[dict(start_line=5, end_line=5, replacement=text)],
+                           evidence_used=[name], response_to_review="Corrected")
+        else:
+            assert role == "numerical_auditor"
+            payload = dict(links=[dict(line=5, literal="6", evidence_id=name, pointer="/results/x",
+                                       scale="identity")], context_only=[], issues=[])
+        return AgentResult(model=project.config.model, backend="test", synthetic=True, payload=payload, usage={})
+
+    def compile_paper(tex, seconds):
+        if "Long draft" in tex:
+            raise ValueError("Compiled 2 pages, require 1. Rebalance the text.")
+        return tex.encode()
+
+    def reject(*args, **kwargs):
+        if outcome == "timeout":
+            raise RuntimeError("Compilation timed out")
+        raise SectionFitExhausted()
+
+    monkeypatch.setattr(reconcile, "section_fit", reject)
+    with closing(Store(tmp_path / "store")) as store:
+        workflow.bind(store, project, False, verify_numbers=True)
+        ledger = Ledger(store, project.config, SimpleNamespace(invoke=invoke, synthetic=True))
+        args = (ledger, project, SimpleNamespace(compile=compile_paper), store.root, "round-000", parent,
+                failure, [dict(id=name, valid=True, measured=dict(results=dict(x=6)))], "")
+        if outcome == "ok":
+            result = reconcile._amend(*args)
+            ledger.replay = True
+            assert reconcile._amend(*args) == result
+            assert calls == ["draft_enhancer", "draft_enhancer", "numerical_auditor"]
+        else:
+            with pytest.raises(RuntimeError, match="timed out" if outcome == "timeout" else "exhausted"):
+                reconcile._amend(*args)
+            assert calls == ["draft_enhancer"] * (1 if outcome == "timeout" else 3)

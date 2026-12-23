@@ -292,6 +292,10 @@ def prose_blocks(tex):
             if sum(len(lines[j-1]) for j in indexes) >= 100}
 
 
+class SectionFitExhausted(RuntimeError):
+    """No acceptable output from the bounded set of section edits."""
+
+
 def section_fit(ledger, worker, folder, key, tex, original, parent, cfg, evidence, compile_once, visible,
                 *, prefix=""):
     """One bounded pass over disjoint paragraphs; never move across structural TeX."""
@@ -372,4 +376,4 @@ def section_fit(ledger, worker, folder, key, tex, original, parent, cfg, evidenc
             publish(folder / (prefix + "page-fit-selected.json"),
                     canonical({**binding, "pass": tag, "pdf": digest(pdf)}))
             return candidate, pdf
-    raise RuntimeError("No verified section fit. No new review dispatched.")
+    raise SectionFitExhausted("No verified section fit. No new review dispatched.")

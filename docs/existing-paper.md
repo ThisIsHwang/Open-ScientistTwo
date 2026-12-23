@@ -424,7 +424,10 @@ as such. Neither constitutes new independent validation. Reconciliation
 cannot supply unavailable measurements, prove source authenticity or turn
 an exploratory comparison into a confirmed result.
 
-The writer has up to three edits of the rejected draft. The original
+The writer has up to three edits of the rejected draft. Exhausting the
+paragraph fitter on one overlong edit returns the measured overflow and
+lengths to the writer within those three attempts. It does not re-run
+evidence checks or suppress compilation timeouts or integrity errors. The original
 rejection and separate `reconcile/` receipts remain available. The controller
 requires a distinct, compilable correction, exact literal coverage on changed
 lines, and a measured link to a reconciliation result. In these new checks,

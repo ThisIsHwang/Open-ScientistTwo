@@ -1,6 +1,6 @@
 """One bounded evidence reconciliation inside an existing peer revision."""
 from ..store import IntegrityError, canonical, digest
-from .fit import overflow, section_fit
+from .fit import SectionFitExhausted, overflow, section_fit
 from .ledger import publish
 from .numeric import NumericalMismatch, changed_numbers, verify_draft
 from .stages import Plan, Revision, apply_edits, compile_once, run_plan, visible
@@ -109,8 +109,22 @@ def _amend(ledger, inputs, worker, folder, key, parent, failure, evidence, limit
             if not overflow(rejection["problem"], cfg.pages):
                 feedback = dict(edits=proposal.model_dump(), **rejection)
                 continue
-            candidate, pdf = section_fit(ledger, worker, folder, key, candidate, candidate, parent, cfg,
-                                         evidence, compile_once, visible, prefix=tag + "-")
+            try:
+                candidate, pdf = section_fit(ledger, worker, folder, key, candidate, candidate, parent, cfg,
+                                             evidence, compile_once, visible, prefix=tag + "-")
+            except SectionFitExhausted:
+                seen.add(visible(candidate))
+                feedback = dict(edits=proposal.model_dump(), problem=rejection["problem"],
+                                fitting_draft_characters=len(base), rejected_characters=len(candidate),
+                                correction=(
+                                    "The bounded paragraph fitter also failed. Submit complete replacements "
+                                    "against the ORIGINAL numbered draft. That draft fits. Keep the same "
+                                    "number of rows and display lines or fewer. Cut redundant explanations "
+                                    "and repeated precision, consolidate table cells and captions, and aim "
+                                    "below the fitting draft length. Preserve supported results, adverse "
+                                    "evidence, limitations and exact source scope. Do not alter page layout, "
+                                    "margins, fonts or spacing. Do not obscure unresolved claims."))
+                continue
         body = visible(candidate)
         earlier = ledger.store.get("reviewed/" + digest(body.encode()))
         if (body in seen or pdf == failure.pdf or earlier and not (ledger.replay and earlier == following)):
