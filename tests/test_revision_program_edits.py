@@ -185,3 +185,87 @@ def test_program_discard_requires_remaining_slot_and_matching_parent():
     engineer = dict(role="full_set_engineer", inputs=dict(plan={"fixed": True}, previous={}, files={}))
     assert _next_program(method, engineer) == "generate"
     assert _next_program(dict(method, key="model/round-004/method/comparison-3/code/3"), engineer) is None
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_assemble_only_an_unfilled_last_slot(project, tmp_path, monkeypatch, timeout):
+    from scientisttwo.revision.dispatch import _action
+    from scientisttwo.revision.screening import enable
+    from scientisttwo.revision.stages import Plan, run_plan
+
+    diag = dict(diagnostic_categories=["network"], event_error_codes=[],
+                stdout_sha256="a" * 64, stderr_sha256="b" * 64)
+    error = "Codex reported a failed turn; " + json.dumps(diag, sort_keys=True)
+    config = project.config.model_copy(update={"model_seconds": 0})
+    task = dict(question="test?", design="fixed population", files=["example.py"])
+    plan = Plan(tasks=[task], limitations="fixture")
+    common = dict(manuscript=project.tex, all_paths=sorted(project.files),
+                  author_requirements=config.author_guidelines, review={"question": "test?"})
+    calls, attempts, executions = [], [], []
+
+    def invoke(role, inputs, schema):
+        calls.append(role)
+        if role == "rebuttal_planner":
+            assert inputs["task"] == task and inputs["all_paths"] == common["all_paths"]
+            assert inputs["scope"]["requirements"] == config.author_guidelines
+            payload = dict(parts=[dict(objective=f"control {n}", files=["example.py"], evidence_ids=[])
+                                  for n in range(2)])
+        elif role == "rebuttal_coder" and "assigned" in inputs:
+            assert inputs["task"] == task and inputs["files"] == {"example.py": "x = 1"}
+            payload = dict(body="return dict(results=[1], checks=[True], limitations=[])")
+        elif role == "rebuttal_coder":
+            attempts.append(inputs)
+            if len(attempts) == 7 and timeout:
+                raise BackendError("Codex invocation timed out. Response discarded.")
+            if len(attempts) > 3:
+                raise BackendError(error)
+            payload = dict(code="# More materials required", rationale="source", additional_files=["example.py"])
+        elif role == "paper_rules":
+            payload = dict(supported=True, reason="test", corrections=[])
+        else:
+            assert role == "experiment_critic" and inputs["task"] == task
+            payload = dict(valid=True, explanation="test")
+        return AgentResult(model=config.model, backend="fixture", synthetic=True, payload=payload, usage={})
+
+    def execute(code, seconds):
+        assert "import json\nverified_inputs = {}\n" in code and "def _part_1" in code
+        compile(code, "fixture", "exec")
+        executions.append(code)
+        return dict(ok=True, source=digest(code.encode()), output={"results": [2]})
+
+    monkeypatch.setattr("scientisttwo.revision.ledger.time.sleep", lambda _: None)
+    worker = SimpleNamespace(inputs=project, invoke=invoke, synthetic=True, experiment=execute)
+    with closing(Store(tmp_path / "campaign")) as store:
+        store.set("revision/input", store.put_json(dict(project=dict(config=config.model_dump()))))
+        def run(replay=False):
+            ledger = Ledger(store, config, worker)
+            ledger.historical = enable(store, verify_operations(store))
+            ledger.replay = replay
+            return run_plan(ledger, project, worker, store.root, "round-000", plan, common)
+
+        with pytest.raises(BackendError):
+            run()
+        rows = verify_operations(store)
+        op = rows[-1]["key"]
+        assert op.endswith("attempt-3/code/3") and not executions
+        with pytest.raises(IntegrityError, match="four failed"):
+            _action(store, dict(rows[-1], request_hash="a" * 64), store.json(store.get("request/" + op)))
+        if timeout:
+            confirm_discard(store, rows, op, vars(config))
+        else:
+            path = tmp_path / "network.json"
+            path.write_text(json.dumps(dict(operation=op, diagnostic=diag)))
+            confirm_network_discard(store, rows, path)
+        outcome = run()
+        assert run(True) == outcome and len(executions) == 1
+        assert outcome[0][0]["valid"] and calls[-2:] == ["paper_rules", "experiment_critic"]
+        after = verify_operations(store)
+        assert after[:len(rows)] == rows
+        assert after[len(rows)]["key"].endswith("/attempt-3/functions/layout/0")
+        assert [r["key"] for r in after if r["kind"] == "experiment"] == ["experiment/round-000/task-1/attempt-3"]
+        assert not any("attempt-4/" in r["key"] for r in after)
+        with pytest.raises(IntegrityError, match="used implementation"):
+            if timeout:
+                confirm_discard(store, rows, op, vars(config))
+            else:
+                confirm_network_discard(store, rows, path)

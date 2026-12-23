@@ -104,6 +104,14 @@ def _next_program(row, request):
     if not isinstance(previous, dict):
         return None
     if (role == "rebuttal_coder" and re.fullmatch(
+            r"model/round-[0-9]{3}/task-[1-3]/attempt-3/code/3", key)
+            and inputs.get("task") and inputs.get("manuscript") and isinstance(inputs.get("files"), dict)
+            and isinstance(inputs.get("all_paths"), list)
+            and set(previous) <= {"reason", "archive_update"}
+            and all(isinstance(value, str) for value in previous.values())):
+        # No new slot. An unfilled final slot can deliver one program in parts.
+        return "assemble"
+    if (role == "rebuttal_coder" and re.fullmatch(
             r"model/round-[0-9]{3}/reconcile/task-[1-3]/attempt-[1-2]/code/[0-3]", key)
             and inputs.get("task") and inputs.get("verified_inputs") and inputs.get("scope")
             and isinstance(inputs.get("files"), dict) and set(previous) <= {"reason"}
@@ -163,14 +171,37 @@ def _network_rewrite(row, request, result, diagnostic):
                                      (False, "Codex exited with status 1; response discarded; ")))
 
 
+def _action(store, row, request):
+    action = _next_program(row, request)
+    if action == "assemble":
+        prefix = row["key"].rsplit("/", 1)[0]
+        attempts = store.db.execute(
+            "SELECT key, status, request_hash FROM live_operations WHERE key GLOB ? ORDER BY rowid",
+            (prefix + "/*",)).fetchall()
+        if ([tuple(r) for r in attempts] != [(f"{prefix}/{i}", "failed", row["request_hash"]) for i in range(4)]
+                or digest(canonical(request)) != row["request_hash"]):
+            raise IntegrityError("Function assembly requires four failed dispatches of the same program request")
+    return action
+
+
+def _unexecuted(store, row, request):
+    if _next_program(row, request) != "assemble":
+        return
+    slot = row["key"].removeprefix("model/").rsplit("/code/", 1)[0]
+    if store.db.execute("SELECT 1 FROM live_operations WHERE key=? OR key GLOB ? LIMIT 1",
+                        ("experiment/" + slot, "model/" + slot + "/functions/*")).fetchone():
+        raise IntegrityError("Cannot reopen a used implementation slot")
+
+
 def confirm_network_discard(store, rows, path):
     diagnostic = _read_diagnostic(rows, path)
     row = rows[-1]
     request = store.json(store.get("request/" + row["key"]))
     if not _network_rewrite(row, request, store.json(row["result_ref"]), diagnostic):
         raise IntegrityError("Expected an exhausted rewrite with an exact network failure receipt")
+    _unexecuted(store, row, request)
     store.cache("revision/discarded-rewrite/" + row["key"], row,
-                {"terminated": True, "next": _next_program(row, request), "network": diagnostic})
+                {"terminated": True, "next": _action(store, row, request), "network": diagnostic})
 
 
 def confirm_discard(store, rows, operation, config):
@@ -180,15 +211,16 @@ def confirm_discard(store, rows, operation, config):
     request = store.json(store.get("request/" + operation))
     if not discarded_rewrite(row, request, store.json(row["result_ref"]), config):
         raise IntegrityError("No eligible discarded program with a remaining design attempt")
+    _unexecuted(store, row, request)
     store.cache("revision/discarded-rewrite/" + operation, row,
-                {"terminated": True, "next": _next_program(row, request)})
+                {"terminated": True, "next": _action(store, row, request)})
 
 
 def discard_action(store, row, request, result, config):
     marker = store.cached("revision/discarded-rewrite/" + row["key"], row)
     if marker is None:
         return None
-    expected = {"terminated": True, "next": _next_program(row, request)}
+    expected = {"terminated": True, "next": _action(store, row, request)}
     if marker == expected and discarded_rewrite(row, request, result, config):
         return expected["next"]
     if (isinstance(marker, dict) and marker == dict(expected, network=marker.get("network"))

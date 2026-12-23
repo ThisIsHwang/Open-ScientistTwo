@@ -207,16 +207,22 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                         "added files. Keep the original task and report provenance and any limitations."))
                     continue
                 except DiscardedProgram as discard:
-                    if discard.next_action == "compact":
-                        if verified is None or compact:
-                            raise IntegrityError("Unexpected reconciliation transition")
-                        compact = True
-                    if discard.next_action == "functions":
-                        if verified is None or not compact:
-                            raise IntegrityError("Unconfirmed compact reconciliation")
-                        functions = True
-                    use_edits = discard.next_action == "edits"
-                    continue
+                    if discard.next_action == "assemble":
+                        from .fragments import build
+                        if verified is not None or attempt != 3:
+                            raise IntegrityError("Unexpected supplementary assembly")
+                        source = build(ledger, inputs, folder, name, task, common, files, None, failure)
+                    else:
+                        if discard.next_action == "compact":
+                            if verified is None or compact:
+                                raise IntegrityError("Unexpected reconciliation transition")
+                            compact = True
+                        if discard.next_action == "functions":
+                            if verified is None or not compact:
+                                raise IntegrityError("Unconfirmed compact reconciliation")
+                            functions = True
+                        use_edits = discard.next_action == "edits"
+                        continue
             if source.additional_files:
                 files = source.additional_files + files
                 failure = dict(reason="Requested sources now supplied where available. Return runnable code.")

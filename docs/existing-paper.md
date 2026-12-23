@@ -253,6 +253,20 @@ result for the discarded slot. A missing or inconsistent execution receipt
 for an existing source cannot authorize a fresh implementation. Exhausting
 the final program slot cannot create more attempts.
 
+One bounded delivery fallback applies to an unfilled final supplementary
+slot. If all four dispatches of the identical full-program request failed,
+the last one has an exact confirmed timeout or network receipt, and there
+is no source to repair, the corresponding discard command can authorize
+assembly in that slot. The planner partitions the same fixed task into
+two to five independent functions. The planner and coders receive the
+task, protocol requirements and selected archive context. The original
+request remains sealed. The controller joins the functions for one worker
+execution, followed by the original compliance screen and experiment critic.
+All planning and coding calls count against the same budget and deadline.
+There is no fifth slot, repeat of an executed program, new hypothesis or
+additional review. Failed assembly cannot supply evidence. An interrupted
+assembly resumes from the existing function receipts.
+
 If the fourth dispatch ends with a failed Codex turn or a discarded
 status-1 exit and status reports `inspect_failed_call`, check that the local process group has exited.
 For a network-only failure, pass `--discard-network-rewrite FILE` to
