@@ -91,7 +91,7 @@ def lookup(ledger, cache, title):
     return None
 
 
-def references(ledger, inputs, folder, key, tex):
+def references(ledger, inputs, folder, key, tex, *, authorities=None):
     items = bibliography(inputs, tex)
     if not items:
         return dict(status="unverified", missing=[], verified={}, review=None)
@@ -110,13 +110,25 @@ def references(ledger, inputs, folder, key, tex):
                 if hit:
                     verified[name] = hit
 
+    if authorities:
+        from .authority import resolve
+        for name, identifier in sorted(authorities.items()):
+            if len(items.get(name, [])) != 1:
+                raise ValueError("Expected a unique active authority key")
+            entry = items[name][0]
+            record = resolve(ledger, identifier, _title(entry), entry)
+            if record:
+                verified[name] = dict(cited_version=record, index_record=verified.get(name))
+
     def validate(review):
         if sorted(review.checked_keys) != list(items):
             raise AgentOutputError("Inspect every active key once")
 
     missing = sorted(items.keys() - verified.keys())
     review = ledger.ask(key + "/references", "paper_references", dict(
-        instruction=PAPER_PROMPTS["paper_references"], manuscript=tex, bibliography=items,
+        instruction=PAPER_PROMPTS["paper_references"] + (
+            " For conflicting bylines prefer a verified cited version over index metadata. "
+            "An artifact repository is not a paper. Check its owner and version." if authorities else ""), manuscript=tex, bibliography=items,
         cited_keys=list(items), verified=verified, unresolved=missing), ReferenceFinding,
         validator=validate).model_dump()
     status = "unverified" if missing else "pass" if finding_cleared(review) else "fail"

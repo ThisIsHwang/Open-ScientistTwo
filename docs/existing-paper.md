@@ -546,3 +546,57 @@ size, margins or page count. This consumes normal model and time budgets.
 The selected candidate goes through the same compilation and optional numerical
 audit as other fitted revisions. This procedure cannot guarantee semantic
 equivalence or turn a failed scientific check into acceptance.
+
+### Audit a fixed submission again
+
+Use a new output directory and a separate reproduction project. This command never invokes a writer,
+changes a peer decision or grants a new experiment budget to the old campaign.
+
+```sh
+scientisttwo revision reaudit study/project.json new-audit \
+    --allow-live --allow-experiments --allow-literature-network
+```
+
+Supply the usual project, including paper/manuscript.tex, its original paper/manuscript.pdf,
+and materials/. Put any additional offline data under archives/NAME/. Each archive is mounted
+alone as /src. All archives including materials must be used. Put programs and expected outputs
+under bundle/, together with a bundle/audit.json like this one.
+
+```json
+{
+  "tex": "<SHA-256 of manuscript.tex>",
+  "pdf": "<SHA-256 of manuscript.pdf>",
+  "trials": {
+    "baseline": {
+      "archive": "materials",
+      "program": "compute.py",
+      "task": {"protocol": "Recompute each fold and its aggregate under the frozen split."},
+      "dependencies": ["scoring.py"],
+      "expected": "original-output.json"
+    }
+  }
+}
+```
+
+Programs must produce the normal results/checks JSON. Expected outputs are compared in full.
+If expected is omitted, the same program executes twice and both results must match. This
+tests repeatability only. Reading a historical record does not establish a fresh measurement.
+Include all relevant upstream sources as text dependencies relative to the selected archive.
+These are sent to the reviewers together with tasks, programs, protocol excerpts and outputs.
+Only supply shareable, credential-free material. The PDF is hash-bound, not recompiled.
+
+Optional bindings are a list of observation_id, metric (a /results/ JSON pointer), field,
+percent and zero-based positions from revision.coverage.spans. They are independently checked.
+Use aggregate with percent true for ratios scaled by 100 and aggregate_percent with percent
+false for archived percentage units. A conflict remains visible even when other numbers lack
+evidence. A proposal alone cannot establish a pass.
+
+Optional authorities maps active bibliography keys to exact public identifiers in their entries.
+After ordinary indexed search, the controller can check a cited arXiv or ACL Anthology URL,
+a public Hugging Face model URL, or a DOI via Crossref. Responses and conflicting index
+records remain in the audit. Repository creation and commit dates can differ.
+
+Repeat the command with the identical package to resume. All roles use high reasoning.
+The ledger freezes the study, budget and implementation and refuses changed inputs.
+Use --resume-with-fix only after checking an implementation change. Inspect coe.json and its
+report and scores.details references. The result stands only if all four checks pass.

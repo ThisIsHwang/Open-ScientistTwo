@@ -178,3 +178,28 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
             replay_schedule(store, inputs, backend, worker, resume_with_fix=resume_with_fix)
             authorize_resolution(store, inputs)
         run(store, inputs, backend, worker, resume_with_fix=resume_with_fix)
+
+
+@app.command()
+def reaudit(manifest: Path, output: Path, allow_live: bool = False, allow_experiments: bool = False,
+            allow_literature_network: bool = False, resume_with_fix: bool = False):
+    """Re-execute a frozen study and audit the exact TeX/PDF pair without invoking a writer."""
+    from .reaudit import Frozen, run as audit_only
+
+    if not (allow_live and allow_experiments and allow_literature_network):
+        raise typer.BadParameter("Requires --allow-live --allow-experiments --allow-literature-network")
+    inputs = Frozen(manifest)
+    if (output.is_symlink() or output.resolve().is_relative_to(inputs.root)
+            or (output / "campaign.sqlite").is_symlink()
+            or (output.exists() and any(output.iterdir()) and not (output / "campaign.sqlite").is_file())):
+        raise typer.BadParameter("Use a separate new or matching audit directory")
+    login = run_process(["codex", "login", "status"], 30)
+    if login.code or "ChatGPT" not in login.stdout + login.stderr:
+        raise typer.BadParameter("Use a local Codex CLI session signed in via ChatGPT")
+    require_search_credentials("openalex_s2")
+    if inputs.config.free_index_only:
+        check_allowance()
+    Worker(inputs).check()
+    with locked_store(output) as store:
+        backend = CodexBackend(store.root, inputs.config.model, allow_live=True, route_writing=True)
+        audit_only(store, inputs, backend, resume_with_fix=resume_with_fix)
