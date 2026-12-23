@@ -9,6 +9,7 @@ from pydantic import Field, StrictInt
 from ..live.output_contracts import AgentOutputError
 from ..models import Record
 from ..store import IntegrityError, canonical, digest
+from .fit import fit, overflow, SectionFitExhausted
 from .ledger import publish, verify_operations
 from .numeric import NumericalMismatch, OPT_IN, changed_numbers, verify_draft
 from .reconcile import AMENDMENTS, STOP, rejection_receipt
@@ -17,7 +18,10 @@ from .strengthen import Check, _run
 
 BOUND = "revision/numeric-resolution"
 FAILED = "revision/numeric-resolution-failed"
+FIT = "revision/numeric-resolution-layout"
+LAYOUT_FAILED = "revision/numeric-resolution-layout-failed"
 LIMIT = 3
+POST_FIT = 2
 FINAL = f"numbers-reconcile-{AMENDMENTS - 1}.json"
 
 
@@ -47,6 +51,39 @@ def boundary(store, rows, *, activating=False):
     if activating:
         store.set(BOUND, store.put_json(binding))
     return stop
+
+
+def layout_boundary(store, rows, stop, pages, *, activate=False):
+    """A legacy stop can finish typesetting only if no resolution draft reached audit."""
+    saved = store.get(FIT)
+    if not saved and not store.get(FAILED):
+        return False
+    if activate and saved:
+        raise IntegrityError("Layout already activated")
+    size = store.json(saved)["operations"] if saved else len(rows)
+    if (not 0 < size <= len(rows) or not store.get(FAILED) or store.json(store.get(FAILED)) !=
+            dict(boundary=store.get(BOUND), prefix=digest(canonical(rows[:size])))):
+        raise IntegrityError("Invalid resolution stop")
+    prefix = stop["phase"] + "/resolution"
+    refs = []
+    for n in range(LIMIT):
+        record = store.db.execute("SELECT input_hash, output_ref FROM calls WHERE key=?",
+                                  (f"{prefix}/attempt-{n}/build",)).fetchone()
+        if not record or not pages or not overflow(store.json(record["output_ref"])["problem"], pages):
+            if activate or saved:
+                raise IntegrityError("Expected only resolution page overflows")
+            return False
+        refs.append(dict(record))
+    if not re.fullmatch(f"model/{prefix}/attempt-{LIMIT-1}/write/[0-3]", rows[size-1]["key"]):
+        if saved or activate:
+            raise IntegrityError("Unexpected dispatch after resolution overflow")
+        return False
+    expected = dict(stop=store.get(FAILED), operations=size, builds=refs)
+    if saved and store.json(saved) != expected:
+        raise IntegrityError("Layout recovery inputs changed")
+    if activate:
+        store.set(FIT, store.put_json(expected))
+    return True
 
 
 class Finding(Record):
@@ -136,7 +173,14 @@ def resolve(ledger, inputs, worker, folder, key, parent, failed, evidence, limit
     draft = base
     feedback = {}
     following = f"round-{int(key.split('-')[1]) + 1:03d}"
-    for n in range(LIMIT):
+    can_fit = not store.get(FAILED) or bool(store.get(FIT))
+    if store.get(FIT):
+        layout_boundary(store, verify_operations(store), stop, cfg.pages)
+    only_overflow = True
+    fitted = False
+    for n in range(LIMIT + POST_FIT):
+        if n >= LIMIT and not fitted:
+            break
         name = f"{prefix}/attempt-{n}"
         proposal = ledger.ask(name + "/write", "draft_enhancer", dict(
             instruction=(
@@ -175,8 +219,30 @@ def resolve(ledger, inputs, worker, folder, key, parent, failed, evidence, limit
                 if ledger.replay:
                     raise IntegrityError("Unrecorded resolution build failure") from exc
                 rejection = store.cache(name + "/build", binding, dict(problem=str(exc)[:2800]))
-            feedback = dict(**rejection, rejected=proposal.model_dump(), prior=feedback.get("issues", []))
-            continue
+            only_overflow = only_overflow and bool(cfg.pages) and overflow(rejection["problem"], cfg.pages)
+            if not (can_fit and (n == LIMIT - 1 and only_overflow or
+                                  n >= LIMIT and cfg.pages and overflow(rejection["problem"], cfg.pages))):
+                feedback = dict(**rejection, rejected=proposal.model_dump(), prior=feedback.get("issues", []))
+                continue
+            # Fit only the proposal frozen by this exact build. Preserve the writer's numbers.
+            fit_dir = sub / f"fit-{n}"
+            if fit_dir.is_symlink():
+                raise IntegrityError("Invalid resolution layout folder")
+            fit_dir.mkdir(exist_ok=True)
+            original = apply_edits(draft, proposal, evidence, correction=True)
+            cfg.job(original)
+            try:
+                candidate, pdf = fit(ledger, worker, fit_dir, key, original, parent, cfg, rejection["problem"],
+                                     evidence, compile_once, visible, prefix=f"resolution-{n}-")
+            except SectionFitExhausted:
+                break
+            body = visible(candidate)
+            prior = store.get("reviewed/" + digest(body.encode()))
+            if (body in seen or pdf == failed.pdf or prior and not (ledger.replay and prior == following)
+                    or not changed_numbers(parent, candidate)):
+                raise IntegrityError("Resolution fit repeated an earlier draft or lost measurements")
+            fitted = True
+        only_overflow = False
         seen.add(body)
         draft = candidate
         try:
@@ -201,10 +267,11 @@ def resolve(ledger, inputs, worker, folder, key, parent, failed, evidence, limit
         if not feedback["issues"]:
             return draft, pdf
     record = dict(boundary=store.get(BOUND), prefix=digest(canonical(verify_operations(store))))
-    if store.get(FAILED):
-        if store.json(store.get(FAILED)) != record:
+    marker = LAYOUT_FAILED if store.get(FIT) else FAILED
+    if store.get(marker):
+        if store.json(store.get(marker)) != record:
             raise IntegrityError("Numeric resolution stop changed")
     elif not ledger.replay:
-        store.set(FAILED, store.put_json(record))
-        ledger.status("numeric_resolution_exhausted", phase=prefix, attempts=LIMIT)
+        store.set(marker, store.put_json(record))
+        ledger.status("numeric_resolution_exhausted", phase=prefix, attempts=n + 1)
     raise RuntimeError("Numerical resolution exhausted. No new review dispatched.")

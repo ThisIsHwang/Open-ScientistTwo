@@ -10,7 +10,7 @@ from .coe import audit_key
 from . import audit_continuation as continuation
 from .numeric import OPT_IN
 from .reconcile import AMENDMENTS, STOP as RECONCILIATION_STOP, rejection_receipt
-from .resolve import BOUND as RESOLUTION, FAILED, FINAL, boundary
+from .resolve import BOUND as RESOLUTION, FAILED, FINAL, FIT, LAYOUT_FAILED, boundary, layout_boundary
 from .screening import BOUNDARY
 from .strengthen import BOUND, validate_boundary
 from ..research.coe import DIMENSIONS, result_stands
@@ -162,10 +162,16 @@ def inspect_run(inputs, output):
         bound = boundary(store, rows)
         if bound:
             info["resolution_bound"] = True
-            if store.get(FAILED):
+            eligible = layout_boundary(store, rows, bound, inputs.config.pages)
+            if store.get(FIT):
+                info["resolution_layout_bound"] = True
+            elif eligible:
+                info["can_fit_resolution"] = True
+            marker = LAYOUT_FAILED if store.get(FIT) else FAILED
+            if store.get(marker):
+                expected = dict(boundary=store.get(RESOLUTION), prefix=digest(canonical(rows)))
                 if (result or store.get(bound["phase"].split("/")[0] + "/revision")
-                        or store.json(store.get(FAILED)) != dict(boundary=store.get(RESOLUTION),
-                                                                 prefix=digest(canonical(rows)))):
+                        or store.json(store.get(marker)) != expected):
                     raise IntegrityError("Invalid resolution stop")
                 state, action = "numeric_resolution_exhausted", "inspect_amendments"
                 info.update(phase=bound["phase"] + "/resolution")

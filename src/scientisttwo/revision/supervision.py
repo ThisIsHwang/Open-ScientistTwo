@@ -68,6 +68,41 @@ def boundary(store, rows, *, enable=False, coding_seconds=None):
     return expected
 
 
+DIRECT = "revision/direct-replay-prefix"
+
+
+def direct_prefix(store, rows, *, migrate=False):
+    """A direct-only implementation can have run after an older supervision activation."""
+    saved = store.get(DIRECT)
+    if not saved and not migrate:
+        return 0
+    versions = store.get("revision/versions", [])
+    n = len(versions) if not saved else store.json(saved)["versions"]
+    if not 1 < n <= len(versions):
+        raise IntegrityError("Missing prior implementation history")
+    older = versions[:n]
+    record = store.json(older[-1])
+    if ("revision/supervision.py" in record or "revision/ledger.py" not in record
+            or not any("revision/supervision.py" in store.json(v) for v in older[:-1])):
+        raise IntegrityError("Expected a documented direct implementation after supervision")
+    size = len(rows) if not saved else store.json(saved)["operations"]
+    policy = boundary(store, rows)
+    if (not policy or not policy["operations"] <= size <= len(rows)
+            or any("/strategy/" in row["key"] for row in rows[:size])):
+        raise IntegrityError("Invalid direct replay prefix")
+    if not saved and store.db.execute(
+            "SELECT 1 FROM calls WHERE key GLOB 'recovery-plan/*' OR key GLOB 'recovery-capacity/*' LIMIT 1"
+            ).fetchone():
+        raise IntegrityError("Cannot treat supervised decisions as direct calls")
+    expected = dict(operations=size, versions=n, history=digest(canonical(older)),
+                    policy=store.get(BOUND), prefix=digest(canonical(rows[:size])))
+    if saved and store.json(saved) != expected:
+        raise IntegrityError("Direct replay history changed")
+    if not saved:
+        store.set(DIRECT, store.put_json(expected))
+    return size
+
+
 def classify(role, inputs):
     """Only a failed scientific or editorial artifact may trigger a planner."""
     if role == "rebuttal_coder":

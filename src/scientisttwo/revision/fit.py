@@ -58,8 +58,8 @@ def proposals(tex, plan):
     return accepted
 
 
-def fit(ledger, worker, folder, key, tex, parent, cfg, problem, evidence, compile_once, visible):
-    plan = ledger.ask(key + "/page-fit", "draft_enhancer", dict(
+def fit(ledger, worker, folder, key, tex, parent, cfg, problem, evidence, compile_once, visible, *, prefix=""):
+    plan = ledger.ask(key + "/" + prefix + "page-fit", "draft_enhancer", dict(
         instruction=(
             "The last substantive revision compiled but overflowed. Supply up to 48 independent shorter "
             "versions of long prose lines, ranked by safe space savings. Aim for a total reduction of "
@@ -81,7 +81,7 @@ def fit(ledger, worker, folder, key, tex, parent, cfg, problem, evidence, compil
             targets = space_targets(tex, original)
             if not targets:
                 break
-            plan = ledger.ask(f"{key}/{tag}", "draft_enhancer", dict(
+            plan = ledger.ask(f"{key}/{prefix}{tag}", "draft_enhancer", dict(
                 instruction=(
                     "The preceding prose reductions still overflowed. Use the per-line target lengths below. "
                     "Rewrite the listed paragraphs much more concisely using the manuscript language. "
@@ -98,12 +98,15 @@ def fit(ledger, worker, folder, key, tex, parent, cfg, problem, evidence, compil
                 excess_characters_vs_fitting_parent=len(tex)-len(parent), targets=targets), Fit)
             publish(folder / f"{tag}.json", canonical(plan))
         candidate, pdf, reason = _build(ledger, worker, folder, key, tex, parent, cfg, plan, tag,
-                                        compile_once, visible, original)
+                                        compile_once, visible, original, prefix=prefix)
         if pdf is not None:
             return candidate, pdf
         if not reason or not overflow(reason, cfg.pages):
             break
         tex, problem = candidate, reason
+    if prefix and (reason is None or overflow(reason, cfg.pages)):
+        return section_fit(ledger, worker, folder, key, tex, original, parent, cfg, evidence,
+                           compile_once, visible, prefix=prefix)
     if reason and overflow(reason, cfg.pages):
         for changed, placement in placements(tex):
             identity = digest(visible(placement).encode())
@@ -146,7 +149,7 @@ def space_targets(tex, original):
     return targets[:48]
 
 
-def _build(ledger, worker, folder, key, tex, parent, cfg, plan, tag, compile_once, visible, original):
+def _build(ledger, worker, folder, key, tex, parent, cfg, plan, tag, compile_once, visible, original, *, prefix=""):
     changes = proposals(tex, plan)
     if tag != "page-fit":
         # Cumulative safeguards also apply across passes.
@@ -167,7 +170,7 @@ def _build(ledger, worker, folder, key, tex, parent, cfg, plan, tag, compile_onc
         following = f"round-{int(key.removeprefix('round-')) + 1:03d}"
         if prior and prior != following:
             raise IntegrityError("Page fit cannot repeat a reviewed manuscript")
-        record = f"{key}/{tag}/{n}"
+        record = f"{key}/{prefix}{tag}/{n}"
         binding = dict(source=digest(candidate.encode()), plan=digest(canonical(plan)), pages=cfg.pages)
         rejected = ledger.store.cached(record, binding)
         if rejected is not None:

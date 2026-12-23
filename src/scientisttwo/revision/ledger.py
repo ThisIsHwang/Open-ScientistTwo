@@ -287,9 +287,10 @@ class Ledger:
         self.extension = None
         self.historical = None
         self.budget = Budget(store, config)
-        from .supervision import boundary
+        from .supervision import boundary, direct_prefix
         self.supervised = boundary(store, rows)
-        self.before_supervision = {r["key"] for r in rows[:self.supervised["operations"]]} if self.supervised else set()
+        before = direct_prefix(store, rows) or (self.supervised["operations"] if self.supervised else 0)
+        self.before_supervision = {r["key"] for r in rows[:before]}
         self.source_inputs = getattr(backend, "revision_inputs", None)
 
     def _claim(self, operation, kind, request):

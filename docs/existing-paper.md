@@ -518,6 +518,17 @@ is a literal count mismatch, one localized audit can replace the affected
 rows. Both reports are saved. The full counter and signed pointer checks
 run again and distinct prior measurement bindings must survive. A separate
 audit must confirm closure of each original finding and no regressions.
+If all three proposals overflow without reaching numerical review, the
+controller fits prose in the last sealed proposal under separate fit keys.
+The same TeX guards and exact page count apply. Only diagnostics after
+a successful fit can trigger up to two targeted corrections within this
+pass. Older runs showing `can_fit_resolution` use `--resume-with-fix` once
+to bind the stopped prefix and the three exact page-limit receipts. Existing
+executed checks and proposals remain frozen. The supervised runner can
+replay a direct-only implementation after a prior supervision boundary
+when both versions are recorded and no supervision decisions were used.
+It seals that prefix without expanding the exemption to future operations.
+
 Failure ends at `numeric_resolution_exhausted`. No extra peer votes,
 meta rounds, budget, deadline changes or automatic retries of a closed
 resolution pass are authorized.

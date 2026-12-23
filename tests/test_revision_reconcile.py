@@ -18,9 +18,11 @@ def test_grouped_literature_values_preserve_sign_and_precision():
 
 
 @pytest.mark.parametrize("case", ["pass", "claim", "source", "spec", "critic", "context",
-                                  "resolved", "unresolved", "regressed"])
+                                  "resolved", "unresolved", "regressed", "fitted"])
 def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, case):
     calls = []
+    if case == "fitted":
+        project.config = project.config.model_copy(update={"pages": 1})
     name = "round-000/reconcile/task-1"
     parent = project.tex
     failed = parent.replace("Initial missing evidence.", "Findings show 44.")
@@ -45,8 +47,12 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
             payload = dict(supported=True, reason="check", corrections=["invalid"] if case == "spec" else [])
         elif role == "experiment_critic":
             payload = dict(valid=case != "critic", explanation="Derived from original inputs")
+        elif role == "draft_enhancer" and "eligible_lines" in inputs:
+            payload = dict(alternatives=[dict(line=5, text="Derived half in units is 1,200." + " Details." * 9)])
         elif role == "draft_enhancer":
             text = "Derived half in units is 1,200." + " Details." * calls.count(role)
+            if case == "fitted" and calls.count(role) > 3:
+                text += " Excess." * 10
             payload = dict(edits=[dict(start_line=5, end_line=5, replacement=text)],
                            evidence_used=["original", name], response_to_review="Corrected")
         else:
@@ -57,7 +63,7 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
             payload = dict(issues=[], links=[link], context_only=[])
             if case == "context":
                 payload.update(links=[], context_only=[dict(line=5, literals=["1200"], explanation="context")])
-            if case == "claim" or (case in ("resolved", "unresolved", "regressed")
+            if case == "claim" or (case in ("resolved", "unresolved", "regressed", "fitted")
                                    and calls.count("draft_enhancer") <= 3):
                 payload["issues"].append("Unsupported conclusion")
             if case == "source":
@@ -79,11 +85,16 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
         folder.mkdir()
         store.set("round-000/verdict", store.put_json({"test": True}))
 
+        def compile_fixture(tex, seconds):
+            if "Excess." in tex:
+                raise ValueError("Compiled 2 pages, require 1. Rebalance the text.")
+            return tex.encode()
+
         def run(replay=False):
             ledger = Ledger(store, project.config, SimpleNamespace(invoke=invoke, synthetic=True))
             ledger.historical, ledger.replay = hist, replay
             return recover(ledger, project, SimpleNamespace(inputs=project, experiment=execute,
-                           compile=lambda tex, seconds: tex.encode()), folder, "round-000", parent,
+                           compile=compile_fixture), folder, "round-000", parent,
                            evidence, failure)
         if case == "pass":
             result = run()
@@ -110,13 +121,13 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
                     run(True)
                 assert before == calls
                 assert summary["can_resolve_numbers"]
-                if case in ("resolved", "unresolved", "regressed"):
+                if case in ("resolved", "unresolved", "regressed", "fitted"):
                     from scientisttwo.revision.resolve import boundary
                     original = verify_operations(store)
                     boundary(store, original, activating=True)
                     with pytest.raises(IntegrityError):
                         boundary(store, original, activating=True)
-                    if case == "resolved":
+                    if case in ("resolved", "fitted"):
                         result = run()
                         assert len(result[2]) == 2
                         after = calls[:]

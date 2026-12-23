@@ -17,7 +17,7 @@ from .extension import authorize_extension
 from .paths import authorize_resolution
 from .project import Inputs
 from .recovery import inspect_run
-from .resolve import boundary
+from .resolve import boundary, layout_boundary
 from .sandbox import Worker
 from .strengthen import ENABLED, activate
 from .workflow import SCHEDULE, bind, run, run_schedule as replay_schedule
@@ -123,6 +123,7 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
     if output.exists() and any(output.iterdir()) and not (output / "campaign.sqlite").is_file():
         raise typer.BadParameter("Use an empty or previously initialized output directory")
     continuing = (output / "campaign.sqlite").exists()
+    resume_layout = False
     if (cached_literature_only or continue_edits) and not continuing:
         raise typer.BadParameter("An existing campaign is required")
     if continuing:
@@ -142,8 +143,9 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
             raise typer.BadParameter("Expected an unextended failed reconciliation and --resume-with-fix")
         if resolve_numbers and (not report.get("can_resolve_numbers") or not resume_with_fix):
             raise typer.BadParameter("Expected a failed final numerical audit and --resume-with-fix")
+        resume_layout = resume_with_fix and report.get("can_fit_resolution") and not recovering
         if (report["state"] in {"reconciliation_exhausted", "numeric_resolution_exhausted"}
-                and not resolve_numbers):
+                and not resolve_numbers and not resume_layout):
             raise typer.BadParameter("All reconciliation drafts rejected. Inspect the amendment reports.")
         if report["state"] == "evidence_exhausted" and not strengthen_evidence:
             raise typer.BadParameter("No validated evidence after all attempts. Inspect the evidence report.")
@@ -180,13 +182,15 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
     worker = Worker(inputs)
     worker.check()
     with locked_store(output) as store:
-        if strengthen_evidence or resolve_numbers:
+        if strengthen_evidence or resolve_numbers or resume_layout:
             verify_numbers = True
         if recovering or all_high or verify_numbers:
             bind(store, inputs, resume_with_fix, verify_numbers=verify_numbers)
             rows = verify_operations(store)
             if resolve_numbers:
                 boundary(store, rows, activating=True)
+            if resume_layout:
+                layout_boundary(store, rows, boundary(store, rows), inputs.config.pages, activate=True)
             if retry_terminated_timeout is not None:
                 confirm_timeout(store, retry_terminated_timeout)
             if retry_interrupted_call is not None:

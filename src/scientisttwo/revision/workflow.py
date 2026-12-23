@@ -83,6 +83,10 @@ def bind(store, inputs, resume_with_fix, *, verify_numbers=False):
         store.set(POLICY, store.put_json(dict(historical=historical)))
     bind_numbers(store, verify_numbers, store.json(versions[-1]) if versions else {})
     if changed:
+        from .supervision import BOUND, direct_prefix
+        if (resume_with_fix and versions and store.get(BOUND)
+                and "revision/supervision.py" not in store.json(versions[-1])):
+            direct_prefix(store, verify_operations(store), migrate=True)
         store.set("revision/versions", versions + [store.put_json(files)])
     return store.json(schedule)
 
