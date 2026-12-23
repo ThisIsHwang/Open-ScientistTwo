@@ -264,6 +264,14 @@ frozen request and prior ledger for any execution or earlier assembly,
 even if a new file request obscured a previous execution. The same
 single-worker execution, screening, critic and budgets apply.
 
+For an already executed supplementary program, `can_edit_next` instead
+allows the same explicit timeout discard to switch the next existing slot
+to numbered line edits. The task, source text and digest must match the
+immediately preceding execution. A failed execution, rules rejection or
+critic request remains in the recorded history. The complete edited program
+must run and pass all applicable checks. Neither optional path is selected
+by a normal retry or by an unconfirmed network failure.
+
 One bounded delivery fallback applies to an unfilled final supplementary
 slot. If all four dispatches of the identical full-program request failed,
 the last one has an exact confirmed timeout or network receipt, and there

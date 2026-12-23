@@ -12,7 +12,7 @@ from .screening import BOUNDARY
 from .strengthen import BOUND, validate_boundary
 from ..research.coe import DIMENSIONS, result_stands
 from .paths import method_name, result_name, verify_resolution
-from .dispatch import can_split, discarded_rewrite, high_start, discard_action
+from .dispatch import can_edit, can_split, discarded_rewrite, high_start, discard_action
 from .ledger import retry_allowed, terminated_timeout, verify_operations
 from .extension import verify_extension
 from .workflow import SCHEDULE, sources
@@ -95,7 +95,7 @@ def inspect_run(inputs, output):
         counts = {kind: sum(row["kind"] == kind for row in rows) for kind in ("model", "experiment")}
         tokens = sum(row["tokens"] for row in rows)
         failed = [r for r in rows if r["status"] == "failed"]
-        split = False
+        optional = {}
         state, action = "stopped", "resume"
         if changed:
             action = "review_source_change"
@@ -118,7 +118,10 @@ def inspect_run(inputs, output):
                     action = "confirm_discarded_rewrite"
                 elif terminated_timeout(last, result, config):
                     action = "confirm_local_termination"
-                    split = can_split(store, last, request)
+                    if can_split(store, last, request):
+                        optional["can_split_next"] = True
+                    elif can_edit(store, last, request):
+                        optional["can_edit_next"] = True
         verdicts = store.db.execute(
             "SELECT count(*) FROM metadata WHERE key GLOB 'round-*/verdict'").fetchone()[0]
         # A peer score of eight closes a peer cycle, not the campaign. Only
@@ -179,7 +182,7 @@ def inspect_run(inputs, output):
                 if state == "stopped":
                     state = "coe_pending"
         return dict(**info, state=state, action=action, source_changed=changed, deadline=deadline,
-                    verdicts=verdicts, **({"can_split_next": True} if split else {}),
+                    verdicts=verdicts, **optional,
                     operations=counts, failed_operations=len(failed), observed_tokens=tokens,
                     unknown_usage=sum(r["kind"] == "model" for r in failed),
                     **({"future_effort": "high"} if high_start(store, rows) is not None else {}),

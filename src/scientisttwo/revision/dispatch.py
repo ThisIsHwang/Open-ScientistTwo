@@ -137,14 +137,17 @@ def _next_program(row, request):
         # No executed program to edit. Forfeit this slot, preserving the exact task and operands.
         return "compact"
     if role == "rebuttal_coder" and re.fullmatch(
-            r"model/round-[0-9]{3}/task-[1-3]/attempt-[0-2]/code/3", key):
+            r"model/round-[0-9]{3}/task-[1-3]/attempt-[0-2]/code/[0-3]", key):
         code = previous.get("code")
         execution = previous.get("execution", {})
         if ("/attempt-0/" not in key and isinstance(code, str) and code and isinstance(execution, dict)
                 and execution.get("source") == digest(code.encode())
                 and (execution.get("ok") is False or previous.get("critique"))):
-            return "edits"
-        if not inputs.get("task"):
+            if key.endswith("/3"):
+                return "edits"
+            if inputs.get("task") and isinstance(inputs.get("files"), dict):
+                return "edits_next"
+        if not key.endswith("/3") or not inputs.get("task"):
             return None
     elif role == "full_set_engineer" and re.fullmatch(
             r"model/round-[0-9]{3}/method/refinement-[0-9]+/comparison-[0-2]/code/[0-3]", key):
@@ -163,7 +166,7 @@ def _next_program(row, request):
 
 def discarded_rewrite(row, request, result, config, *, include_optional=True):
     action = _next_program(row, request)
-    return (bool(action) and (include_optional or action != "split_next")
+    return (bool(action) and (include_optional or action not in ("split_next", "edits_next"))
             and row["seconds"] >= config["model_seconds"]
             and result == dict(retry=False, usage=None, reason_sha256=digest(
                 b"Codex invocation timed out. Response discarded.")))
@@ -195,8 +198,29 @@ def can_split(store, row, request):
                 (row["key"], f"experiment/{task}/*", f"model/{task}/*/functions/*")).fetchone())
 
 
+def can_edit(store, row, request):
+    """Allow early line edits only against the immediately preceding task execution."""
+    if _next_program(row, request) != "edits_next" or digest(canonical(request)) != row["request_hash"]:
+        return False
+    task, slot = row["key"].removeprefix("model/").rsplit("/attempt-", 1)
+    prior = f"experiment/{task}/attempt-{int(slot[0]) - 1}"
+    receipt = store.db.execute(
+        "SELECT key, result_ref FROM live_operations WHERE kind='experiment' AND key GLOB ? "
+        "AND rowid < (SELECT rowid FROM live_operations WHERE key=?) ORDER BY rowid DESC LIMIT 1",
+        (f"experiment/{task}/*", row["key"])).fetchone()
+    if not receipt or receipt["key"] != prior:
+        return False
+    parent = store.json(store.get("request/" + prior))
+    inputs = request["inputs"]
+    previous = inputs["previous"]
+    return (parent["task"] == inputs["task"] and parent["code"] == previous["code"]
+            and store.json(receipt["result_ref"])["source"] == previous["execution"]["source"])
+
+
 def _action(store, row, request):
     action = _next_program(row, request)
+    if action == "edits_next" and not can_edit(store, row, request):
+        raise IntegrityError("Line edits require the previous execution of the same task and source")
     if action == "split_next" and not can_split(store, row, request):
         raise IntegrityError("Split delivery requires an unexecuted task and the frozen request")
     if action == "assemble":
@@ -212,7 +236,7 @@ def _action(store, row, request):
 
 def _unexecuted(store, row, request):
     action = _next_program(row, request)
-    if action == "split_next":
+    if action in ("split_next", "edits_next"):
         if store.db.execute("SELECT key FROM live_operations ORDER BY rowid DESC LIMIT 1").fetchone()[0] != row["key"]:
             raise IntegrityError("Cannot reopen a used implementation slot")
         return

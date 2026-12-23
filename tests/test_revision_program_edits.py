@@ -22,8 +22,8 @@ def test_bad_source_ranges_rejected(start, end):
         edit_program("# first line\n# second line", proposal)
 
 
-@pytest.mark.parametrize("network", [False, True])
-def test_rewrite_exhaustion_consumes_slot_and_fresh_edits_must_execute_and_pass(project, tmp_path, monkeypatch, network):
+@pytest.mark.parametrize("network,dispatch", [(False, 0), (False, 1), (False, 2), (False, 3), (True, 3)])
+def test_rewrite_consumes_slot_and_fresh_edits_must_execute_and_pass(project, tmp_path, monkeypatch, network, dispatch):
     calls, programs = [], []
     diagnostic = dict(diagnostic_categories=["network"], event_error_codes=[],
                       stdout_sha256="a" * 64, stderr_sha256="b" * 64)
@@ -37,7 +37,7 @@ def test_rewrite_exhaustion_consumes_slot_and_fresh_edits_must_execute_and_pass(
             assert inputs["source"] == digest(code.encode())
             payload = dict(edits=[dict(start_line=2, end_line=2, replacement="# fixed")], rationale="test")
         elif role == "rebuttal_coder" and inputs["previous"]:
-            if calls.count(role) < 5:
+            if calls.count(role) < 2 + dispatch:
                 raise BackendError("Codex reported a failed turn")
             if network:
                 raise BackendError("Codex reported a failed turn; " + json.dumps(diagnostic, sort_keys=True))
@@ -75,6 +75,18 @@ def test_rewrite_exhaustion_consumes_slot_and_fresh_edits_must_execute_and_pass(
             confirm_network_discard(store, before, receipt)
 
         op = before[-1]["key"]
+        if dispatch < 3:
+            from scientisttwo.revision.dispatch import can_edit, _action, discarded_rewrite
+            from scientisttwo.store import canonical
+            row = before[-1]
+            req = store.json(store.get("request/" + op))
+            assert can_edit(store, row, req)
+            assert not discarded_rewrite(row, req, store.json(row["result_ref"]), vars(config), include_optional=False)
+            for changed in [dict(task={"question": "different"}), dict(previous=dict(
+                    code="wrong", execution=dict(source=digest(b"wrong"), ok=False)))]:
+                other = dict(req, inputs=dict(req["inputs"], **changed))
+                with pytest.raises(IntegrityError, match="previous execution"):
+                    _action(store, dict(row, request_hash=digest(canonical(other))), other)
         with pytest.raises(IntegrityError):
             confirm(before[-2]["key"], diagnostic)
         with pytest.raises(IntegrityError):
@@ -93,7 +105,7 @@ def test_rewrite_exhaustion_consumes_slot_and_fresh_edits_must_execute_and_pass(
         assert cycle()[0] == evidence
         assert evidence[0]["valid"] and evidence[0]["measured"] == {"results": [2]}
         assert programs == [code, "# Synthetic program\n# fixed"]
-        assert calls.count("rebuttal_coder") == 6 and calls.count("experiment_critic") == 2
+        assert calls.count("rebuttal_coder") == 3 + dispatch and calls.count("experiment_critic") == 2
         after = verify_operations(store)
         assert after[:len(before)] == before and after[len(before)]["key"].endswith("attempt-2/edits/0")
 

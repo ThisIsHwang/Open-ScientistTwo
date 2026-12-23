@@ -243,7 +243,7 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                             if verified is None or not compact:
                                 raise IntegrityError("Unconfirmed compact reconciliation")
                             functions = True
-                        use_edits = discard.next_action == "edits"
+                        use_edits = discard.next_action in ("edits", "edits_next")
                         continue
             if source.additional_files:
                 files = source.additional_files + files

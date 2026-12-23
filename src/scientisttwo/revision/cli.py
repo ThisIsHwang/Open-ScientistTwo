@@ -135,7 +135,8 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
             raise typer.BadParameter("Requires a discarded coder invocation and --resume-with-fix")
         if discard_timed_out_rewrite is not None and (
                 not (report["action"] == "confirm_discarded_rewrite"
-                     or report["action"] == "confirm_local_termination" and report.get("can_split_next"))
+                     or report["action"] == "confirm_local_termination"
+                     and (report.get("can_split_next") or report.get("can_edit_next")))
                 or report["operation"] != discard_timed_out_rewrite):
             raise typer.BadParameter("Specify the exact discarded rewrite operation")
         if report["state"] == "blocked" and not recovering:
