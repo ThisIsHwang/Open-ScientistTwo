@@ -5,8 +5,9 @@ import time
 from pathlib import Path
 
 from ..integrations.paperorchestra.cli import readonly_campaign
-from ..store import IntegrityError, canonical, digest, file_digest
+from ..store import IntegrityError, canonical, digest
 from .coe import audit_key
+from . import audit_continuation as continuation
 from .numeric import OPT_IN
 from .reconcile import AMENDMENTS, STOP as RECONCILIATION_STOP, rejection_receipt
 from .resolve import BOUND as RESOLUTION, FAILED, FINAL, boundary
@@ -104,7 +105,7 @@ def inspect_run(inputs, output):
         if ((deadline is not None and deadline <= time.time())
                 or counts["model"] >= inputs.config.max_calls
                 or counts["experiment"] >= inputs.config.max_experiments
-                or tokens >= inputs.config.token_stop_threshold):
+                or (inputs.config.token_stop_threshold is not None and tokens >= inputs.config.token_stop_threshold)):
             state, action = "budget_reached", "inspect_budget"
         if rows and rows[-1]["kind"] == "model" and rows[-1]["status"] == "failed":
             last = rows[-1]
@@ -192,14 +193,43 @@ def inspect_run(inputs, output):
                         or set(checks) != set(DIMENSIONS) or report["result_stands"] != result_stands(checks)
                         or path.is_symlink() or path.read_bytes() != canonical(report)):
                     raise IntegrityError("Invalid terminal audit")
-                suffix = bool((report.get("correction") or {}).get("applied"))
-                folder = store.root / key if suffix else store.root / f"round-{verdicts - 1:03d}"
-                for ext in ("tex", "pdf"):
-                    artifact = folder / (("corrected." if suffix else "manuscript.") + ext)
-                    if folder.is_symlink() or artifact.is_symlink() or file_digest(artifact) != report["audited"][ext]:
-                        raise IntegrityError("Audited artifact changed")
+                continuation.verify_files(store, key, report, verdicts - 1)
+                if report.get("stop_reason"):
+                    info["stop_reason"] = report["stop_reason"]
+                if "correction_history" not in report and (report.get("correction") or {}).get("applied"):
+                    info["legacy_correction"] = True
+                handoff = continuation.validate(store, key, rows, inputs.config)
+                extended = store.get("revision/" + key + "-continued")
+                if extended and not handoff:
+                    raise IntegrityError("Unbound extended audit")
+                if handoff:
+                    info.update(correction_threshold=handoff["token_stop_threshold"],
+                                continuation_pending=not bool(extended))
+                    if extended:
+                        report = store.json(extended)
+                        path = store.root / (key + "-continued.json")
+                        checks = report["coe_checks"]
+                        if (report["previous_audit"] != audit or report["terminal"] != result
+                                or report["submission"] != terminal["submission"]
+                                or report["continuation"] != store.get(continuation.marker(key))
+                                or set(checks) != set(DIMENSIONS)
+                                or report["result_stands"] != result_stands(checks)
+                                or path.is_symlink() or path.read_bytes() != canonical(report)):
+                            raise IntegrityError("Invalid extended audit")
+                        continuation.verify_files(store, key, report, verdicts - 1)
+                        info.pop("legacy_correction", None)
+                        if report.get("stop_reason"):
+                            info["stop_reason"] = report["stop_reason"]
                 info.update(coe_checks=checks, result_stands=report["result_stands"], audited=report["audited"])
-            if audit or not store.get(BOUNDARY):
+            if info.get("continuation_pending"):
+                if state != "blocked":
+                    if (deadline <= time.time() or (info["correction_threshold"] is not None
+                            and tokens >= info["correction_threshold"])
+                            or counts["model"] >= inputs.config.max_calls):
+                        state, action = "budget_reached", "inspect_budget"
+                    else:
+                        state, action = "coe_pending", "review_source_change" if changed else "resume"
+            elif audit or not store.get(BOUNDARY):
                 state, action = outcome, "inspect_result"
             else:
                 info.update(outcome=outcome, coe_pending=True)

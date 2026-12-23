@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from ..research.paper import AlignmentFinding
+from ..research.paper import AlignmentFinding, Resolution
 from ..research.score_claims import OtherLocations, ScoreLocations, occurrences
 from .numeric import _number
 
@@ -24,6 +24,10 @@ class Measurement(ScoreLocations):
 class Alignment(AlignmentFinding):
     score_claims: list[Measurement]
     other_numbers: list[Context]
+
+
+class Followup(Alignment):
+    resolutions: list[Resolution]
 
 
 def spans(tex):

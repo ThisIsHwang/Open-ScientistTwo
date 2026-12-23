@@ -34,14 +34,14 @@ def _title(item):
     return " ".join(re.sub(r"\\[A-Za-z]+|[{}]", "", title.replace("~", " ")).split()).rstrip(".")
 
 
-def bibliography(inputs, tex):
+def bibliography(inputs, tex, *, overlay=None):
     text = without_comments(tex)
     entries = {}
     for group in re.findall(r"\\bibliography\s*\{([^{}]+)\}", text):
         for name in group.split(","):
             path = name.strip().removesuffix(".bib") + ".bib"
             if path in inputs.assets:
-                body = public_text((inputs.paper / path).read_text())
+                body = overlay[path] if overlay and path in overlay else public_text((inputs.paper / path).read_text())
                 for key, item in _entries(body, _ENTRY):
                     entries.setdefault(key, []).append(item)
     for block in re.findall(r"\\begin\{thebibliography\}(.*?)\\end\{thebibliography\}", text, re.S):
@@ -76,11 +76,12 @@ def lookup(ledger, cache, title):
     if not query:
         return None
     cutoff = date.fromisoformat(ledger.config.cutoff_date) + timedelta(days=1)
+    offline = ledger.replay or getattr(getattr(ledger, "backend", None), "cached_literature_only", False)
     bundle = retrieve_literature(
         cache, LiteratureConfig(providers=["openalex_s2"], max_requests=400, max_sources=10,
                                 max_results_per_provider=5, retrieve_arxiv_html=False),
-        f"{query} before:{cutoff}", [], allow_network=True, replay_only=ledger.replay,
-        remaining=None if ledger.replay else ledger.budget.remaining,
+        f"{query} before:{cutoff}", [], allow_network=True, replay_only=offline,
+        remaining=None if offline else ledger.budget.remaining,
         transport=guarded_transport if ledger.config.free_index_only else None)
     for row in bundle["sources"]:
         if (row["metadata_status"] == "verified" and row["scholarly"] and (row["doi"] or row["arxiv_id"])
@@ -91,13 +92,26 @@ def lookup(ledger, cache, title):
     return None
 
 
-def references(ledger, inputs, folder, key, tex, *, authorities=None):
-    items = bibliography(inputs, tex)
+def references(ledger, inputs, folder, key, tex, *, authorities=None, overlay=None):
+    items = bibliography(inputs, tex, overlay=overlay)
     if not items:
         return dict(status="unverified", missing=[], verified={}, review=None)
     path = folder / "search"
-    if (path.is_symlink() or (path / "campaign.sqlite").is_symlink()
-            or (ledger.replay and not (path / "campaign.sqlite").is_file())):
+    if path.is_symlink() or (path / "campaign.sqlite").is_symlink():
+        raise IntegrityError("Invalid citation cache")
+    # A sealed parent's exact bibliography can provide index observations offline.
+    # The reviewer still checks the complete new manuscript. Never reuse the verdict.
+    snapshot = getattr(ledger, "reference_snapshot", None)
+    if snapshot and snapshot["items"] == items and snapshot["authorities"] == (authorities or {}):
+        verified = snapshot["verified"]
+    else:
+        verified = _lookup_all(ledger, path, items, authorities)
+
+    return _judge(ledger, key, tex, items, verified, authorities)
+
+
+def _lookup_all(ledger, path, items, authorities):
+    if ledger.replay and not (path / "campaign.sqlite").is_file():
         raise IntegrityError("Invalid citation cache")
     verified = {}
     with locked_store(path) as cache:
@@ -120,6 +134,10 @@ def references(ledger, inputs, folder, key, tex, *, authorities=None):
             if record:
                 verified[name] = dict(cited_version=record, index_record=verified.get(name))
 
+    return verified
+
+
+def _judge(ledger, key, tex, items, verified, authorities):
     def validate(review):
         if sorted(review.checked_keys) != list(items):
             raise AgentOutputError("Inspect every active key once")

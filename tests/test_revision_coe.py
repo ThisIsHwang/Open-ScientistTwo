@@ -11,7 +11,7 @@ from scientisttwo.revision.dispatch import confirm_interruption, confirmed_inter
 from scientisttwo.revision.ledger import Ledger, verify_operations
 from scientisttwo.revision.numeric import verify_draft
 from scientisttwo.revision.project import Inputs
-from scientisttwo.store import IntegrityError, Store, digest
+from scientisttwo.store import IntegrityError, Store, canonical, digest
 from test_existing_revision import project as project
 
 
@@ -92,8 +92,8 @@ def test_score_binding_drift_incomplete_and_missing_replay(tmp_path):
         assert status() == "fail"
 
 
-@pytest.mark.parametrize("match", [True, False])
-def test_verified_reference_correction_and_replay(project, tmp_path, monkeypatch, match):
+@pytest.mark.parametrize(("match", "edits"), [(True, 1), (True, 2), (True, 5), (False, 1)])
+def test_verified_reference_correction_and_replay(project, tmp_path, monkeypatch, match, edits):
     tex = project.tex.replace("Initial missing evidence.", (
         "Wrong method measured 5 units. " + r"\cite{paper}" + "\n" +
         r"\begin{thebibliography}{A}\bibitem{paper}Author.\newblock \href{link}{A grounded study}."
@@ -118,15 +118,20 @@ def test_verified_reference_correction_and_replay(project, tmp_path, monkeypatch
         payload = dict(supported=True, reason="Evidence", corrections=[])
         if role == "paper_alignment":
             fixed = "Actual method" in inputs["manuscript"]
-            payload.update(supported=fixed, corrections=[] if fixed else ["Fix method"], other_numbers=[],
+            if "previous_findings" in inputs:
+                payload["resolutions"] = [
+                    dict(id=i["id"], status="resolved", reason="Verified corrected method in line 5")
+                    for i in inputs["previous_findings"]]
+            payload.update(supported=fixed, corrections=[] if fixed else [f"Fix method {len(calls)}"], other_numbers=[],
                            score_claims=[dict(observation_id="project", metric="/results/0", field="aggregate",
                                               percent=False, positions=[0])])
         elif role == "paper_references":
             payload.update(checked_keys=["paper"])
         elif role == "draft_enhancer":
+            name = "Actual method" if calls.count(role) >= edits else "New method" + " revised" * calls.count(role)
             payload = dict(evidence_used=["references", "alignment"], response_to_review="Fixed",
                            edits=[dict(start_line=5, end_line=5, replacement=tex.splitlines()[4].replace(
-                               "Wrong method", "Actual method"))])
+                               "Wrong method", name))])
         else:
             assert role == "paper_rules"
         return AgentResult(model=project.config.model, backend="test", synthetic=True, usage={}, payload=payload)
@@ -144,14 +149,58 @@ def test_verified_reference_correction_and_replay(project, tmp_path, monkeypatch
         submission = dict(round=0, tex=digest(tex.encode()), pdf=digest(b"pdf"), meta="Accept")
         ref = store.put_json(dict(submission=submission, outcome="meta_accepted"))
         store.set("revision/result", ref)
-        report = coe.audit(store, project, backend, worker, set())
+        if edits == 2:
+            # Simulate a sealed legacy single-edit audit on the disposable fixture.
+            from scientisttwo.revision import audit_continuation as extension
+            with monkeypatch.context() as patch:
+                patch.setattr(coe, "count", lambda start: range(start, 2))
+                legacy = coe.audit(store, project, backend, worker, set())
+            del legacy["correction_history"]
+            old = store.put_json(legacy)
+            store.set("revision/coe", old)
+            (store.root / "coe.json").write_bytes(canonical(legacy))
+            before = verify_operations(store)
+            assert not legacy["result_stands"]
+            assert coe.audit(store, project, backend, worker, set()) == legacy
+            assert verify_operations(store) == before
+            backend.cached_literature_only = True
+            with pytest.raises(IntegrityError, match="threshold"):
+                coe.audit(store, project, backend, worker, set(), continue_edits=True, correction_threshold=1)
+            assert not store.get(extension.marker("coe"))
+            report = coe.audit(store, project, backend, worker, set(), continue_edits=True,
+                               correction_threshold=10_000_000)
+            assert project.config.token_stop_threshold == 9_000_000
+            assert store.get("revision/coe") == report["previous_audit"] == old
+            assert (store.root / "coe.json").read_bytes() == canonical(legacy)
+            assert (store.root / "coe-continued.json").read_bytes() == canonical(report)
+            after = verify_operations(store)
+            assert after[:len(before)] == before and len(after) == len(before) + 3
+            binding = extension.validate(store, "coe", after, project.config)
+            assert binding["token_stop_threshold"] == 10_000_000 and binding["operations"] == len(before)
+            with pytest.raises(IntegrityError, match="boundary"):
+                extension.validate(store, "coe", [dict(after[0], tokens=99)] + after[1:], project.config)
+            with pytest.raises(IntegrityError, match="pinned"):
+                coe.audit(store, project, backend, worker, set(), continue_edits=True, correction_threshold=12_000_000)
+            extension.verify_files(store, "coe", report, 0)
+            broken = dict(report, correction_history=report["correction_history"] + [dict(applied=False)])
+            extension.verify_files(store, "coe", broken, 0)
+            with pytest.raises(IntegrityError, match="history"):
+                extension.verify_files(store, "coe", dict(report, correction_history=[]), 0)
+        else:
+            report = coe.audit(store, project, backend, worker, set())
         assert report["result_stands"] is match
-        assert report["correction"] == dict(applied=True, reviewed_by_peer=False)
+        if match:
+            assert report["correction"] == dict(applied=True, reviewed_by_peer=False)
+            assert len(report["coe_report_refs"]) == edits + 1
+            assert (store.root / "coe" / ("corrected" + (f"-{edits}" if edits > 1 else "") + ".tex")).is_file()
+        else:
+            assert not report["correction"]["applied"] and report["coe_checks"]["reference_verification"] != "pass"
         assert report["audited"]["tex"] != submission["tex"] and store.get("revision/result") == ref
         assert (folder / "manuscript.tex").read_text() == tex
         assert coe.audit(store, project, backend, worker, set()) == report
-        assert calls == ["experiment", "paper_rules", "paper_references", "paper_alignment",
-                         "draft_enhancer", "paper_references", "paper_alignment"]
+        expected = ["experiment", "paper_rules", "paper_references", "paper_alignment"]
+        expected += ["draft_enhancer", "paper_references", "paper_alignment"] * edits
+        assert calls == expected + ([] if match else ["draft_enhancer"] * 3)
 
 
 def test_title_query_preserves_cache_and_checks_full_title(monkeypatch):

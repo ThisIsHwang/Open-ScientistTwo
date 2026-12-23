@@ -61,7 +61,7 @@ def receipt_for(ledger, url):
     store = ledger.store
     ref = store.get(key)
     if not ref:
-        if ledger.replay:
+        if ledger.replay or getattr(getattr(ledger, "backend", None), "cached_literature_only", False):
             raise IntegrityError("Missing authority receipt")
         try:
             with build_opener(ProxyHandler({}), NoRedirect()).open(

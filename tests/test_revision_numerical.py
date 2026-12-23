@@ -240,3 +240,38 @@ def test_last_overflow_refits_with_independent_numeric_audit(project, tmp_path, 
             assert (store.root / "correction-page-fit-selected.json").exists()
             assert saved.read_text() == "original"
         assert calls == ["draft_enhancer"] * 3 + ["numerical_auditor"]
+
+
+@pytest.mark.parametrize("postfit", [False, True])
+def test_writer_can_recover_after_four_distinct_compilation_problems(project, tmp_path, postfit):
+    from scientisttwo.revision.stages import correct_fitted
+
+    calls = []
+    def invoke(role, inputs, schema):
+        assert role == "draft_enhancer"
+        calls.append(role)
+        if len(calls) > 1:
+            assert inputs["previous_attempt"]["problem"] == f"Layout problem {len(calls) - 1}"
+        body = "We measured the following outcome across the entire population " + "after review " * len(calls) + "5."
+        payload = dict(edits=[dict(start_line=5, end_line=5, replacement=body)],
+                       evidence_used=["result"], response_to_review="corrected")
+        return AgentResult(model=project.config.model, synthetic=True, backend="test", payload=payload, usage={})
+
+    def compile_paper(tex, seconds):
+        if len(calls) <= 4:
+            raise ValueError(f"Layout problem {len(calls)}")
+        return tex.encode()
+
+    with closing(Store(tmp_path / "study")) as store:
+        bind(store, project, False)
+        def run(replay):
+            ledger = Ledger(store, project.config, SimpleNamespace(invoke=invoke, synthetic=True))
+            ledger.replay = replay
+            args = (ledger, project, SimpleNamespace(compile=compile_paper), store.root, "round-000", project.tex)
+            evidence = [dict(id="result", valid=True, measured={"results": [5]})]
+            if postfit:
+                return correct_fitted(*args, project.tex.replace("Initial", "Fit 6"), b"fitted", evidence, ["Wrong"])
+            return revise(*args, {}, None, evidence, "")
+        result = run(False)
+        assert result == run(True)
+        assert len(calls) == 5

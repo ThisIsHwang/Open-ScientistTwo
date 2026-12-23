@@ -1,17 +1,21 @@
 """Review-led supplementary experiments and evidence-bound manuscript edits."""
 from difflib import SequenceMatcher
+from itertools import count
 import re
 
 from pydantic import Field
 
 from ..models import Record
 from ..store import IntegrityError, canonical, digest
+from .corrections import Progress
 from .dispatch import DiscardedProgram, SOURCES_REQUESTED
+from .continuation import file_feedback, serialize_integers, supplement
 from .extension import ArchiveTransition, activate
 from .fit import fit, overflow, section_fit
 from .ledger import publish
 from .numeric import NumericalMismatch, changed_numbers, verify_draft
 from .project import public_text
+from ..research.harness import StudyHarness
 from .screening import candidate as execute_candidate
 
 
@@ -23,6 +27,11 @@ class Task(Record):
 
 class Plan(Record):
     tasks: list[Task] = Field(min_length=1, max_length=3)
+    limitations: str
+
+
+class AdaptivePlan(Record):
+    tasks: list[Task] = Field(min_length=1)
     limitations: str
 
 
@@ -102,12 +111,26 @@ def edit_program(parent, proposal):
     return Program(code=code, rationale=proposal.rationale, additional_files=[])
 
 
-def repair_program(ask, name, task, files, failure, seconds):
+def operand_body(source, verified):
+    prefix = f"import json\nverified_inputs = json.loads({canonical(verified)!r})\n"
+    if not source.startswith(prefix):
+        raise IntegrityError("Executed operand prefix changed")
+    return source[len(prefix):]
+
+
+def repair_program(ask, name, task, files, failure, seconds, *, operands=None):
     code = failure["code"]
     execution = failure["execution"]
     if execution["source"] != digest(code.encode()):
         raise IntegrityError("Repair source differs from prior execution")
+    context = {}
+    if operands is not None:
+        code = operand_body(code, operands)
+        context = dict(verified_inputs=operands, operand_policy=(
+            "The controller injects immutable verified_inputs before this numbered program. "
+            "Change only the program below. Never recreate, modify or paste the operands."))
     return ask(name + "/edits", "rebuttal_coder", dict(
+        **context,
         instruction=(
             "Repair the previous Python experiment to address the recorded failure or critique. "
             "Return only nonoverlapping edits against the numbered source. Use inclusive 1-based line "
@@ -123,14 +146,14 @@ def repair_program(ask, name, task, files, failure, seconds):
 
 
 def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, history):
-    ask = ledger.ask
+    from .supervision import grouped_plan
     common = dict(manuscript=tex, review=review, meta_review=meta,
                   author_requirements=inputs.config.author_guidelines,
                   available_materials=inputs.catalog, previous_experiments=history,
                   all_paths=sorted(inputs.files))
     if hasattr(inputs, "supplement"):
         common["additional_materials"] = inputs.supplement
-    plan = ask(key + "/plan", "rebuttal_planner", dict(
+    plan = grouped_plan(ledger, key + "/plan", dict(
         **common, instruction=(
             "Design one to three new, decisive, feasible offline supplementary experiments addressing "
             "the most consequential review requests. Plan negative controls and computational cross-checks. "
@@ -164,11 +187,22 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
     """Use the same worker, execution receipts and critics for all supplementary checks."""
     ask = ledger.ask
     publish(folder / "plan.json", canonical(plan))
+    extra = getattr(worker, "continuation", {})
+    active = extra.get("round") == key
     results = []
     compact = functions = False
     for index, task in enumerate(plan.tasks, 1):
         identifier = f"{key}/task-{index}"
         files = list(task.files)
+        # Do not change any request already submitted. Persist a per-task
+        # switch so a modern task also replays identically after interruption.
+        version_key = identifier + "/input-policy"
+        if (extra or ledger.store.get("revision/supervised")) and not ledger.store.get(version_key) and not ledger.replay and not ledger.store.get(
+                "request/model/" + identifier + "/attempt-0/code/0"):
+            ledger.store.set(version_key, "catalog-v3")
+        requested = None
+        version = ledger.store.get(version_key)
+        modern = version in ("catalog-v2", "catalog-v3")
         failure = {}
         use_edits = split_task = False
         for attempt in range(4):
@@ -214,6 +248,19 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                         "Do not paste the injected verified_inputs or repeat its initialization. State any "
                         "irrecoverable gaps in limitations. Do not reduce samples or omit mandatory checks.")
                 try:
+                    if modern:
+                        guidance = (
+                            " Only request exact entries from available_materials as separate strings. "
+                            "Binary files in all_paths are already mounted under /src, including NPZ. "
+                            "Never request binary excerpts. Use .item() for NumPy scalars and .tolist() "
+                            "for arrays before JSON encoding. Validate the final json.dumps with allow_nan=False.")
+                        if version == "catalog-v2":
+                            request["instruction"] += guidance
+                        else:
+                            prompt, sep, limit = request["instruction"].rpartition(" Time limit ")
+                            request["instruction"] = prompt + guidance + sep + limit
+                    if requested is not None:
+                        request["file_request_status"] = requested
                     source = ask(name + "/code", "rebuttal_coder", request, Program)
                 except ArchiveTransition:
                     inputs, worker = activate(inputs, worker, ledger.extension)
@@ -225,7 +272,22 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                         "added files. Keep the original task and report provenance and any limitations."))
                     continue
                 except DiscardedProgram as discard:
-                    if discard.next_action == "assemble":
+                    if discard.next_action == "operand_edits":
+                        # The failed dispatch delivered no code. Reuse its unexecuted
+                        # slot for edits to the exact screened parent; bind operands once.
+                        if verified is None:
+                            raise IntegrityError("Missing operand evidence")
+                        compact = True
+                        body = operand_body(failure["code"], verified)
+                        proposal = repair_program(ask, name, task, inputs.excerpts(files), failure,
+                                                  inputs.config.experiment_seconds, operands=verified)
+                        publish(folder / f"task-{index}-attempt-{attempt}-edits.json", canonical(proposal))
+                        try:
+                            source = edit_program(body, proposal)
+                        except ValueError as exc:
+                            failure["edit_error"] = str(exc)
+                            continue
+                    elif discard.next_action == "assemble":
                         from .fragments import build
                         if verified is not None or attempt != 3:
                             raise IntegrityError("Unexpected supplementary assembly")
@@ -245,10 +307,17 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                             functions = True
                         use_edits = discard.next_action in ("edits", "edits_next")
                         continue
+            if source.additional_files and modern:
+                paths, failure = file_feedback(inputs, source.additional_files, failure)
+                if version == "catalog-v3" and "code" not in failure:
+                    requested = {k: failure.pop(k) for k in ("requested_paths", "unresolved", "runtime_only")}
+                files = paths + files
+                continue
             if source.additional_files:
                 files = source.additional_files + files
                 failure = dict(reason=SOURCES_REQUESTED)
                 continue
+            requested = None
             code = public_text(source.code)
             protocol = task.model_dump()
             if verified is not None:
@@ -261,6 +330,23 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
             failure = dict(code=code, execution=result)
             if result["source"] != digest(code.encode()):
                 raise ValueError("Execution source changed")
+            if not result["ok"] and ((modern and verified is None) or (active and index == extra["task"] and attempt == 3)):
+                fixed = serialize_integers(code, result)
+                if fixed is not None:
+                    # Preserve the failure, issue a distinct charged execution,
+                    # then require the same independent critic as for any other code.
+                    name += "/json-repair"
+                    stem = folder / (stem.name + "-json-repair")
+                    publish(stem.with_suffix(".py"), fixed.encode())
+                    result = execute_candidate(ledger, name, worker, fixed, protocol)
+                    publish(stem.with_suffix(".json"), canonical(result))
+                    if result["source"] != digest(fixed.encode()):
+                        raise IntegrityError("Repaired execution source mismatch")
+                    failure = dict(code=fixed, execution=result)
+                    if active and index == extra["task"]:
+                        failure["extra_provenance"] = public_text(
+                            (worker.package / "runtime-log-evidence.json").read_text())
+            verdict = None
             if result["ok"]:
                 verdict = ask(name + "/check", "experiment_critic", dict(
                     instruction="Check that the code and actual output address the planned question using the "
@@ -272,14 +358,21 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                     **failure), Judgment)
                 publish(folder / f"{stem.name}-check.json", canonical(verdict))
                 failure["critique"] = verdict.explanation
-                if verdict.valid:
-                    results.append(dict(id=identifier, valid=True, question=task.question, method=source.rationale,
-                                        source=result["source"], measured=result["output"],
-                                        interpretation_limits=verdict.explanation))
-                    break
+            action = StudyHarness(ledger.store).supplement(name, result, verdict, attempt == 3)
+            if action == "admit":
+                results.append(dict(id=identifier, valid=True, question=task.question, method=source.rationale,
+                                    source=result["source"], measured=result["output"],
+                                    interpretation_limits=verdict.explanation))
+                break
         else:
             results.append(dict(id=identifier, valid=False, question=task.question,
                                 reason=failure.get("critique", "No verified execution within retry allowance")))
+    if active:
+        if not 1 <= extra["task"] <= len(plan.tasks):
+            raise IntegrityError("Invalid diagnostic task")
+        results.append(supplement(ledger, worker, folder, key, common["review"], plan.tasks[extra["task"]-1], Judgment))
+        if not results[-1]["valid"]:
+            raise RuntimeError("Independent validation needs review before manuscript revision")
     publish(folder / "evidence.json", canonical(results))
     if not any(item["valid"] for item in results):
         stop = dict(stage=key, evidence=ledger.store.put_json(results),
@@ -322,7 +415,20 @@ def revise(ledger, inputs, worker, folder, key, tex, review, meta, evidence, lim
             "matched comparison, all component removals and any adverse findings. Limit attribution "
             "to the supported controls. Preserve the original study's scope and unaffected text."
         )
-    for attempt in range(4):
+    progress = Progress()
+    for attempt in count():
+        if feedback:
+            stalled = progress.stalled(feedback)
+            # Preserve the existing escalation points and their paid receipts.
+            # Continuing an edit must never reroute a historical fit or audit.
+            if attempt >= 4:
+                if getattr(worker, "continuation", None) and not cfg.pages:
+                    cfg = cfg.model_copy(update={"pages": worker.continuation["main_pages"]})
+                if (cfg.pages and overflow(feedback["problem"], cfg.pages)
+                        or feedback["problem"].startswith("Numerical verification failed.")):
+                    break
+                if stalled:
+                    raise RuntimeError("Repeated edit failures without progress. No new review dispatched.")
         revision = ledger.ask(f"{key}/write/{attempt}", "draft_enhancer", dict(
             instruction=(
                 "Revise this manuscript for readers and respond to the reviews using only the supplied "
@@ -346,6 +452,20 @@ def revise(ledger, inputs, worker, folder, key, tex, review, meta, evidence, lim
                        evidence=digest(canonical(evidence)))
         rejection = ledger.store.cached(error_key, binding)
         if rejection is not None:
+            if rejection["problem"].startswith("Numerical verification failed."):
+                # Reconstruct every rejected numerical review offline. A cached text
+                # diagnostic cannot replace the underlying numerical evidence.
+                from .workflow import offline
+                with offline(ledger):
+                    candidate = apply_edits(tex, revision, evidence)
+                    pdf = compile_once(ledger, worker, candidate)
+                    try:
+                        verify_draft(ledger, inputs, worker, folder, key, attempt, tex, candidate, pdf, evidence)
+                    except NumericalMismatch as exc:
+                        if str(exc) != rejection["problem"] or exc.issues != rejection.get("issues", exc.issues):
+                            raise IntegrityError("Numerical rejection changed on replay") from exc
+                    else:
+                        raise IntegrityError("Recorded numerical rejection did not reproduce")
             feedback = rejection
             publish(error_path, canonical(feedback))
             continue
@@ -366,7 +486,7 @@ def revise(ledger, inputs, worker, folder, key, tex, review, meta, evidence, lim
         try:
             verify_draft(ledger, inputs, worker, folder, key, attempt, tex, candidate, pdf, evidence)
         except NumericalMismatch as exc:
-            feedback = dict(edits=revision.model_dump(), problem=str(exc))
+            feedback = dict(edits=revision.model_dump(), problem=str(exc), issues=exc.issues)
             publish(error_path, canonical(ledger.store.cache(error_key, binding, feedback)))
             continue
         return candidate, pdf
@@ -385,10 +505,10 @@ def revise(ledger, inputs, worker, folder, key, tex, review, meta, evidence, lim
     if feedback["problem"].startswith("Numerical verification failed."):
         # Reconstruct the failed check from its bound receipt even after an interrupted resume.
         candidate = apply_edits(tex, revision, evidence)
-        verify_draft(ledger, inputs, worker, folder, key, attempt, tex, candidate,
+        verify_draft(ledger, inputs, worker, folder, key, attempt - 1, tex, candidate,
                      compile_once(ledger, worker, candidate), evidence)
         raise IntegrityError("Recorded numerical rejection did not reproduce")
-    raise RuntimeError("Manuscript corrections exhausted. No new review dispatched.")
+    raise IntegrityError("Unexpected edit recovery state")
 
 
 def correct_fitted(ledger, inputs, worker, folder, key, parent, fitted, pdf, evidence, issues):
@@ -396,7 +516,14 @@ def correct_fitted(ledger, inputs, worker, folder, key, parent, fitted, pdf, evi
     cfg = inputs.config
     previous = {}
     seen = {visible(parent), visible(fitted)}
-    for attempt in range(2):
+    progress = Progress()
+    for attempt in count():
+        if previous:
+            stalled = progress.stalled(previous)
+            if attempt >= 2 and (previous["kind"] == "numbers" or overflow(previous["problem"], cfg.pages)):
+                break
+            if stalled:
+                raise RuntimeError("Repeated post-fit failures without progress. No new review dispatched.")
         tag = f"fit-fix-{attempt}"
         proposal = ledger.ask(f"{key}/{tag}/write", "draft_enhancer", dict(
             instruction=(
@@ -469,17 +596,20 @@ def correct_fitted(ledger, inputs, worker, folder, key, parent, fitted, pdf, evi
         return candidate, compiled
     if previous["kind"] == "numbers":
         raise NumericalMismatch(previous["issues"], corrected, compiled)
-    raise RuntimeError("Post-fit numerical corrections exhausted. No new review dispatched.") from None
+    raise IntegrityError("Unexpected post-fit recovery state")
 
 
-def compile_once(ledger, worker, tex):
-    key = "compiled/" + digest(tex.encode())
+def compile_once(ledger, worker, tex, *, bibliography=None):
+    source = digest(tex.encode())
+    if bibliography:
+        source = digest(canonical(dict(tex=source, bibliography=bibliography)))
+    key = "compiled/" + source
     ref = ledger.store.get(key)
     if ref:
         return ledger.store.read(ref)
     if ledger.replay:
         raise IntegrityError("Missing compiled submission during offline replay")
-    ledger.status("compiling", source=digest(tex.encode()))
+    ledger.status("compiling", source=source)
     pdf = worker.compile(tex, min(180, ledger.budget.remaining()))
     ledger.store.set(key, ledger.store.put(pdf, "pdf", "compiled-manuscript"))
     return pdf

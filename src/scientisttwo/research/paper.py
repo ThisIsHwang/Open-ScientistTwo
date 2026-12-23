@@ -44,7 +44,8 @@ class Finding(Record):
 
 def finding_cleared(finding):
     """Keep the original verdict for replay, but never waive a required correction."""
-    return finding.get("supported") is True and finding.get("corrections") == []
+    return (finding.get("supported") is True and finding.get("corrections") == []
+            and all(item.get("status") == "resolved" for item in finding.get("resolutions", [])))
 
 
 class AlignmentFinding(Finding):
@@ -58,6 +59,16 @@ class AlignmentFinding(Finding):
         "Group only numbers with the same explanation. Identify the selected method's local result. "
         "Classify every ID exactly once. Unsupported local scores require correction."
     )
+
+
+class Resolution(Record):
+    id: int = Field(ge=1, strict=True)
+    status: Literal["resolved", "open"]
+    reason: str = Field(min_length=1, description="Specific manuscript location or evidence and justification.")
+
+
+class FollowupAlignment(AlignmentFinding):
+    resolutions: list[Resolution] = Field(description="One disposition for every previous_findings ID.")
 
 
 class ReferenceFinding(Finding):

@@ -148,3 +148,23 @@ def test_retry_requires_exact_timeout_and_local_confirmation(inspect, project, m
     assert result.exit_code == 0, result.output
     report = json.loads(invoke().stdout)
     assert report["action"] == "resume" and report["failed_operations"] == report["unknown_usage"] == 1
+
+
+def test_corrections_require_exact_explicit_resume_and_sealed_audit(inspect, project, monkeypatch):
+    output, invoke = inspect
+    with locked_store(output) as store:
+        workflow.bind(store, project, False)
+    flags = ["--allow-live", "--allow-experiments", "--cached-literature-only", "--resume-with-fix"]
+    additional = ["--continue-corrections", "--correction-token-threshold", "10000000"]
+    for options in (flags + additional[1:], flags + additional, flags[:-1] + additional,
+                    flags + additional + ["--strengthen-evidence"], flags + ["--allow-literature-network"]):
+        assert invoke("resume", *options).exit_code == 2
+    observed = []
+    monkeypatch.setattr(cli, "inspect_run", lambda *a: dict(state="retained_incumbent", result_stands=False,
+                                                          legacy_correction=True, source_changed=True))
+    monkeypatch.setattr(cli, "run_process", lambda *_: SimpleNamespace(code=0, stdout="ChatGPT", stderr=""))
+    monkeypatch.setattr(cli, "Worker", lambda _: SimpleNamespace(check=lambda: None))
+    monkeypatch.setattr(cli, "CodexBackend", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(cli, "run", lambda s, i, b, w, **kw: observed.append((b.cached_literature_only, kw)))
+    assert invoke("resume", *flags, *additional).exit_code == 0
+    assert observed == [(True, dict(resume_with_fix=True, continue_edits=True, correction_threshold=10_000_000))]

@@ -66,9 +66,15 @@ def public_text(text):
     return text
 
 
+class _HistoricalProject(Project):
+    """Read existing call-and-time-only and larger explicitly bound archives."""
+    token_stop_threshold: int | None = Field(ge=1, le=100_000_000)
+
+
 class Inputs:
-    def __init__(self, manifest: Path):
-        self.config = Project.model_validate(strict_json_loads(manifest.read_text()))
+    def __init__(self, manifest: Path, *, historical=False):
+        schema = _HistoricalProject if historical else Project
+        self.config = schema.model_validate(strict_json_loads(manifest.read_text()))
         self.root = manifest.resolve().parent
         self.paper = self.root / "paper"
         self.data = self.root / "materials"

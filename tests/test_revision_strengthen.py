@@ -27,7 +27,7 @@ def test_frozen_scope_and_complete_coverage(spec):
         strengthen.validate_agenda(strengthen.Agenda(checks=[spec]), ["unverified"], {"obs": {}}, {})
 
 
-@pytest.mark.parametrize("case", ["pass", "fresh", "drift", "critic", "rules", "failed_check"])
+@pytest.mark.parametrize("case", ["pass", "fresh", "indexed", "drift", "critic", "rules", "failed_check"])
 def test_exhaustion_to_verified_augmentation(project, tmp_path, case):
     project.config = project.config.model_copy(update={"max_experiments": 20, "max_calls": 100})
     project.identity["config"] = project.config.model_dump()
@@ -44,7 +44,15 @@ def test_exhaustion_to_verified_augmentation(project, tmp_path, case):
         if role == "rebuttal_planner":
             if "findings" in inputs:
                 assert len(inputs["diagnostics_only"]) == 4
-                payload = dict(checks=[check()])
+                if case == "indexed":
+                    payload = dict(checks=[check(files=["example.py with annotation"])])
+                else:
+                    payload = dict(checks=[check()])
+            elif schema is strengthen.Selection:
+                assert case == "indexed" and len(inputs["slots"]) == 1
+                assert inputs["inventory"][0]["path"] == sorted(project.files)[0]
+                assert inputs["plan"]["checks"][0]["operands"] == ["obs"]
+                payload = dict(indices=[1])
             else:
                 payload = dict(tasks=[dict(question="Old?", design="Original plan", files=[])], limitations="")
         elif role == "rebuttal_coder":
@@ -96,7 +104,7 @@ def test_exhaustion_to_verified_augmentation(project, tmp_path, case):
         else:
             store.set(strengthen.ENABLED, True)
             before = []
-        if case in ("pass", "fresh"):
+        if case in ("pass", "fresh", "indexed"):
             output = run()
             assert "half is 6." in output[0]
             saved = calls[:]
@@ -116,7 +124,6 @@ def test_exhaustion_to_verified_augmentation(project, tmp_path, case):
             strengthen.activate(store, rows)
         with pytest.raises(IntegrityError):
             strengthen.validate_boundary(store, [dict(rows[0], tokens=500)] + rows[1:])
-
 
 @pytest.mark.parametrize("selection", [[1], [0], [3], [-1], [1, 2]])
 def test_only_catalogued_path_slots_can_change(selection):
@@ -143,3 +150,24 @@ def test_only_catalogued_path_slots_can_change(selection):
     original.checks[0].issue_ids = [3]
     with pytest.raises(AgentOutputError):
         strengthen._agenda(*args)
+
+@pytest.mark.parametrize("indices", [[1.5], ["1"], [True], [None], [], [1] * 101])
+def test_inventory_requires_bounded_strict_integers(indices):
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        strengthen.Selection(indices=indices)
+
+
+@pytest.mark.parametrize("choice,expected", [(0, ["a"]), (1, ["a"]), (2, ["a", "b"])])
+def test_repair_keeps_existing_sources_and_scope(choice, expected):
+    original = strengthen.Agenda(checks=[check(kind="archive", files=["a", "b annotation"])])
+    def ask(name, role, request, schema, validator):
+        if name.endswith("/plan"):
+            validator(original)
+        assert request["slots"] == [dict(check=1, path="b annotation")]
+        value = schema(indices=[choice])
+        validator(value)
+        return value
+    plan = strengthen._agenda(SimpleNamespace(ask=ask), "case", {}, ["one"], {"obs": {}}, {"b": "", "a": ""})
+    assert plan.checks[0].files == expected
+    assert plan.checks[0].model_dump(exclude={"files"}) == original.checks[0].model_dump(exclude={"files"})

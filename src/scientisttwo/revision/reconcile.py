@@ -88,7 +88,13 @@ def _amend(ledger, inputs, worker, folder, key, parent, failure, evidence, limit
     feedback = {}
     following = f"round-{int(key.removeprefix('round-')) + 1:03d}"
     final_failure = None
-    for n in range(AMENDMENTS):
+    # A completed revision may predate the amendment limit. Revalidate its
+    # contiguous, immutable receipts without opening an extra live slot.
+    limit = AMENDMENTS
+    if ledger.replay and ledger.store.get(key + "/revision"):
+        while ledger.store.get(f"request/model/{key}/reconcile/write/{limit}/0"):
+            limit += 1
+    for n in range(limit):
         tag = f"reconcile-{n}"
         proposal = ledger.ask(f"{key}/reconcile/write/{n}", "draft_enhancer", dict(
             instruction=(

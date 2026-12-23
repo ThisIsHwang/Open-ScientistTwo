@@ -356,6 +356,22 @@ def read_failure_reasons(directory, *, record=None):
         return []
 
 
+def resolution_error(inputs, alignment):
+    if "previous_findings" not in inputs:
+        return None
+    expected = [entry["id"] for entry in inputs["previous_findings"]]
+    items = alignment.get("resolutions", [])
+    if (not isinstance(items, list) or any(not isinstance(item, dict)
+            or type(item.get("id")) is not int or item.get("status") not in ("open", "resolved")
+            or not isinstance(item.get("reason"), str) or not item["reason"].strip() for item in items)
+            or sorted(item["id"] for item in items) != sorted(expected)):
+        return "Give each previous finding ID exactly once with status and evidence in resolutions."
+    if any(item["status"] == "open" for item in items) and (
+            alignment.get("supported") is not False or not alignment.get("corrections")):
+        return "Keep every open finding in corrections and set supported=false."
+    return None
+
+
 def mapping_error(inputs, alignment):
     """Catch malformed index bookkeeping while the reviewer can still fix it.
 

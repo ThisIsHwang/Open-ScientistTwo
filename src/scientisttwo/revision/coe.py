@@ -1,9 +1,16 @@
 """ScientistTwo §4.2 for an existing paper. The peer trajectory is read-only."""
+from itertools import count
+
+from ..live.output_contracts import AgentOutputError
 from ..research import score_claims
+from ..research.integrity import followup_inputs, required_findings, unresolved
+from ..research.paper_tools import resolution_error
 from ..research.coe import result_stands
 from ..research.manuscript import _measurement_id
-from ..research.paper import AlignmentFinding, PAPER_PROMPTS, finding_cleared
+from ..research.paper import AlignmentFinding, FollowupAlignment, PAPER_PROMPTS, finding_cleared
 from ..store import IntegrityError, canonical, digest
+from . import audit_continuation as continuation
+from .corrections import Progress
 from .extension import activate, verify_extension
 from .ledger import Ledger, publish, verify_operations
 from .numeric import _number
@@ -11,7 +18,8 @@ from .paths import result_name
 from .project import public_text
 from .references import references
 from .screening import rules, scoped
-from . import coverage, linking, partitions
+from . import bibliography as bib, coverage, linking, partitions
+from .supervision import StrategiesExhausted
 from .stages import Revision, apply_edits, compile_once
 
 
@@ -128,9 +136,9 @@ def _indexed(tex, index=score_claims.occurrences):
     return "".join(chunks) + tex[last:]
 
 
-def _review(ledger, inputs, folder, key, tex, pdf, artifacts, checks, *,
-            authorities=None, pinned=(), by_section=False):
-    refs = references(ledger, inputs, folder, key, tex, authorities=authorities)
+def _review(ledger, inputs, folder, key, tex, pdf, artifacts, checks, previous=None, *,
+            authorities=None, pinned=(), by_section=False, overlay=None):
+    refs = references(ledger, inputs, folder, key, tex, authorities=authorities, **({"overlay": overlay} if overlay else {}))
     current = scoped(ledger)
     binding = dict(tex=digest(tex.encode()), pdf=digest(pdf))
     payload = dict(instruction=PAPER_PROMPTS["paper_alignment"] + (
@@ -142,6 +150,24 @@ def _review(ledger, inputs, folder, key, tex, pdf, artifacts, checks, *,
         binding=binding, manuscript=_indexed(tex), artifacts=artifacts, checks=checks,
         protocol=inputs.excerpts([p for p in inputs.catalog if p.endswith((".md", ".txt"))], limit=24000),
         citations=dict(missing=refs["missing"], review=refs["review"]))
+    if overlay:
+        binding["bibliography"] = bib.hashes(overlay)
+        payload["citations"].update(entries=bib.bibliography(inputs, tex, overlay=overlay),
+                                    records={name: {k: v for k, v in record.items() if k != "abstract"}
+                                             for name, record in refs["verified"].items()})
+        payload["instruction"] += (
+            " Use the actual active bibliography and verified records in citations to assess earlier "
+            "bibliographic findings. An inline DOI or a TeX comment does not repair an entry. "
+            "A failed replay remains failed even when the manuscript accurately reports the failure.")
+    request = ledger.store.get("request/model/" + key + "/alignment/0")
+    if previous and (not request or "previous_findings" in ledger.store.json(request)["inputs"]):
+        payload.update(previous)
+
+    def validate(value):
+        problem = resolution_error(payload, value.model_dump())
+        if problem:
+            raise AgentOutputError(problem)
+
     if current:
         payload.update(manuscript=_indexed(tex, coverage.spans), proposed_bindings=pinned)
         payload["instruction"] = payload["instruction"].replace("field always aggregate", (
@@ -189,17 +215,25 @@ def _review(ledger, inputs, folder, key, tex, pdf, artifacts, checks, *,
         if by_section:
             alignment = linking.assess(ledger, key, tex, payload)
         else:
-            alignment = ledger.ask(key + "/alignment", "paper_alignment", payload, coverage.Alignment).model_dump()
+            schema = coverage.Followup if "previous_findings" in payload else coverage.Alignment
+            opts = {"validator": validate} if "previous_findings" in payload else {}
+            alignment = ledger.ask(key + "/alignment", "paper_alignment", payload, schema, **opts).model_dump()
         scores = coverage.verify(ledger.store, tex, alignment, artifacts, checks, pinned)
+        report = dict(binding=binding, citations=refs, alignment=alignment, scores=scores)
         if method is not None:
             if not finding_cleared(alignment) and scores["status"] == "pass":
                 scores["status"] = "unverified"
-            return dict(binding=binding, citations=refs, alignment=method, numerical_review=alignment,
-                        scores=scores)
-        return dict(binding=binding, citations=refs, alignment=alignment, scores=scores)
-    alignment = ledger.ask(key + "/alignment", "paper_alignment", payload, AlignmentFinding).model_dump()
-    return dict(binding=binding, citations=refs, alignment=alignment,
-                scores=_scores(ledger.store, tex, alignment, artifacts, checks))
+            report.update(alignment=method, numerical_review=alignment)
+        if pending := unresolved(payload, alignment):
+            report["unresolved"] = pending
+        return report
+    schema = FollowupAlignment if "previous_findings" in payload else AlignmentFinding
+    alignment = ledger.ask(key + "/alignment", "paper_alignment", payload, schema, validator=validate).model_dump()
+    report = dict(binding=binding, citations=refs, alignment=alignment,
+                  scores=_scores(ledger.store, tex, alignment, artifacts, checks))
+    if pending := unresolved(payload, alignment):
+        report["unresolved"] = pending
+    return report
 
 
 def _outcomes(report, artifacts, checks):
@@ -215,24 +249,41 @@ def _outcomes(report, artifacts, checks):
                 reference_verification=report["citations"]["status"], method_code_alignment=aligned)
 
 
-def _correct(ledger, worker, key, tex, report, artifacts):
+def _issues(report, artifacts, checks):
+    """Only manuscript problems are actionable. A Writer cannot certify a failed execution."""
+    refs = report["citations"]
+    if not report["alignment"]:
+        return []
+    citations = (refs.get("review") or {}).get("corrections", [])[:]
+    if refs["review"] and refs["status"] != "pass":
+        citations.extend("Unverified reference: " + name for name in refs["missing"])
+        if not citations:
+            citations.append(refs["review"]["reason"])
+    score = report["scores"]
+    score_fix = (score["status"] != "pass" and artifacts and all(c["reproduced"] for c in checks.values()))
+    return required_findings(dict(alignment=report["alignment"], citations=dict(corrections=citations),
+                                  mechanical_status="pass", unresolved=report.get("unresolved", []),
+                                  score_review_error=(score.get("reason") or "Unverified or contradictory reported measurement")
+                                  if score_fix else None))
+
+
+def _proposal(ledger, key, tex, report, artifacts, feedback):
     refs = report["citations"]
     ids = ["alignment", "references"]
-    proposal = ledger.ask(key + "/writer", "draft_enhancer", dict(
+    if report.get("unresolved"):
+        feedback = dict(feedback, unresolved=report["unresolved"])
+    return ledger.ask(key + "/writer", "draft_enhancer", dict(
         instruction="Correct only documented citation or method discrepancies and related text. Use verified "
         "publications and actual executed code only. Preserve template, title, language, limitations and results. "
         "Do not remove measurements to pass an audit. Give complete replacement lines (1-based, inclusive, "
         "without prefixes) against the numbered manuscript. Set evidence_used to both report IDs.",
         report_ids=ids, references=refs, alignment=report["alignment"], scores=report["scores"],
         **({"numerical_review": report["numerical_review"]} if "numerical_review" in report else {}),
-        guidelines=ledger.config.author_guidelines, artifacts=artifacts,
+        guidelines=ledger.config.author_guidelines, artifacts=artifacts, **feedback,
         manuscript="\n".join(f"{i} | {line}" for i, line in enumerate(tex.splitlines(), 1))), Revision)
-    amended = apply_edits(tex, proposal, [dict(id=k, valid=True) for k in ids], correction=True)
-    ledger.config.job(amended)
-    return amended, compile_once(ledger, worker, amended)
 
 
-def audit(store, inputs, backend, worker, historical):
+def audit(store, inputs, backend, worker, historical, *, continue_edits=False, correction_threshold=None):
     key = audit_key(store)
     terminal = store.get("revision/" + result_name(store))
     submitted = store.json(terminal)["submission"]
@@ -249,35 +300,159 @@ def audit(store, inputs, backend, worker, historical):
     ledger.replay = bool(sealed)
     ledger.historical = historical
     rows = verify_operations(store)
+    handoff = continuation.validate(store, key, rows, inputs.config)
+    if continue_edits and not sealed:
+        raise IntegrityError("A sealed legacy audit is required before continuing")
     ledger.extension = verify_extension(store, inputs, rows)
     current, artifacts, checks = _replay(ledger, inputs, worker, rows, submitted["round"], key)
     report = _review(ledger, current, folder, key, tex, pdf, artifacts, checks)
     reports = [store.put_json(report)]
     correction = None
-    reference_fix = report["citations"]["status"] != "pass" and report["citations"]["review"]
-    if report["alignment"] and (not finding_cleared(report["alignment"]) or reference_fix
-                                or report["scores"]["status"] == "fail" and all(
-                                    c["reproduced"] for c in checks.values())):
-        try:
-            amended, compiled = _correct(ledger, worker, key, tex, report, artifacts)
-        except ValueError as exc:
-            correction = dict(applied=False, problem=str(exc)[:500])
-        else:
-            publish(folder / "corrected.tex", amended.encode())
-            publish(folder / "corrected.pdf", compiled)
+    progress, invalid = Progress(), Progress()
+    seen_text, seen_pdf = {submitted["tex"]}, {submitted["pdf"]}
+    feedback = {}
+    # A sealed legacy decision keeps its original single correction. New
+    # reports include the policy in their digest, including failed attempts.
+    legacy = bool(sealed and "correction_history" not in store.json(sealed))
+    history = []
+    overlay = {}
+    attempted = set()
+
+    def repair(start, *, continuing=False):
+        nonlocal report, correction, tex, pdf, invalid, feedback, overlay
+        for n in count(start):
+            issues = _issues(report, artifacts, checks)
+            if legacy:
+                if n > 1:
+                    break
+                if report["scores"]["status"] != "fail":
+                    issues = [item for item in issues if item["kind"] != "score"]
+            if not issues:
+                break
+            if not feedback and progress.stalled({"issues": [str(i["issue"]) for i in issues]}):
+                break
+            if continuing and not continuation.enough_for_review(ledger, key, n):
+                return "correction_budget"
+            label = "corrected" if n == 1 else f"corrected-{n}"
+            operation = key if n == 1 else key + f"/edit-{n}"
+            rejected = operation + "/build-rejection"
+            # Never change a dispatched request (including its planner) on an upgrade.
+            prefix = "request/model/" + operation
+            pinned = store.get(prefix + "/writer/0") or store.get(prefix + "/writer/strategy/0")
+            choices = {}
+            if not legacy and not pinned and (not ledger.replay or store.get(prefix + "/bibliography/0")):
+                choices = bib.options(current, tex, report["citations"], overlay)
+                choices = {k: v for k, v in choices.items() if k not in attempted}
+            if choices:
+                attempted.update(choices)
+                proposal = bib.select(ledger, operation, choices, report, reports[-1])
+            else:
+                try:
+                    proposal = _proposal(ledger, operation, tex, report, artifacts, feedback)
+                except StrategiesExhausted:
+                    # The latest complete independent audit remains authoritative. A
+                    # strategy stop cannot waive any check or dispatch another review.
+                    return "recovery_strategies_exhausted"
+            binding = dict(report=reports[-1], previous=feedback, edits=digest(canonical(proposal)))
+            cached = store.cached(rejected, binding)
+            try:
+                if cached:
+                    raise ValueError(cached["problem"])
+                if choices:
+                    if not proposal.keys:
+                        raise ValueError("No supported bibliography correction selected")
+                    amended = tex
+                    derived = bib.apply(current, overlay, choices, proposal)
+                else:
+                    ids = ("alignment", "references")
+                    amended = apply_edits(tex, proposal, [dict(id=k, valid=True) for k in ids], correction=True)
+                    derived = overlay
+                ledger.config.job(amended)
+                hashes = bib.hashes(derived)
+                with bib.staged(worker, current, derived) as compiler:
+                    compiled = compile_once(ledger, compiler, amended, bibliography=hashes)
+                identity = digest(amended.encode())
+                if hashes:
+                    identity = digest(canonical(dict(tex=identity, bibliography=hashes)))
+                if not legacy and (identity in seen_text or digest(compiled) in seen_pdf):
+                    raise ValueError("Correction repeated a rejected manuscript or PDF")
+            except ValueError as exc:
+                if legacy:
+                    correction = dict(applied=False, problem=str(exc)[:500])
+                    break
+                if ledger.replay and cached is None:
+                    raise IntegrityError("Unrecorded final correction failure") from exc
+                problem = cached or store.cache(rejected, binding, dict(problem=str(exc)[:2800]))
+                correction = dict(applied=False, **problem)
+                history.append(dict(operation=operation, **correction))
+                if invalid.stalled(problem):
+                    break
+                if not choices:
+                    feedback = dict(previous_build_failure=problem)
+                # A rejected bibliography must not reset a previous Writer failure.
+                continue
+            overlay = derived
+            bib.assets(folder, label, dict(bibliography=hashes), overlay)
+            publish(folder / (label + ".tex"), amended.encode())
+            publish(folder / (label + ".pdf"), compiled)
             correction = dict(applied=True, reviewed_by_peer=False)
-            report = _review(ledger, current, folder, key + "/corrected", amended, compiled, artifacts, checks)
+            tex, pdf = amended, compiled
+            seen_text.add(identity)
+            seen_pdf.add(digest(pdf))
+            invalid, feedback = Progress(), {}
+            report = _review(ledger, current, folder, key + "/" + label, tex, pdf, artifacts, checks,
+                             previous=followup_inputs(reports[-1], issues), overlay=overlay)
             reports.append(store.put_json(report))
-    outcomes = _outcomes(report, artifacts, checks)
-    current.check()
-    result = dict(terminal=terminal, submission=submitted, audited=report["binding"], correction=correction,
-                  coe_checks=outcomes, result_stands=result_stands(outcomes), coe_report_refs=reports,
-                  executions=checks, synthetic=backend.synthetic)
+            history.append(dict(operation=operation, files=label, report=reports[-1], **correction))
+        return None
+
+    def outcome():
+        outcomes = _outcomes(report, artifacts, checks)
+        current.check()
+        result = dict(terminal=terminal, submission=submitted, audited=report["binding"], correction=correction,
+                      coe_checks=outcomes, result_stands=result_stands(outcomes), coe_report_refs=reports,
+                      executions=checks, synthetic=backend.synthetic)
+        if not legacy:
+            result["correction_history"] = history
+        return result
+
+    stop = repair(1)
+    result = outcome()
+    if stop:
+        result["stop_reason"] = stop
     ref = store.put_json(result)
     if sealed and ref != sealed:
         raise IntegrityError("CoE evidence changed on replay")
     publish(store.root / (key + ".json"), canonical(result))
-    store.set("revision/" + key, ref)
-    ledger.status("coe_complete", outcome=store.json(terminal)["outcome"], coe_checks=outcomes,
-                  result_stands=result["result_stands"], audited=result["audited"])
+    if not sealed:
+        store.set("revision/" + key, ref)
+    # A continuation gets a distinct report. The original reviewed files and
+    # legacy decision never change, even if the follow-up is interrupted.
+    if continue_edits or handoff:
+        if not legacy:
+            raise IntegrityError("Only a sealed single-edit audit can be continued")
+        if not handoff and _issues(report, artifacts, checks):
+            continuation.authorize(store, key, rows, inputs.config, correction_threshold)
+            handoff = continuation.validate(store, key, rows, inputs.config)
+        if handoff:
+            limit = handoff["token_stop_threshold"]
+            if correction_threshold is not None and correction_threshold != limit:
+                raise IntegrityError("Correction threshold is already pinned")
+            label = key + "-continued"
+            final = store.get("revision/" + label)
+            ledger.replay = bool(final)
+            ledger.budget.config = inputs.config.model_copy(update={"token_stop_threshold": limit})
+            legacy = False
+            stop = repair(2, continuing=True)
+            result = dict(outcome(), previous_audit=ref, continuation=store.get(continuation.marker(key)))
+            if stop:
+                result["stop_reason"] = stop
+            updated = store.put_json(result)
+            if final and updated != final:
+                raise IntegrityError("Extended audit changed on replay")
+            publish(store.root / (label + ".json"), canonical(result))
+            store.set("revision/" + label, updated)
+    ledger.status("coe_complete", outcome=store.json(terminal)["outcome"], coe_checks=result["coe_checks"],
+                  result_stands=result["result_stands"], audited=result["audited"],
+                  **({"stop_reason": result["stop_reason"]} if result.get("stop_reason") else {}))
     return result

@@ -107,14 +107,25 @@ def _next_program(row, request):
     if not isinstance(previous, dict):
         return None
     if (role == "rebuttal_coder" and re.fullmatch(
-            r"model/round-[0-9]{3}/task-[1-3]/attempt-[12]/code/[0-2]", key)
+            r"model/round-[0-9]{3}/reconcile/task-[1-9][0-9]*/attempt-[1-3]/code/[1-3]", key)
+            and inputs.get("task") and inputs.get("verified_inputs") and inputs.get("scope")
+            and isinstance(inputs.get("files"), dict) and isinstance(previous.get("code"), str)
+            and isinstance(previous.get("execution"), dict)):
+        code, run = previous["code"], previous["execution"]
+        header = f"import json\nverified_inputs = json.loads({canonical(inputs['verified_inputs'])!r})\n"
+        if (code.startswith(header) and 20 <= len(code[len(header):]) <= 60000
+                and digest(code.encode()) == run.get("source")
+                and (run.get("ok") is False or previous.get("critique"))):
+            return "operand_edits"
+    if (role == "rebuttal_coder" and re.fullmatch(
+            r"model/round-[0-9]{3}/task-[1-9][0-9]*/attempt-[12]/code/[0-2]", key)
             and previous == {"reason": SOURCES_REQUESTED}
             and inputs.get("task") and inputs.get("manuscript") and "review" in inputs
             and "author_requirements" in inputs and "verified_inputs" not in inputs
             and isinstance(inputs.get("files"), dict) and isinstance(inputs.get("all_paths"), list)):
         return "split_next"
     if (role == "rebuttal_coder" and re.fullmatch(
-            r"model/round-[0-9]{3}/task-[1-3]/attempt-3/code/3", key)
+            r"model/round-[0-9]{3}/task-[1-9][0-9]*/attempt-3/code/3", key)
             and inputs.get("task") and inputs.get("manuscript") and isinstance(inputs.get("files"), dict)
             and isinstance(inputs.get("all_paths"), list)
             and set(previous) <= {"reason", "archive_update"}
@@ -122,14 +133,15 @@ def _next_program(row, request):
         # No new slot. An unfilled final slot can deliver one program in parts.
         return "assemble"
     if (role == "rebuttal_coder" and re.fullmatch(
-            r"model/round-[0-9]{3}/reconcile/task-[1-3]/attempt-[1-2]/code/[0-3]", key)
+            r"model/round-[0-9]{3}/reconcile/task-[1-9][0-9]*/attempt-[0-2]/code/[0-3]", key)
             and inputs.get("task") and inputs.get("verified_inputs") and inputs.get("scope")
             and isinstance(inputs.get("files"), dict) and set(previous) <= {"reason"}
             and all(isinstance(value, str) for value in previous.values())
             and "manuscript" not in inputs and "archive_notes" not in inputs):
+        # A later task may already be compact at its first slot.
         return "functions"
     if (role == "rebuttal_coder" and re.fullmatch(
-            r"model/round-[0-9]{3}/reconcile/task-[1-3]/attempt-[0-2]/code/[1-3]", key)
+            r"model/round-[0-9]{3}/reconcile/task-[1-9][0-9]*/attempt-[0-2]/code/[1-3]", key)
             and inputs.get("task") and inputs.get("verified_inputs") and inputs.get("scope")
             and isinstance(inputs.get("files"), dict) and set(previous) <= {"reason"}
             and all(isinstance(value, str) for value in previous.values())
@@ -137,7 +149,7 @@ def _next_program(row, request):
         # No executed program to edit. Forfeit this slot, preserving the exact task and operands.
         return "compact"
     if role == "rebuttal_coder" and re.fullmatch(
-            r"model/round-[0-9]{3}/task-[1-3]/attempt-[0-2]/code/[0-3]", key):
+            r"model/round-[0-9]{3}/task-[1-9][0-9]*/attempt-[0-2]/code/[0-3]", key):
         code = previous.get("code")
         execution = previous.get("execution", {})
         if ("/attempt-0/" not in key and isinstance(code, str) and code and isinstance(execution, dict)
@@ -175,14 +187,15 @@ def discarded_rewrite(row, request, result, config, *, include_optional=True):
 def _network_rewrite(row, request, result, diagnostic):
     action = _next_program(row, request)
     final = row["key"].endswith("/3")
-    if not (action and (final or action == "functions" and result.get("retry") is False)
+    if not (action and (final or action in ("functions", "operand_edits") and result.get("retry") is False)
             and _valid_diagnostic(diagnostic)
             and diagnostic["diagnostic_categories"] == ["network"]
             and diagnostic["event_error_codes"] == []):
         return False
     detail = json.dumps(diagnostic, sort_keys=True)
     return any(result == dict(retry=retry, usage=None, reason_sha256=digest((prefix + detail).encode()))
-               for retry, prefix in ((True, "Codex reported a failed turn; "),
+               for retry, prefix in ((True, "Codex exited with status 1; response discarded; "),
+                                     (True, "Codex reported a failed turn; "),
                                      (False, "Codex exited with status 1; response discarded; ")))
 
 
@@ -240,11 +253,11 @@ def _unexecuted(store, row, request):
         if store.db.execute("SELECT key FROM live_operations ORDER BY rowid DESC LIMIT 1").fetchone()[0] != row["key"]:
             raise IntegrityError("Cannot reopen a used implementation slot")
         return
-    if action != "assemble":
+    if action not in ("assemble", "operand_edits"):
         return
     slot = row["key"].removeprefix("model/").rsplit("/code/", 1)[0]
-    if store.db.execute("SELECT 1 FROM live_operations WHERE key=? OR key GLOB ? LIMIT 1",
-                        ("experiment/" + slot, "model/" + slot + "/functions/*")).fetchone():
+    if store.db.execute("SELECT 1 FROM live_operations WHERE key=? OR key GLOB ? OR key GLOB ? LIMIT 1",
+                        ("experiment/" + slot, "model/" + slot + "/functions/*", "model/" + slot + "/edits/*")).fetchone():
         raise IntegrityError("Cannot reopen a used implementation slot")
 
 
@@ -310,3 +323,30 @@ def confirmed_interruption(store, row, result):
         return False
     _interruption(row, result, diagnostic)
     return True
+
+
+def network_diagnostic(message):
+    for prefix in ("Codex reported a failed turn; ", "Codex exited with status 1; response discarded; "):
+        if message.startswith(prefix):
+            try:
+                record = strict_json_loads(message[len(prefix):])
+                if (_valid_diagnostic(record) and record["diagnostic_categories"] == ["network"]
+                        and record["event_error_codes"] == [] and message == prefix + json.dumps(record, sort_keys=True)):
+                    return record
+            except (ValueError, TypeError):
+                return None
+    return None
+
+
+def recover_network(store, operation, diagnostic):
+    row = dict(store.db.execute("SELECT * FROM live_operations ORDER BY rowid DESC LIMIT 1").fetchone())
+    if row["key"] != operation or row["status"] != "failed":
+        raise IntegrityError("Unconfirmed program termination")
+    request = store.json(store.get("request/" + operation))
+    if not _network_rewrite(row, request, store.json(row["result_ref"]), diagnostic):
+        return None
+    _unexecuted(store, row, request)
+    action = _action(store, row, request)
+    store.cache("revision/discarded-rewrite/" + operation, row,
+                {"terminated": True, "next": action, "network": diagnostic})
+    return action

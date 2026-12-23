@@ -44,7 +44,7 @@ def check(manifest: Path, check_containers: bool = False):
 def status(manifest: Path, output: Path):
     """Inspect recovery state without starting containers, searches or model calls."""
     try:
-        report = inspect_run(Inputs(manifest), output)
+        report = inspect_run(Inputs(manifest, historical=True), output)
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, IntegrityError) as exc:
         # Do not dump input excerpts, provider output or validation details.
         reason = "unknown_completion" if str(exc).startswith(("Unknown completion", "Unresolved literature")) else "invalid_checkpoint"
@@ -69,6 +69,12 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
                None, help="Confirm you stopped the local child and verified termination. Supply its discard receipt."),
            resolve_numbers: bool = typer.Option(False, "--resolve-numbers",
                                                 help="Check and resolve each finding in a rejected final audit."),
+           continue_corrections: bool = typer.Option(False, "--continue-corrections",
+               help="Continue an unresolved, sealed single-edit audit without changing the peer decision."),
+           correction_token_threshold: int | None = typer.Option(None, min=1, max=60_000_000,
+               help="Cumulative token stop threshold for the explicit audit continuation only."),
+           cached_literature_only: bool = typer.Option(False, "--cached-literature-only",
+               help="Use only previously recorded OpenAlex and Semantic Scholar retrievals."),
            strengthen_evidence: bool = typer.Option(False, "--strengthen-evidence",
                                                     help="Bind one additional round of scoped evidence checks."),
            verify_numbers: bool = typer.Option(False, "--verify-numbers", help="Check each new draft before review."),
@@ -81,7 +87,7 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
     _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite,
            resolve_annotated_paths, extend_after_discard, retry_interrupted_call, verify_numbers, strengthen_evidence,
-           resolve_numbers)
+           resolve_numbers, continue_corrections, correction_token_threshold, cached_literature_only)
 
 
 @app.command("until-accept")
@@ -98,22 +104,36 @@ def until_accept(manifest: Path, output: Path, allow_live: bool = False,
 def _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite=None,
            resolve_annotated_paths=False, extend_after_discard=None, retry_interrupted_call=None, verify_numbers=False,
-           strengthen_evidence=False, resolve_numbers=False):
+           strengthen_evidence=False, resolve_numbers=False, continue_edits=False, correction_threshold=None, cached_literature_only=False):
     actions = [retry_after_limit, retry_terminated_timeout, discard_timed_out_rewrite, discard_network_rewrite,
                extend_after_discard, retry_interrupted_call]
     recovering = sum(a is not None for a in actions)
-    if recovering + int(resolve_annotated_paths) + int(strengthen_evidence) + int(resolve_numbers) > 1:
+    if recovering + int(resolve_annotated_paths) + int(strengthen_evidence) + int(resolve_numbers) + int(continue_edits) > 1:
         raise typer.BadParameter("Specify one recovery action")
-    if not (allow_live and allow_experiments and allow_literature_network):
-        raise typer.BadParameter("Requires --allow-live --allow-experiments --allow-literature-network")
+    if correction_threshold is not None and not continue_edits:
+        raise typer.BadParameter("A correction threshold requires --continue-corrections")
+    if continue_edits and not resume_with_fix:
+        raise typer.BadParameter("Review the old audit and supply --resume-with-fix")
+    if not (allow_live and allow_experiments and allow_literature_network != cached_literature_only):
+        raise typer.BadParameter("Requires --allow-live --allow-experiments and exactly one of "
+                                 "--allow-literature-network or --cached-literature-only")
     inputs = Inputs(manifest)
     if output.is_symlink() or output.resolve().is_relative_to(inputs.root):
         raise typer.BadParameter("Place output outside the input directory")
     if output.exists() and any(output.iterdir()) and not (output / "campaign.sqlite").is_file():
         raise typer.BadParameter("Use an empty or previously initialized output directory")
     continuing = (output / "campaign.sqlite").exists()
+    if (cached_literature_only or continue_edits) and not continuing:
+        raise typer.BadParameter("An existing campaign is required")
     if continuing:
         report = inspect_run(inputs, output)
+        if continue_edits:
+            if report.get("result_stands") is not False or not report.get("legacy_correction"):
+                raise typer.BadParameter("Expected a reviewed single correction with unresolved findings")
+            if correction_threshold is not None and (
+                    correction_threshold < inputs.config.token_stop_threshold
+                    or report.get("correction_threshold", correction_threshold) != correction_threshold):
+                raise typer.BadParameter("Invalid or conflicting correction threshold")
         if resolve_annotated_paths and (not resume_with_fix or report["state"] != "retained_incumbent"):
             raise typer.BadParameter("Requires an inspected pre-comparison failure and --resume-with-fix")
         if strengthen_evidence and (report["state"] != "evidence_exhausted"
@@ -153,9 +173,10 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
     login = run_process(["codex", "login", "status"], 30)
     if login.code or "ChatGPT" not in login.stdout + login.stderr:
         raise typer.BadParameter("Use a local Codex CLI session signed in via ChatGPT")
-    require_search_credentials("openalex_s2")
-    if inputs.config.free_index_only:
-        check_allowance()
+    if not cached_literature_only:
+        require_search_credentials("openalex_s2")
+        if inputs.config.free_index_only:
+            check_allowance()
     worker = Worker(inputs)
     worker.check()
     with locked_store(output) as store:
@@ -185,13 +206,16 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
                 if continuing:
                     activate(store, rows)
         backend = CodexBackend(store.root, inputs.config.model, allow_live=True, route_writing=True)
+        if cached_literature_only:
+            backend.cached_literature_only = True
         if resolve_annotated_paths:
             if store.get("revision/result") is None:
                 raise IntegrityError("Original result required for path recovery")
             # Replay the sealed outcome offline before recording a distinct continuation.
             replay_schedule(store, inputs, backend, worker, resume_with_fix=resume_with_fix)
             authorize_resolution(store, inputs)
-        run(store, inputs, backend, worker, resume_with_fix=resume_with_fix)
+        options = dict(continue_edits=True, correction_threshold=correction_threshold) if continue_edits else {}
+        run(store, inputs, backend, worker, resume_with_fix=resume_with_fix, **options)
 
 
 @app.command()

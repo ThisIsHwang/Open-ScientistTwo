@@ -70,6 +70,10 @@ class Agenda(Record):
     checks: list[Check] = Field(min_length=1, max_length=10)
 
 
+class AdaptiveAgenda(Record):
+    checks: list[Check] = Field(min_length=1)
+
+
 class Script(Record):
     code: str = Field(min_length=20, max_length=15000)
 
@@ -89,15 +93,24 @@ class Selection(Record):
 
 
 def _agenda(ledger, prefix, request, issues, sources, files):
+    from .supervision import planning_capacity
+    capacity = planning_capacity(ledger, prefix + "/plan", request, repeats=2)
+    if capacity:
+        request = dict(request, resource_limits=capacity, instruction=request["instruction"].replace(
+            "up to ten", "at most resource_limits.slots"))
     last = None
 
     def validate(plan):
         nonlocal last
+        last = None
+        if capacity and len(plan.checks) > capacity["slots"]:
+            raise AgentOutputError("Plan exceeds capacity for independent reruns")
         last = plan
         validate_agenda(plan, issues, sources, files)
 
     try:
-        return ledger.ask(prefix + "/plan", "rebuttal_planner", request, Agenda, validator=validate)
+        return ledger.ask(prefix + "/plan", "rebuttal_planner", request,
+                          AdaptiveAgenda if capacity else Agenda, validator=validate)
     except AgentOutputError:
         if last is None:
             raise

@@ -287,6 +287,10 @@ class Ledger:
         self.extension = None
         self.historical = None
         self.budget = Budget(store, config)
+        from .supervision import boundary
+        self.supervised = boundary(store, rows)
+        self.before_supervision = {r["key"] for r in rows[:self.supervised["operations"]]} if self.supervised else set()
+        self.source_inputs = getattr(backend, "revision_inputs", None)
 
     def _claim(self, operation, kind, request):
         """Reconcile both sides of a checkpoint before allowing any new reservation."""
@@ -322,6 +326,9 @@ class Ledger:
             "SELECT 1 FROM live_operations WHERE status='running' OR result_ref IS NULL LIMIT 1"
         ).fetchone():
             raise IntegrityError("Unknown completion, refusing further dispatch")
+        checkpoint = getattr(self.backend, "before_reserve", None)
+        if checkpoint is not None:
+            checkpoint(operation)
         if self.budget.reserve(operation, kind, request) is not None:
             raise IntegrityError("Concurrent revision reservation: " + operation)
         self.store.set("request/" + operation, self.store.put_json(request))
@@ -337,6 +344,9 @@ class Ledger:
         print(json.dumps(report), flush=True)
 
     def ask(self, key, role, inputs, schema, *, validator=None):
+        if self.supervised:
+            from .supervision import guide
+            inputs = guide(self, key, role, inputs)
         model = codex_model(self.config.model, role, inputs)
         default = codex_effort(self.config.model, role, inputs)
         original = dict(role=role, inputs=inputs, schema=schema.model_json_schema(),
@@ -354,7 +364,10 @@ class Ledger:
                 result = AgentResult.model_validate(payload)
             else:
                 self.status("model", operation=operation, role=role, model=model, effort=effort)
-                self.backend.timeout = min(self.config.model_seconds, self.budget.remaining())
+                seconds = self.config.model_seconds
+                if self.supervised and role in ("rebuttal_coder", "full_set_engineer"):
+                    seconds = self.supervised["coding_seconds"] or seconds
+                self.backend.timeout = min(seconds, self.budget.remaining())
                 started = time.monotonic()
                 try:
                     result = self.backend.invoke(role, inputs, schema)
@@ -364,12 +377,22 @@ class Ledger:
                     retry = message.startswith(("Codex reported a failed turn", "Missing or invalid structured"))
                     retry = retry and not any(x in message for x in (
                         "rate_or_usage_limit", "model_unavailable", '"auth"', "tools_or_sandbox"))
+                    network = None
+                    if self.supervised and type(self.backend) is CodexBackend and self.backend.executor is _local_execution:
+                        from .dispatch import network_diagnostic
+                        network = network_diagnostic(message)
+                        retry = retry or bool(network)
                     receipt = dict(retry=retry, usage=None, reason_sha256=digest(message.encode()))
                     if isinstance(exc, _CancelledTurn):
                         # Historical error hashes alone never establish successful cancellation.
                         retry = True
                         receipt.update(retry=True, cancelled_group=exc.pgid)
                     self.budget.finish(operation, "failed", receipt, time.monotonic() - started)
+                    if network and attempt == 3:
+                        from .dispatch import recover_network
+                        action = recover_network(self.store, operation, network)
+                        if action:
+                            raise DiscardedProgram(operation, action) from exc
                     if not retry or attempt == 3:
                         raise
                     time.sleep(3 * (attempt + 1))

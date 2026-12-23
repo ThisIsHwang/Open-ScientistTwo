@@ -198,11 +198,16 @@ class ScholarSearch:
         if provider not in ("browser", "public", "google", "google_scholar", "vertex_google", "openalex_s2"):
             raise ValueError("Unknown ScholarPeer search provider")
         self.provider = provider
+        options = search_options(provider)
+        # Retry settings participate in frozen request identity, even offline.
+        if (provider == "openalex_s2" and hasattr(store, "get")
+                and store.get("research/literature/index_policy") == "paced-v1"):
+            options.update(max_retries=2, retry_backoff_seconds=3., max_wait_seconds=60.)
         self.config = LiteratureConfig(
             providers=[provider],
             max_requests=max_requests,
             max_results_per_provider=10,
-            **search_options(provider),
+            **options,
             retrieve_arxiv_html=False,
         )
         self.log = []

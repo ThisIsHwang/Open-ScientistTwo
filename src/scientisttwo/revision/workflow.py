@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from ..live.adapters import implementation_identity
 from ..live.output_contracts import AgentOutputError
 from ..models import Profile
+from ..research.harness import StudyHarness
 from ..research.live_pilot_cli import locked_store
 from ..research.paper import MetaVerdict, PAPER_PROMPTS
 from ..research.reviews import validate_live_review_scale
@@ -99,6 +100,8 @@ def review_submission(ledger, folder, key, tex, pdf, *, final_peer, historical_m
     search_dir = folder / "search"
     if search_dir.is_symlink() or (search_dir / "campaign.sqlite").is_symlink():
         raise IntegrityError("Invalid search directory")
+    if getattr(ledger.backend, "cached_literature_only", False) and not frozen:
+        raise RuntimeError("Fresh peer review needs the configured literature indexes")
     if ledger.replay and not frozen:
         raise IntegrityError("Missing review trace")
     if frozen and not (search_dir / "campaign.sqlite").is_file():
@@ -125,7 +128,7 @@ def review_submission(ledger, folder, key, tex, pdf, *, final_peer, historical_m
         ledger.store.set(key + "/scholarpeer", ledger.store.put_json(trace))
     publish(folder / "scholarpeer.json", canonical(trace))
     meta = None
-    if historical_meta or final_peer or trace["review"]["score"] >= PAPER.review_threshold:
+    if historical_meta or StudyHarness.at_meta(trace["review"]["score"], final_peer):
         verdict = ledger.ask(key + "/meta", "paper_meta", dict(
             instruction=PAPER_PROMPTS["paper_meta"], manuscript=dict(title=job.title, abstract=job.abstract,
                                                                      format="existing LaTeX", **binding),
@@ -174,6 +177,8 @@ def refine(ledger, inputs, worker, folder, key, tex, review, meta, history, *, s
 
 def run_schedule(store, inputs, backend, worker, *, resume_with_fix=False, historical=None):
     schedule = bind(store, inputs, resume_with_fix)
+    from .continuation import configure
+    configure(store, worker)
     verify_resolution(store, inputs)
     ledger = Ledger(store, inputs.config, backend)
     ledger.historical = historical
@@ -182,6 +187,7 @@ def run_schedule(store, inputs, backend, worker, *, resume_with_fix=False, histo
         ledger.historical = enable(store, verify_operations(store))
     ledger.extension = verify_extension(store, inputs, verify_operations(store))
     ledger.replay = bool(store.get("revision/" + result_name(store)))
+    study = StudyHarness(store)
     history = []
     scores = []
     scores_path = store.root / "scores.json"
@@ -225,7 +231,7 @@ def run_schedule(store, inputs, backend, worker, *, resume_with_fix=False, histo
             raise IntegrityError("ScholarPeer verdict changed")
         publish(folder / "scholarpeer.json", canonical(trace))
         score = record["review"]["score"]
-        at_meta = final_peer or score >= PAPER.review_threshold
+        at_meta = study.peer(key, score, final_peer, record) == "meta_review"
         verdict = record["meta"]["decision"] if record["meta"] else None
         scores.append(dict(round=index, score=score, meta=verdict, peer_round=peer,
                            method_round=methods, meta_for_decision=at_meta,
@@ -238,12 +244,11 @@ def run_schedule(store, inputs, backend, worker, *, resume_with_fix=False, histo
         saved = store.get(next_key)
         args = (inputs, worker, folder, key, tex, record["review"], record["meta"], history)
         if at_meta:
-            if verdict == "Accept":
+            action = study.meta(key, verdict, methods, PAPER.meta_rounds, record)
+            if action == "audit":
                 return finish(ledger, scores, key, "meta_accepted")
-            if verdict != "Refine":
-                raise IntegrityError("Expected a final meta-review")
-            if methods >= PAPER.meta_rounds:
-                return finish(ledger, scores, key, "refinement_limit")
+            if action == "refinement_limit":
+                return finish(ledger, scores, key, action)
             evidence, limits = refine(ledger, *args, saved=saved)
             if not evidence:
                 return finish(ledger, scores, key, "retained_incumbent")
@@ -283,12 +288,14 @@ def run_schedule(store, inputs, backend, worker, *, resume_with_fix=False, histo
         index += 1
 
 
-def run(store, inputs, backend, worker, *, resume_with_fix=False):
+def run(store, inputs, backend, worker, *, resume_with_fix=False, continue_edits=False,
+        correction_threshold=None):
     """Both revision CLI entry points finish with a separately bound post-hoc report."""
     from .coe import audit
     from .screening import enable
     bind(store, inputs, resume_with_fix)
     historical = enable(store, verify_operations(store))
     scores = run_schedule(store, inputs, backend, worker, historical=historical)
-    audit(store, inputs, backend, worker, historical)
+    audit(store, inputs, backend, worker, historical, continue_edits=continue_edits,
+          correction_threshold=correction_threshold)
     return scores
