@@ -147,6 +147,7 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
     ask = ledger.ask
     publish(folder / "plan.json", canonical(plan))
     results = []
+    compact = False
     for index, task in enumerate(plan.tasks, 1):
         identifier = f"{key}/task-{index}"
         files = list(task.files)
@@ -180,6 +181,17 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                         "comment in code. Otherwise additional_files must be []. On failure repair the complete code. "
                         f"Time limit {inputs.config.experiment_seconds} seconds. Attempt {attempt + 1} of 4."
                     ))
+                if compact:
+                    # The worker, critic and later auditor retain their full inputs. Only remove
+                    # redundant planning context from the coder after a confirmed discarded call.
+                    request.pop("manuscript")
+                    request.pop("archive_notes")
+                    request["instruction"] += (
+                        " Work only on the assigned task. Its design, audit issues, source files and "
+                        "validated inputs are authoritative. Use a concise standalone program, loops and "
+                        "shared helpers. Do not reconstruct or quote the paper. Prefer compact field names. "
+                        "Do not paste the injected verified_inputs or repeat its initialization. State any "
+                        "irrecoverable gaps in limitations. Do not reduce samples or omit mandatory checks.")
                 try:
                     source = ask(name + "/code", "rebuttal_coder", request, Program)
                 except ArchiveTransition:
@@ -192,6 +204,10 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                         "added files. Keep the original task and report provenance and any limitations."))
                     continue
                 except DiscardedProgram as discard:
+                    if discard.next_action == "compact":
+                        if verified is None or compact:
+                            raise IntegrityError("Unexpected reconciliation transition")
+                        compact = True
                     use_edits = discard.next_action == "edits"
                     continue
             if source.additional_files:

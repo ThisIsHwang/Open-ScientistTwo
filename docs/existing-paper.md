@@ -416,6 +416,16 @@ between list elements to avoid ambiguity. The auditor still decides whether
 the selected cells and exemptions are appropriate. Unresolved discrepancies
 stop before the next review. The final four integrity checks remain separate.
 
+For a repeated, discarded reconciliation coding timeout before an executed
+parent exists, `revision status` can offer `confirm_discarded_rewrite`.
+After verifying that the corresponding local process group is gone, use
+`--discard-timed-out-rewrite OPERATION`. This forfeits the current program
+slot. The next remaining slot and subsequent coders in this reconciliation
+omit the full manuscript and duplicate archive notes. The original task,
+data, requested files, audit findings, operands, budget, previous failures,
+critics and evidence requirements remain unchanged. A running claim or
+unconfirmed timeout cannot authorize this transition.
+
 For deterministic project checks, include a reviewed `verify_revision.py`
 at the root of the frozen materials. This reserved file runs as experimental
 code in the same isolated, offline worker on each compiled candidate.

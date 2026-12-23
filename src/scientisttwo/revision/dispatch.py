@@ -103,6 +103,14 @@ def _next_program(row, request):
     previous = inputs.get("previous")
     if not isinstance(previous, dict):
         return None
+    if (role == "rebuttal_coder" and re.fullmatch(
+            r"model/round-[0-9]{3}/reconcile/task-[1-3]/attempt-[0-2]/code/[1-3]", key)
+            and inputs.get("task") and inputs.get("verified_inputs") and inputs.get("scope")
+            and isinstance(inputs.get("files"), dict) and set(previous) <= {"reason"}
+            and all(isinstance(value, str) for value in previous.values())
+            and "manuscript" in inputs and "archive_notes" in inputs):
+        # No executed program to edit. Forfeit this slot, preserving the exact task and operands.
+        return "compact"
     if role == "rebuttal_coder" and re.fullmatch(
             r"model/round-[0-9]{3}/task-[1-3]/attempt-[0-2]/code/3", key):
         code = previous.get("code")

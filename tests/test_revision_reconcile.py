@@ -87,3 +87,66 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
                 assert "draft_enhancer" not in calls
             assert not (store.root / "reconcile/accepted.json").exists()
         assert not any(r.startswith("peer_") for r in calls)
+
+
+def test_compact_coder_needs_explicit_discard_and_keeps_original_task(project, tmp_path):
+    from scientisttwo.backends import BackendError
+    from scientisttwo.revision.dispatch import confirm_discard
+    from scientisttwo.revision.ledger import confirm_timeout
+    from scientisttwo.revision.stages import Plan, run_plan
+
+    config = project.config.model_copy(update={"model_seconds": 0})
+    attempts = []
+    executed = []
+    original = {"prior": {"results": [45]}}
+    plan = Plan(tasks=[dict(question="Recalculate", design="Check", files=[])], limitations="Prior")
+    common = dict(scope="Check all", manuscript="paper", archive_notes="notes", verified_inputs=original,
+                  issues=["missing evidence"], all_paths=["example.py"])
+
+    def invoke(role, inputs, schema):
+        if role == "rebuttal_coder":
+            attempts.append(inputs)
+            if len(attempts) == 1:
+                payload = dict(code="# Need source material", rationale="source", additional_files=["example.py"])
+            elif len(attempts) <= 3:
+                raise BackendError("Codex invocation timed out. Response discarded.")
+            else:
+                payload = dict(code="# Synthetic reconciliation", rationale="test", additional_files=[])
+        else:
+            assert role == "experiment_critic"
+            payload = dict(valid=True, explanation="ok")
+        return AgentResult(model=config.model, backend="test", synthetic=True, payload=payload, usage={})
+
+    def execute(code, seconds):
+        executed.append(code)
+        return dict(source=digest(code.encode()), ok=True, code=0, output=dict(results=[1]))
+
+    with closing(Store(tmp_path / "run")) as store:
+        store.set("revision/input", store.put_json(dict(project=dict(config=config.model_dump()))))
+        def run(replay=False):
+            ledger = Ledger(store, config, SimpleNamespace(invoke=invoke, synthetic=True))
+            ledger.replay = replay
+            return run_plan(ledger, project, SimpleNamespace(experiment=execute), store.root,
+                            "round-000/reconcile", plan, common, verified=original)
+
+        with pytest.raises(BackendError, match="timed out"):
+            run()
+        rows = verify_operations(store)
+        with pytest.raises(IntegrityError):
+            confirm_discard(store, rows, rows[-1]["key"], vars(config))
+        confirm_timeout(store, rows[-1]["key"])
+        with pytest.raises(BackendError, match="timed out"):
+            run()
+        before = verify_operations(store)
+        with pytest.raises(BackendError, match="Blocked"):
+            run()
+        confirm_discard(store, before, before[-1]["key"], vars(config))
+        expected = run()
+        assert expected == run(True) and len(executed) == 1
+        assert len(attempts) == 4 and attempts[1] == attempts[2]
+        assert "manuscript" not in attempts[-1] and "archive_notes" not in attempts[-1]
+        for field in ("task", "scope", "verified_inputs", "issues", "files", "all_paths", "previous"):
+            assert attempts[-1][field] == attempts[2][field]
+        after = verify_operations(store)
+        assert after[:len(before)] == before
+        assert after[len(before)]["key"].endswith("/attempt-2/code/0")
