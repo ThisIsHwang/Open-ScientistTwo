@@ -103,3 +103,48 @@ def test_layout_requires_three_overflows_and_identical_prefix(tmp_path):
             layout_boundary(store, rows, stop, 4, activate=True)
         with pytest.raises(IntegrityError):
             layout_boundary(store, rows[::-1], stop, 4)
+
+
+@pytest.mark.parametrize("case", ["valid", "different", "screened", "critic", "superseded", "method", "archive"])
+def test_historical_source_requires_exact_reexecution_and_applicability(tmp_path, monkeypatch, case):
+    from contextlib import closing
+    from scientisttwo.revision import prior
+    from scientisttwo.revision.numeric import Audit, Link
+    from scientisttwo.store import Store, IntegrityError, digest
+    name = "round-000/task-1"
+    code = "# archived execution"
+    data = dict(results={"x": 3})
+    first = dict(ok=True, source=digest(code.encode()), output=data)
+    req = dict(code=code, task={"scope": "full"}, image="python")
+    if case == "archive":
+        req["materials"] = "different"
+    monkeypatch.setattr(prior, "_retained", lambda *_: [(name, "operation", req, first)])
+
+    def replay(*args):
+        return dict(first, ok=case != "screened", output=data if case != "different" else {"other": 3})
+
+    def critic(*args):
+        return SimpleNamespace(valid=case != "critic", explanation="verified")
+    monkeypatch.setattr(prior, "candidate", replay)
+    with closing(Store(tmp_path / "store")) as store:
+        evidence = [dict(id=name, measured=data, valid=True, superseded=case == "superseded")]
+        revision = dict(evidence=store.put_json(evidence), method=case == "method")
+        store.set("round-000/revision", store.put_json(revision))
+        diagnosis = dict(original=[dict(issue=1, disposition="open", reason="missing")],
+                         remaining=[dict(issue=1, original_ids=[1], kind="source", diagnosis="old",
+                                         earlier_id=name, pointer="/results/x")])
+        store.set(prior.KEY, store.put_json(dict(comparison=diagnosis)))
+        ledger = SimpleNamespace(store=store, historical=set(), ask=critic, extension=None)
+        inputs = SimpleNamespace(config=SimpleNamespace(python_image="python"))
+        args = (ledger, inputs, None, tmp_path, "round-001", [], "paper", ["issue"], ["unverified"])
+        if case in ("archive", "method", "superseded"):
+            with pytest.raises(IntegrityError):
+                prior.recover(*args)
+            return
+        extra = prior.recover(*args)
+        assert bool(extra) == (case == "valid")
+        if extra:
+            audit = Audit(links=[], context_only=[], issues=[])
+            assert prior.require_links(extra, audit)
+            audit.links.append(Link(line=1, literal="3", pointer="/results/x", scale="identity", evidence_id=name))
+            assert not prior.require_links(extra, audit)

@@ -208,6 +208,9 @@ def verify_draft(ledger, inputs, worker, folder, key, tag, parent, candidate, pd
             audit = repair_inventory(ledger, name, lines, measured, audit, binding, candidate, parent, tokenize)
             report["audit"] = audit.model_dump()
             problems = discrepancies(lines, measured, audit, tokenize=tokenize)
+        if repair_accounting and any(item.get("required_pointers") for item in evidence):
+            from .prior import require_links
+            problems.extend(require_links(evidence, audit))
         if reconciliation and not any(link.evidence_id.startswith(key + "/reconcile/") for link in audit.links):
             problems.append("No measured claim linked to the reconciliation executions")
     report.update(issues=problems, passed=not problems)

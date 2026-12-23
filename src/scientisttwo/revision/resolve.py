@@ -173,12 +173,29 @@ def resolve(ledger, inputs, worker, folder, key, parent, failed, evidence, limit
     draft = base
     feedback = {}
     following = f"round-{int(key.split('-')[1]) + 1:03d}"
+    from . import prior as history
+    prior_ref = store.get(history.PRIOR)
+    rows = history.split(store, verify_operations(store), stop)
     can_fit = not store.get(FAILED) or bool(store.get(FIT))
     if store.get(FIT):
-        layout_boundary(store, verify_operations(store), stop, cfg.pages)
+        layout_boundary(store, rows, stop, cfg.pages)
     only_overflow = True
     fitted = False
-    for n in range(LIMIT + POST_FIT):
+    original_limit = LIMIT + POST_FIT
+    for n in range(original_limit + (history.CORRECTIONS if prior_ref else 0)):
+        if n == original_limit:
+            if not feedback.get("issues") or not fitted:
+                raise IntegrityError("Prior evidence requires a completed failed audit")
+            extra = history.recover(ledger, inputs, worker, sub, key, rows, draft, issues, feedback["issues"])
+            if not extra:
+                break
+            # Preserve the experiment history for CoE. These IDs already belong to a prior round.
+            evidence = evidence + extra
+            limits += (" Reuse each verified historical source only for the listed required_pointers. "
+                       "Report those supported quantities precisely in context. No new samples or scores. "
+                       "Preserve all current empirical caveats. Use the available room without adding lines.")
+            issues = issues + [dict(issue=i, finding=s, source="last audit")
+                               for i, s in enumerate(feedback["issues"], len(issues)+1)]
         if n >= LIMIT and not fitted:
             break
         name = f"{prefix}/attempt-{n}"
@@ -267,7 +284,7 @@ def resolve(ledger, inputs, worker, folder, key, parent, failed, evidence, limit
         if not feedback["issues"]:
             return draft, pdf
     record = dict(boundary=store.get(BOUND), prefix=digest(canonical(verify_operations(store))))
-    marker = LAYOUT_FAILED if store.get(FIT) else FAILED
+    marker = history.STOP if prior_ref else LAYOUT_FAILED if store.get(FIT) else FAILED
     if store.get(marker):
         if store.json(store.get(marker)) != record:
             raise IntegrityError("Numeric resolution stop changed")

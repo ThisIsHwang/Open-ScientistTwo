@@ -69,6 +69,8 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
                None, help="Confirm you stopped the local child and verified termination. Supply its discard receipt."),
            resolve_numbers: bool = typer.Option(False, "--resolve-numbers",
                                                 help="Check and resolve each finding in a rejected final audit."),
+           recover_prior_evidence: bool = typer.Option(False, "--recover-prior-evidence",
+               help="Replay specific candidate sources from a prior reviewed round once."),
            continue_corrections: bool = typer.Option(False, "--continue-corrections",
                help="Continue an unresolved, sealed single-edit audit without changing the peer decision."),
            correction_token_threshold: int | None = typer.Option(None, min=1, max=60_000_000,
@@ -87,7 +89,8 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
     _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite,
            resolve_annotated_paths, extend_after_discard, retry_interrupted_call, verify_numbers, strengthen_evidence,
-           resolve_numbers, continue_corrections, correction_token_threshold, cached_literature_only)
+           resolve_numbers, continue_corrections, correction_token_threshold, cached_literature_only,
+           recover_prior_evidence)
 
 
 @app.command("until-accept")
@@ -104,11 +107,12 @@ def until_accept(manifest: Path, output: Path, allow_live: bool = False,
 def _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite=None,
            resolve_annotated_paths=False, extend_after_discard=None, retry_interrupted_call=None, verify_numbers=False,
-           strengthen_evidence=False, resolve_numbers=False, continue_edits=False, correction_threshold=None, cached_literature_only=False):
+           strengthen_evidence=False, resolve_numbers=False, continue_edits=False, correction_threshold=None, cached_literature_only=False,
+           recover_prior_evidence=False):
     actions = [retry_after_limit, retry_terminated_timeout, discard_timed_out_rewrite, discard_network_rewrite,
                extend_after_discard, retry_interrupted_call]
     recovering = sum(a is not None for a in actions)
-    if recovering + int(resolve_annotated_paths) + int(strengthen_evidence) + int(resolve_numbers) + int(continue_edits) > 1:
+    if recovering + int(resolve_annotated_paths) + int(strengthen_evidence) + int(resolve_numbers) + int(continue_edits) + int(recover_prior_evidence) > 1:
         raise typer.BadParameter("Specify one recovery action")
     if correction_threshold is not None and not continue_edits:
         raise typer.BadParameter("A correction threshold requires --continue-corrections")
@@ -143,9 +147,11 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
             raise typer.BadParameter("Expected an unextended failed reconciliation and --resume-with-fix")
         if resolve_numbers and (not report.get("can_resolve_numbers") or not resume_with_fix):
             raise typer.BadParameter("Expected a failed final numerical audit and --resume-with-fix")
+        if recover_prior_evidence and (not report.get("can_recover_prior") or not resume_with_fix):
+            raise typer.BadParameter("Requires a diagnosed historical source and --resume-with-fix")
         resume_layout = resume_with_fix and report.get("can_fit_resolution") and not recovering
         if (report["state"] in {"reconciliation_exhausted", "numeric_resolution_exhausted"}
-                and not resolve_numbers and not resume_layout):
+                and not resolve_numbers and not resume_layout and not recover_prior_evidence):
             raise typer.BadParameter("All reconciliation drafts rejected. Inspect the amendment reports.")
         if report["state"] == "evidence_exhausted" and not strengthen_evidence:
             raise typer.BadParameter("No validated evidence after all attempts. Inspect the evidence report.")
@@ -182,13 +188,16 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
     worker = Worker(inputs)
     worker.check()
     with locked_store(output) as store:
-        if strengthen_evidence or resolve_numbers or resume_layout:
+        if strengthen_evidence or resolve_numbers or resume_layout or recover_prior_evidence:
             verify_numbers = True
         if recovering or all_high or verify_numbers:
             bind(store, inputs, resume_with_fix, verify_numbers=verify_numbers)
             rows = verify_operations(store)
             if resolve_numbers:
                 boundary(store, rows, activating=True)
+            if recover_prior_evidence:
+                from . import prior
+                prior.split(store, rows, boundary(store, rows), activate=True)
             if resume_layout:
                 layout_boundary(store, rows, boundary(store, rows), inputs.config.pages, activate=True)
             if retry_terminated_timeout is not None:
@@ -285,7 +294,7 @@ def diagnose_numbers(manifest: Path, output: Path, allow_live: bool = False, res
     from .ledger import Ledger
     inputs = Inputs(manifest)
     report = inspect_run(inputs, output)
-    if not allow_live or report["state"] != "numeric_resolution_exhausted" or report.get("can_fit_resolution"):
+    if not allow_live or report["state"] != "numeric_resolution_exhausted" or report.get("can_fit_resolution") or report.get("prior_measurements_bound"):
         raise typer.BadParameter("Expected --allow-live and a stopped numerical resolution with an audit")
     login = run_process(["codex", "login", "status"], 30)
     if login.code or "ChatGPT" not in login.stdout + login.stderr:

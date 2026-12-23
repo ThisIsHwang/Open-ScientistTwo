@@ -764,3 +764,20 @@ and fail incomplete runs explicitly. The independent screening prompt checks
 for time-driven omissions and variable diagnostics outside the protocol.
 These measures cannot guarantee determinism. Replays still compare the full
 output, including all checks, and the policy never rewrites an earlier task.
+
+### Check a specifically missing earlier measurement
+
+When a stopped fitted resolution has a recorded comparison and status
+shows `can_recover_prior`, use `revision resume` with the normal live flags,
+`--resume-with-fix` and `--recover-prior-evidence` once. This path requires
+a final failed fitted audit and a specific earlier execution and scalar
+reference in the diagnosis. The original source, execution image, method
+and archive must still apply. Up to three identified programs are replayed
+and screened. The complete JSON must match, and an independent critic must
+verify the match to the disputed claims. Without a verified source the
+writer cannot run. The original and latest findings are both retained for
+closure. Up to two focused amendments may use the recovered operands. Each
+accepted link must refer to the specific verified historical pointer.
+Unsuccessful recovery is terminal. Prior work keeps its original ID for
+the final CoE replay and is never counted as another sample. The existing
+study budget, peer decisions and schedule remain in force.

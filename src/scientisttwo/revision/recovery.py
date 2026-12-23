@@ -163,8 +163,10 @@ def inspect_run(inputs, output):
         if bound:
             info["resolution_bound"] = True
             from .findings import KEY as COMPARISON, prefix
+            from . import prior
             marker = LAYOUT_FAILED if store.get(FIT) else FAILED
-            frozen = prefix(store, rows, bound)[0] if store.get(marker) else rows
+            history = prior.split(store, rows, bound)
+            frozen = prefix(store, history, bound)[0] if store.get(marker) else rows
             eligible = layout_boundary(store, frozen, bound, inputs.config.pages)
             if store.get(FIT):
                 info["resolution_layout_bound"] = True
@@ -173,10 +175,22 @@ def inspect_run(inputs, output):
             if store.get(marker):
                 if store.get(COMPARISON):
                     info["comparison_recorded"] = True
-                if result or store.get(bound["phase"].split("/")[0] + "/revision"):
-                    raise IntegrityError("Invalid resolution stop")
-                state, action = "numeric_resolution_exhausted", "inspect_amendments"
-                info.update(phase=bound["phase"] + "/resolution")
+                if store.get(prior.PRIOR):
+                    info["prior_measurements_bound"] = True
+                elif store.get(COMPARISON) and store.get(FIT):
+                    report = store.json(store.get(COMPARISON))["comparison"]
+                    if any(v["earlier_id"] for v in report["remaining"]):
+                        info["can_recover_prior"] = True
+                if store.get(prior.STOP):
+                    from ..store import digest
+                    record = dict(boundary=store.get(RESOLUTION), prefix=digest(canonical(rows)))
+                    if not store.get(prior.PRIOR) or store.json(store.get(prior.STOP)) != record:
+                        raise IntegrityError("Prior evidence stop changed")
+                if not store.get(prior.PRIOR) or store.get(prior.STOP):
+                    if result or store.get(bound["phase"].split("/")[0] + "/revision"):
+                        raise IntegrityError("Invalid resolution stop")
+                    state, action = "numeric_resolution_exhausted", "inspect_amendments"
+                    info.update(phase=bound["phase"] + "/resolution")
         if rejected and (not bound or rejected != store.json(store.get(RESOLUTION))["stop"]):
             last = f"round-{verdicts - 1:03d}"
             if (not verdicts or result or state == "evidence_exhausted"
