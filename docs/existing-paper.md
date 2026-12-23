@@ -533,6 +533,15 @@ Failure ends at `numeric_resolution_exhausted`. No extra peer votes,
 meta rounds, budget, deadline changes or automatic retries of a closed
 resolution pass are authorized.
 
+After a numerical resolution stops with a failed audit, use
+`revision diagnose-numbers MANIFEST OUTPUT --allow-live` for a one-time
+comparison under the same model and budget. Add `--resume-with-fix` for a
+reviewed implementation update. The report maps each initial finding
+to an advisory disposition and each remaining issue to its cause and
+possible prior source. The command does not authorize edits, alter the
+stop, publish a draft, promote measurements or dispatch a peer vote.
+Repeated invocations use the same diagnosis receipts.
+
 #### Strengthen evidence after an exhausted numerical reconciliation
 
 Use `--strengthen-evidence` when creating a revision campaign to enable one

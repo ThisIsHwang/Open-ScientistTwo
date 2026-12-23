@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from ..integrations.paperorchestra.cli import readonly_campaign
-from ..store import IntegrityError, canonical, digest
+from ..store import IntegrityError, canonical
 from .coe import audit_key
 from . import audit_continuation as continuation
 from .numeric import OPT_IN
@@ -162,16 +162,18 @@ def inspect_run(inputs, output):
         bound = boundary(store, rows)
         if bound:
             info["resolution_bound"] = True
-            eligible = layout_boundary(store, rows, bound, inputs.config.pages)
+            from .findings import KEY as COMPARISON, prefix
+            marker = LAYOUT_FAILED if store.get(FIT) else FAILED
+            frozen = prefix(store, rows, bound)[0] if store.get(marker) else rows
+            eligible = layout_boundary(store, frozen, bound, inputs.config.pages)
             if store.get(FIT):
                 info["resolution_layout_bound"] = True
             elif eligible:
                 info["can_fit_resolution"] = True
-            marker = LAYOUT_FAILED if store.get(FIT) else FAILED
             if store.get(marker):
-                expected = dict(boundary=store.get(RESOLUTION), prefix=digest(canonical(rows)))
-                if (result or store.get(bound["phase"].split("/")[0] + "/revision")
-                        or store.json(store.get(marker)) != expected):
+                if store.get(COMPARISON):
+                    info["comparison_recorded"] = True
+                if result or store.get(bound["phase"].split("/")[0] + "/revision"):
                     raise IntegrityError("Invalid resolution stop")
                 state, action = "numeric_resolution_exhausted", "inspect_amendments"
                 info.update(phase=bound["phase"] + "/resolution")

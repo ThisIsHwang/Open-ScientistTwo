@@ -18,7 +18,7 @@ def test_grouped_literature_values_preserve_sign_and_precision():
 
 
 @pytest.mark.parametrize("case", ["pass", "claim", "source", "spec", "critic", "context",
-                                  "resolved", "unresolved", "regressed", "fitted"])
+                                  "resolved", "unresolved", "regressed", "fitted", "diagnose"])
 def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, case):
     calls = []
     if case == "fitted":
@@ -31,7 +31,11 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
 
     def invoke(role, inputs, schema):
         calls.append(role)
-        if role == "rebuttal_planner" and "findings" in inputs:
+        if role == "numerical_auditor" and "initial" in inputs:
+            payload = dict(original=[dict(issue=1, disposition="open", reason="still unsupported")],
+                           remaining=[dict(issue=1, original_ids=[1], kind="scope", diagnosis="scope",
+                                           earlier_id="", pointer="")])
+        elif role == "rebuttal_planner" and "findings" in inputs:
             payload = dict(findings=[dict(issue=1, category="interpretation", lines=[5], action="correct")],
                            checks=[])
         elif role == "numerical_auditor" and "revised" in inputs:
@@ -63,7 +67,7 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
             payload = dict(issues=[], links=[link], context_only=[])
             if case == "context":
                 payload.update(links=[], context_only=[dict(line=5, literals=["1200"], explanation="context")])
-            if case == "claim" or (case in ("resolved", "unresolved", "regressed", "fitted")
+            if case in ("claim", "diagnose") or (case in ("resolved", "unresolved", "regressed", "fitted", "diagnose")
                                    and calls.count("draft_enhancer") <= 3):
                 payload["issues"].append("Unsupported conclusion")
             if case == "source":
@@ -121,7 +125,7 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
                     run(True)
                 assert before == calls
                 assert summary["can_resolve_numbers"]
-                if case in ("resolved", "unresolved", "regressed", "fitted"):
+                if case in ("resolved", "unresolved", "regressed", "fitted", "diagnose"):
                     from scientisttwo.revision.resolve import boundary
                     original = verify_operations(store)
                     boundary(store, original, activating=True)
@@ -139,6 +143,19 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
                             run()
                         assert inspect_run(project, store.root)["state"] == "numeric_resolution_exhausted"
                         assert not (folder / "reconcile/accepted.json").exists()
+                        if case == "diagnose":
+                            from scientisttwo.revision.findings import diagnose
+                            ledger = Ledger(store, project.config, SimpleNamespace(invoke=invoke, synthetic=True))
+                            summary = diagnose(ledger)
+                            assert summary["original"] == {"open": 1}
+                            after = calls[:]
+                            assert diagnose(ledger) == summary and calls == after
+                            status = inspect_run(project, store.root)
+                            assert status["state"] == "numeric_resolution_exhausted"
+                            assert status["comparison_recorded"]
+                            (folder / "reconcile/resolution/comparison.json").write_text("{}")
+                            with pytest.raises(IntegrityError, match="comparison"):
+                                inspect_run(project, store.root)
                     assert verify_operations(store)[:len(original)] == original
                     assert calls.count("worker") == 1
                     with pytest.raises(IntegrityError):

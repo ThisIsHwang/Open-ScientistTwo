@@ -276,3 +276,21 @@ def refine_coe(manifest: Path, parent: Path, output: Path, allow_live: bool = Fa
     with locked_store(output) as store:
         backend = CodexBackend(store.root, inputs.config.model, allow_live=True, route_writing=True)
         correct(store, inputs, parent, backend, resume_with_fix=resume_with_fix)
+
+
+@app.command("diagnose-numbers")
+def diagnose_numbers(manifest: Path, output: Path, allow_live: bool = False, resume_with_fix: bool = False):
+    """Compare original and remaining findings once. Never revise, re-score or reopen a stopped study."""
+    from .findings import diagnose
+    from .ledger import Ledger
+    inputs = Inputs(manifest)
+    report = inspect_run(inputs, output)
+    if not allow_live or report["state"] != "numeric_resolution_exhausted" or report.get("can_fit_resolution"):
+        raise typer.BadParameter("Expected --allow-live and a stopped numerical resolution with an audit")
+    login = run_process(["codex", "login", "status"], 30)
+    if login.code or "ChatGPT" not in login.stdout + login.stderr:
+        raise typer.BadParameter("Use a local Codex CLI session signed in via ChatGPT")
+    with locked_store(output) as store:
+        bind(store, inputs, resume_with_fix)
+        backend = CodexBackend(store.root, inputs.config.model, allow_live=True, route_writing=True)
+        diagnose(Ledger(store, inputs.config, backend))
