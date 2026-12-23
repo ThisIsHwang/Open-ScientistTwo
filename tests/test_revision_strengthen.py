@@ -116,3 +116,30 @@ def test_exhaustion_to_verified_augmentation(project, tmp_path, case):
             strengthen.activate(store, rows)
         with pytest.raises(IntegrityError):
             strengthen.validate_boundary(store, [dict(rows[0], tokens=500)] + rows[1:])
+
+
+@pytest.mark.parametrize("selection", [[1], [0], [3], [-1], [1, 2]])
+def test_only_catalogued_path_slots_can_change(selection):
+    original = strengthen.Agenda(checks=[check(kind="archive", files=["input.json note"])])
+    files = {"other": "b", "input.json": "a"}
+
+    def ask(name, role, request, schema, validator):
+        if name.endswith("/plan"):
+            validator(original)
+        else:
+            result = strengthen.Selection(indices=selection)
+            validator(result)
+            return result
+
+    args = (SimpleNamespace(ask=ask), "case", {}, ["one"], {"obs": {}}, files)
+    if selection == [1]:
+        amended = strengthen._agenda(*args)
+        assert amended.checks[0].files == ["input.json"]
+        assert amended.checks[0].question == original.checks[0].question
+        assert original.checks[0].files == ["input.json note"]
+    else:
+        with pytest.raises(AgentOutputError):
+            strengthen._agenda(*args)
+    original.checks[0].issue_ids = [3]
+    with pytest.raises(AgentOutputError):
+        strengthen._agenda(*args)

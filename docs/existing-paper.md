@@ -479,7 +479,11 @@ It does not reopen any exhausted program slot or change the model, clock,
 experiment and model budgets, peer schedule or acceptance criteria.
 
 The planner assigns every audit finding to one of up to ten independently
-scoped checks before the first execution. A finding can include several
+scoped checks before the first execution. If every planning attempt was rejected
+and the final proposal has only invalid paths, an index-only repair can
+resolve those slots against the frozen catalog. An unavailable path is
+omitted, never opened. All original issue, operand and minimum source
+checks still apply. A finding can include several
 measurements. Each check has up to three program attempts. The code reviewer
 and critic inspect the original scope, frozen operand provenance and result.
 A qualifying execution is repeated in the isolated worker and the complete
