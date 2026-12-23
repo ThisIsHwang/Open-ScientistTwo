@@ -87,7 +87,7 @@ class Frozen(Inputs):
             raise IntegrityError("Reproduction package changed")
 
 
-def execute(ledger, inputs, worker=Worker):
+def execute(ledger, inputs, worker=Worker, *, previous=None, support=None, issues=None):
     artifacts, checks = {}, {}
     for index, (name, trial) in enumerate(inputs.plan.trials.items()):
         archive = inputs.archives[trial.archive]
@@ -103,7 +103,12 @@ def execute(ledger, inputs, worker=Worker):
         checks[name] = row
         if not replay["ok"]:
             continue
-        if trial.expected is None:
+        if previous is not None:
+            expected = previous[name]
+            row["expected"] = ledger.store.put_json(expected)
+            if trial.expected and canonical(expected) != canonical(strict_json_loads(inputs.text(trial.expected))):
+                raise IntegrityError("Prior output differs from supplied expectation")
+        elif trial.expected is None:
             repeat = ledger.experiment(key + "/repeat", runner, code, task)
             row["repeat"] = ledger.store.put_json(repeat)
             expected = repeat.get("output") if repeat["ok"] else None
@@ -111,7 +116,14 @@ def execute(ledger, inputs, worker=Worker):
             expected = strict_json_loads(inputs.text(trial.expected))
             row["expected"] = ledger.store.put_json(expected)
         row["reproduced"] = canonical(replay["output"]) == canonical(expected)
-        row["specification"] = rules(ledger, key, task, code, replay["output"], archive)
+        scope = task
+        if issues and name in issues:
+            scope = dict(task, prior_finding=issues[name], independent_evidence={
+                k: v["output"] for k, v in support.items()}, context=(
+                "Additional screened programs were executed independently. Use them to resolve external "
+                "provenance questions only. They do not excuse an implementation error, a violated task "
+                "constraint or a missing calculation the candidate itself was required to perform."))
+        row["specification"] = rules(ledger, key, scope, code, replay["output"], archive)
         artifacts[name] = dict(code=code, task=task, output=replay["output"])
     return artifacts, checks
 

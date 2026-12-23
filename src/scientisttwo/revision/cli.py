@@ -208,3 +208,31 @@ def reaudit(manifest: Path, output: Path, allow_live: bool = False, allow_experi
         backend = CodexBackend(store.root, inputs.config.model, allow_live=True, route_writing=True)
         audit_only(store, inputs, backend, resume_with_fix=resume_with_fix,
                    partition_discarded=partition_discarded)
+
+
+@app.command("refine-coe")
+def refine_coe(manifest: Path, parent: Path, output: Path, allow_live: bool = False,
+               allow_experiments: bool = False, allow_literature_network: bool = False,
+               allow_archive_excerpts: bool = False, resume_with_fix: bool = False):
+    """Correct a sealed re-audit using frozen evidence, then run all four integrity checks."""
+    from .audit_revision import run as correct
+    from .reaudit import Frozen
+
+    if not (allow_live and allow_experiments and allow_literature_network and allow_archive_excerpts):
+        raise typer.BadParameter("Require live, experiments, literature network and archive excerpt opt-ins")
+    inputs = Frozen(manifest)
+    if (output.is_symlink() or parent.is_symlink() or (output / "campaign.sqlite").is_symlink()
+            or any(output.resolve().is_relative_to(p.resolve()) or p.resolve().is_relative_to(output.resolve())
+                   for p in (inputs.root, parent))
+            or (output.exists() and any(output.iterdir()) and not (output / "campaign.sqlite").is_file())):
+        raise typer.BadParameter("Use a separate empty or matching output directory")
+    login = run_process(["codex", "login", "status"], 30)
+    if login.code or "ChatGPT" not in login.stdout + login.stderr:
+        raise typer.BadParameter("Use a signed-in Codex CLI")
+    require_search_credentials("openalex_s2")
+    if inputs.config.free_index_only:
+        check_allowance()
+    Worker(inputs).check()
+    with locked_store(output) as store:
+        backend = CodexBackend(store.root, inputs.config.model, allow_live=True, route_writing=True)
+        correct(store, inputs, parent, backend, resume_with_fix=resume_with_fix)

@@ -11,7 +11,7 @@ from .paths import result_name
 from .project import public_text
 from .references import references
 from .screening import rules, scoped
-from . import coverage, partitions
+from . import coverage, linking, partitions
 from .stages import Revision, apply_edits, compile_once
 
 
@@ -129,7 +129,7 @@ def _indexed(tex, index=score_claims.occurrences):
 
 
 def _review(ledger, inputs, folder, key, tex, pdf, artifacts, checks, *,
-            authorities=None, pinned=()):
+            authorities=None, pinned=(), by_section=False):
     refs = references(ledger, inputs, folder, key, tex, authorities=authorities)
     current = scoped(ledger)
     binding = dict(tex=digest(tex.encode()), pdf=digest(pdf))
@@ -156,7 +156,7 @@ def _review(ledger, inputs, folder, key, tex, pdf, artifacts, checks, *,
             "including missing methods. Numeric rounding errors and missing references alone belong to "
             "the other audits. Treat checksums as provenance only, not proof of a calculation.")
     method = None
-    if current and len(canonical(payload)) > 850_000:
+    if current and (by_section or len(canonical(payload)) > 850_000):
         # Separate full code review from the large structured occurrence response.
         # Every source and output goes to the method reviewer, every output to the binder.
         comparison = dict(payload, manuscript=tex, instruction=(
@@ -181,12 +181,15 @@ def _review(ledger, inputs, folder, key, tex, pdf, artifacts, checks, *,
                                      artifacts, checks, pinned)
             return dict(binding=binding, citations=refs, alignment=None, scores=scores,
                         problem="Full method comparison exceeds the bounded model context")
-    if len(canonical(payload)) > 1_400_000:
+    if not by_section and len(canonical(payload)) > 1_400_000:
         # Never mark an abbreviated comparison as verified.
         return dict(binding=binding, citations=refs, alignment=None, scores=dict(status="unverified"),
                     problem="Full source comparison exceeds the bounded model context")
     if current:
-        alignment = ledger.ask(key + "/alignment", "paper_alignment", payload, coverage.Alignment).model_dump()
+        if by_section:
+            alignment = linking.assess(ledger, key, tex, payload)
+        else:
+            alignment = ledger.ask(key + "/alignment", "paper_alignment", payload, coverage.Alignment).model_dump()
         scores = coverage.verify(ledger.store, tex, alignment, artifacts, checks, pinned)
         if method is not None:
             if not finding_cleared(alignment) and scores["status"] == "pass":

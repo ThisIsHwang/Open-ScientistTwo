@@ -626,3 +626,42 @@ command with `--resume-with-fix --partition-discarded receipt.json`. This consum
 the failed attempt and uses the original frozen comparison. A successful, running,
 unrelated, or unconfirmed invocation cannot be replaced. Subsequent resumes omit
 the receipt option. The original deadline, experiment count and token budget hold.
+
+### Correct a sealed audit and verify the new manuscript
+
+Use a live standalone audit with reproducible trial receipts as the parent. Keep the
+original reproduction package and the parent directory unchanged. Choose a new sibling
+directory for the revision.
+
+```sh
+scientisttwo revision refine-coe study/project.json previous-audit corrected-audit \
+    --allow-live --allow-experiments --allow-literature-network --allow-archive-excerpts
+```
+
+This is a separate post-hoc campaign. It does not assign a new peer score or meta decision.
+The controller checks the sealed project, manuscript and all prior execution receipts,
+then binds the previous audit reference into the new campaign. Only use shareable study
+materials. Archive excerpt permission covers sending catalogue names and selected text
+including source files, documentation and table previews to the configured model.
+Numbered files are grouped for discovery. A family size is never evidence of a measured
+sample size. ZIP members are read in place. No archive is extracted on the host.
+
+The controller reserves one fresh execution per original trial for the final comparison
+with its sealed output. From the remaining budget the planner may request up to three
+offline supplementary checks. The coding agent writes these programs. Each accepted
+result must pass specification screening and an identical independent repeat. Failed
+attempts consume budget. Supplemental evidence can explain provenance across trials but
+cannot excuse an incorrect implementation. Discarded attempts remain in the ledger.
+
+The Writer uses the prior findings and screened evidence to propose line edits. The
+controller checks originally bound line structure, displayed conflicts and the page of a
+detectable section heading immediately after a hard break. Compilation runs in the pinned
+container. It writes manuscript.tex, manuscript.pdf and revision.json to the new directory.
+The final four checks apply to these new manuscript bytes. The numerical reviewer reads
+bounded excerpts with global occurrence IDs, together with the reproduced outputs.
+Every position must still be accounted for. Missing evidence is reported, and an oversized
+comparison cannot silently pass. The coe.json result links the full report and per-position
+details. Reading or verifying archived values does not demonstrate independent training.
+
+Resume with the same command. Use --resume-with-fix only after reviewing a source change.
+Credentials are read from the environment. No scientific files belong in the source commit.
