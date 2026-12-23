@@ -170,3 +170,21 @@ def test_index_retry_identity_is_preserved_for_recorded_searches(tmp_path):
         store.set("research/literature/index_policy", "paced-v1")
         assert config().max_wait_seconds == 60 and config().retry_backoff_seconds == 3
         assert config() != original
+
+
+@pytest.mark.parametrize("problem", ["Correct author of p.", "Byline for 10.0000/abc is disputed."])
+def test_alignment_reaches_writer_even_if_reference_review_passed(project, problem):
+    inputs = archived(project)
+    citations = dict(review=dict(supported=True, corrections=[]), status="pass", verified={"p": source()})
+    report = dict(citations=citations, alignment=dict(corrections=[problem]),
+                  unresolved=[dict(kind="method", issue=problem)])
+    issues = bibliography.findings(report)
+    assert issues == [problem]
+    choices = bibliography.options(inputs, inputs.tex, citations, {}, issues)
+    assert list(choices) == ["p"]
+    assert not bibliography.options(inputs, inputs.tex, citations, {}, ["Wrong key pp or 10.0000/abcd"])
+    def ask(key, role, payload, schema):
+        assert payload["citation_review"]["supported"] and payload["alignment_findings"] == [problem]
+        assert payload["choices"]["p"]["record"] == source()
+        return schema(keys=[], justification="Ambiguous byline")
+    assert not bibliography.select(SimpleNamespace(ask=ask), "edit", choices, report, "prior", problems=issues).keys

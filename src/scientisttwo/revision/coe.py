@@ -341,8 +341,11 @@ def audit(store, inputs, backend, worker, historical, *, continue_edits=False, c
             prefix = "request/model/" + operation
             pinned = store.get(prefix + "/writer/0") or store.get(prefix + "/writer/strategy/0")
             choices = {}
-            if not legacy and not pinned and (not ledger.replay or store.get(prefix + "/bibliography/0")):
-                choices = bib.options(current, tex, report["citations"], overlay)
+            saved = store.get(prefix + "/bibliography/0")
+            if not legacy and not pinned and (not ledger.replay or saved):
+                # Earlier decisions used only the reference review. Preserve their exact request.
+                problems = None if saved and "alignment_findings" not in store.json(saved)["inputs"] else bib.findings(report)
+                choices = bib.options(current, tex, report["citations"], overlay, problems or ())
                 choices = {k: v for k, v in choices.items() if k not in attempted}
             # A bibliography edit changes the evidence available to both reviewers.
             # No number of prose changes can correct frozen execution receipts.
@@ -350,7 +353,7 @@ def audit(store, inputs, backend, worker, historical, *, continue_edits=False, c
                 return "persistent_open_findings"
             if choices:
                 attempted.update(choices)
-                proposal = bib.select(ledger, operation, choices, report, reports[-1])
+                proposal = bib.select(ledger, operation, choices, report, reports[-1], problems=problems)
             else:
                 try:
                     context = feedback
