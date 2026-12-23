@@ -127,6 +127,22 @@ def inspect_run(inputs, output):
         result = store.get("revision/" + result_name(store))
         mode = store.get(OPT_IN)
         info = {"verify_numbers": store.json(mode)["enabled"]} if mode else {}
+        stop = store.get("revision/evidence-stop")
+        if stop:
+            bound = store.json(stop)
+            stage = bound["stage"]
+            last = f"round-{verdicts - 1:03d}"
+            if (result or stage not in (last, last + "/reconcile")
+                    or store.get(last + "/revision") or bound["operations"] != len(rows)):
+                raise IntegrityError("Invalid evidence stop")
+            evidence = store.json(bound["evidence"])
+            path = store.root / stage / "evidence.json"
+            if (not evidence or any(item["valid"] is not False for item in evidence)
+                    or (store.root / last).is_symlink() or path.parent.is_symlink()
+                    or path.is_symlink() or path.read_bytes() != canonical(evidence)):
+                raise IntegrityError("Invalid rejected evidence")
+            state, action = "evidence_exhausted", "inspect_evidence"
+            info.update(phase=stage, unverified_tasks=len(evidence))
         if result:
             terminal = store.json(result)
             outcome = _outcome(store, terminal, verdicts, schedule)

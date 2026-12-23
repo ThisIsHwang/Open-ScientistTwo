@@ -106,6 +106,8 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
         report = inspect_run(inputs, output)
         if resolve_annotated_paths and (not resume_with_fix or report["state"] != "retained_incumbent"):
             raise typer.BadParameter("Requires an inspected pre-comparison failure and --resume-with-fix")
+        if report["state"] == "evidence_exhausted":
+            raise typer.BadParameter("No validated evidence after all attempts. Inspect the evidence report.")
         if report["state"] == "busy":
             raise typer.BadParameter("This campaign is already running")
         if report["source_changed"] and not resume_with_fix:

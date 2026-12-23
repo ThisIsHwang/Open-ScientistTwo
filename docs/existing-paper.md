@@ -451,6 +451,13 @@ runs the combined program within the original limits. The same specification
 reviewer and critic check the complete program. A function is never promoted
 as its own experiment. No extra peer votes or experiment slots are created.
 
+If every planned task exhausts its attempts without a validated result,
+`revision status` reports `evidence_exhausted` and the affected phase.
+The controller binds its stop to the rejected evidence and operation
+count. A repeated resume will not issue another model call or peer score.
+Inspect the recorded limitations and missing inputs before defining a new
+study. A task without verified evidence cannot support the revised paper.
+
 For deterministic project checks, include a reviewed `verify_revision.py`
 at the root of the frozen materials. This reserved file runs as experimental
 code in the same isolated, offline worker on each compiled candidate.

@@ -278,6 +278,13 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                                 reason=failure.get("critique", "No verified execution within retry allowance")))
     publish(folder / "evidence.json", canonical(results))
     if not any(item["valid"] for item in results):
+        stop = dict(stage=key, evidence=ledger.store.put_json(results),
+                    operations=len(ledger.budget.summary()))
+        marker = "revision/evidence-stop"
+        if ledger.store.get(marker) and ledger.store.json(ledger.store.get(marker)) != stop:
+            raise IntegrityError("Inconsistent evidence stop")
+        ledger.store.set(marker, ledger.store.put_json(stop))
+        ledger.status("evidence_exhausted", phase=key, tasks=len(results))
         raise RuntimeError("No successful supplementary experiment. Review loop stopped.")
     return results, plan.limitations
 

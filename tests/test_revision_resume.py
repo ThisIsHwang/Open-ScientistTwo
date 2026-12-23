@@ -152,6 +152,13 @@ def test_unvalidated_experiments_cannot_advance_to_editing_or_rescoring(campaign
         assert c.calls.count("peer_review") == 1 and "paper_meta" not in c.calls
         assert "draft_enhancer" not in c.calls
         assert c.dispatches == c.calls
+        from scientisttwo.revision.recovery import inspect_run
+        report = inspect_run(c.project, c.root)
+        assert (report["state"], report["action"]) == ("evidence_exhausted", "inspect_evidence")
+        assert report["phase"] == "round-000" and report["unverified_tasks"] == 1
+    (c.root / "round-000/evidence.json").write_text("[]")
+    with pytest.raises(IntegrityError, match="Invalid rejected evidence"):
+        inspect_run(c.project, c.root)
 
 
 @pytest.mark.parametrize("issue", ["edit", "compile"])
