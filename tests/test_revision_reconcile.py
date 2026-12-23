@@ -1,4 +1,5 @@
 from contextlib import closing
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -89,14 +90,16 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
         assert not any(r.startswith("peer_") for r in calls)
 
 
-@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("split", [False, True, "network"])
 def test_compact_coder_needs_explicit_discard_and_keeps_original_task(project, tmp_path, split):
     from scientisttwo.backends import BackendError
-    from scientisttwo.revision.dispatch import confirm_discard
+    from scientisttwo.revision.dispatch import confirm_discard, confirm_network_discard
     from scientisttwo.revision.ledger import confirm_timeout
     from scientisttwo.revision.stages import Plan, run_plan
 
     config = project.config.model_copy(update={"model_seconds": 0})
+    diag = dict(diagnostic_categories=["network"], event_error_codes=[],
+                stdout_sha256="a" * 64, stderr_sha256="b" * 64)
     attempts = []
     executed = []
     original = {"prior": {"results": [45]}}
@@ -115,7 +118,9 @@ def test_compact_coder_needs_explicit_discard_and_keeps_original_task(project, t
             attempts.append(inputs)
             if len(attempts) == 1:
                 payload = dict(code="# Need source material", rationale="source", additional_files=["example.py"])
-            elif len(attempts) <= 3 + int(split):
+            elif len(attempts) == 4 and split == "network":
+                raise BackendError("Codex exited with status 1; response discarded; " + json.dumps(diag, sort_keys=True))
+            elif len(attempts) <= 3 + bool(split):
                 raise BackendError("Codex invocation timed out. Response discarded.")
             else:
                 payload = dict(code="# Synthetic reconciliation", rationale="test", additional_files=[])
@@ -149,12 +154,23 @@ def test_compact_coder_needs_explicit_discard_and_keeps_original_task(project, t
             run()
         confirm_discard(store, before, before[-1]["key"], vars(config))
         if split:
-            with pytest.raises(BackendError, match="timed out"):
+            with pytest.raises(BackendError, match="discarded"):
                 run()
             compact = verify_operations(store)
             with pytest.raises(BackendError, match="Blocked"):
                 run()
-            confirm_discard(store, compact, compact[-1]["key"], vars(config))
+            if split == "network":
+                path = tmp_path / "network.json"
+                def confirm(diagnostic):
+                    path.write_text(json.dumps(dict(operation=compact[-1]["key"], diagnostic=diagnostic)))
+                    confirm_network_discard(store, compact, path)
+                with pytest.raises(IntegrityError):
+                    confirm(dict(diag, stderr_sha256="c" * 64))
+                with pytest.raises(IntegrityError):
+                    confirm(dict(diag, diagnostic_categories=["auth"]))
+                confirm(diag)
+            else:
+                confirm_discard(store, compact, compact[-1]["key"], vars(config))
         expected = run()
         assert expected == run(True) and len(executed) == 1
         if split:

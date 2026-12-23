@@ -150,7 +150,10 @@ def discarded_rewrite(row, request, result, config):
 
 
 def _network_rewrite(row, request, result, diagnostic):
-    if not (row["key"].endswith("/3") and _next_program(row, request) and _valid_diagnostic(diagnostic)
+    action = _next_program(row, request)
+    final = row["key"].endswith("/3")
+    if not (action and (final or action == "functions" and result.get("retry") is False)
+            and _valid_diagnostic(diagnostic)
             and diagnostic["diagnostic_categories"] == ["network"]
             and diagnostic["event_error_codes"] == []):
         return False

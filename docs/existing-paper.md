@@ -426,8 +426,11 @@ data, requested files, audit findings, operands, budget, previous failures,
 critics and evidence requirements remain unchanged. A running claim or
 unconfirmed timeout cannot authorize this transition.
 
-If that compact generation also times out before any worker execution,
-the same confirmed-discard procedure can spend a remaining program slot
+If compact generation also times out or exits with a discarded network-only
+failure before any worker execution, confirm termination and use the
+corresponding discard option. For a network failure, supply the original
+redacted diagnostic via `--discard-network-rewrite FILE`. It must match the
+operation and recorded failure digest. This can spend a remaining program slot
 on two to five independent function bodies for the unchanged task. Those
 functions are assembled without executing them on the host. One worker
 runs the combined program within the original limits. The same specification
