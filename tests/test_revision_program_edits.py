@@ -96,3 +96,92 @@ def test_rewrite_exhaustion_consumes_slot_and_fresh_edits_must_execute_and_pass(
         assert calls.count("rebuttal_coder") == 6 and calls.count("experiment_critic") == 2
         after = verify_operations(store)
         assert after[:len(before)] == before and after[len(before)]["key"].endswith("attempt-2/edits/0")
+
+
+@pytest.mark.parametrize("error", ["turn", "exit", "timeout"])
+@pytest.mark.parametrize("requests", [0, 2])
+def test_no_parent_consumes_slot_preserves_plan_and_replays_once(project, tmp_path, monkeypatch, error, requests):
+
+    diagnostic = dict(diagnostic_categories=["network"], event_error_codes=[],
+                      stdout_sha256="a" * 64, stderr_sha256="b" * 64)
+    detail = json.dumps(diagnostic, sort_keys=True)
+    messages = {"turn": "Codex reported a failed turn; " + detail,
+                "exit": "Codex exited with status 1; response discarded; " + detail,
+                "timeout": "Codex invocation timed out. Response discarded."}
+    calls, attempts, executions = [], [], []
+    def invoke(role, inputs, schema):
+        calls.append(role)
+        if role == "rebuttal_planner":
+            payload = dict(tasks=[dict(question="Which?", design="Full evaluation", files=[])], limitations="")
+        elif role == "rebuttal_coder":
+            attempts.append(inputs)
+            n = len(attempts) - requests
+            if n <= 0:
+                payload = dict(code="# Request additional files", rationale="source", additional_files=["example.py"])
+            elif n <= 4:
+                raise BackendError(messages["turn" if n < 4 else error])
+            else:
+                payload = dict(code="# New complete synthetic program", rationale="new", additional_files=[])
+        else:
+            assert role == "experiment_critic"
+            payload = dict(valid=True, explanation="Checked")
+        return AgentResult(payload=payload, synthetic=True, backend="fixture", model=project.config.model, usage={})
+
+    def experiment(source, seconds):
+        executions.append(source)
+        return dict(ok=True, source=digest(source.encode()), output={"results": [7]})
+
+    monkeypatch.setattr("scientisttwo.revision.ledger.time.sleep", lambda _: None)
+    config = project.config.model_copy(update={"model_seconds": 0})
+    worker = SimpleNamespace(invoke=invoke, synthetic=True, experiment=experiment)
+    with closing(Store(tmp_path / "campaign")) as store:
+        store.set("revision/input", store.put_json(dict(project=dict(config=config.model_dump()))))
+        def cycle():
+            return experiment_cycle(Ledger(store, config, worker), project, worker, store.root, "round-000",
+                                    project.tex, {}, None, [])
+        with pytest.raises(BackendError):
+            cycle()
+        before = verify_operations(store)
+        op = before[-1]["key"]
+        assert op.endswith(f"attempt-{requests}/code/3")
+        assert not executions
+        deadline = store.get("live_deadline")
+        if error == "timeout":
+            confirm_discard(store, before, op, vars(config))
+        else:
+            path = tmp_path / "receipt.json"
+            path.write_text(json.dumps(dict(operation=op, diagnostic=diagnostic)))
+            confirm_network_discard(store, before, path)
+        result = cycle()
+        assert result == cycle()
+        assert result[0][0]["measured"] == {"results": [7]}
+        assert calls.count("experiment_critic") == calls.count("rebuttal_planner") == 1
+        assert len(attempts) == requests + 5 and len(executions) == 1
+        assert attempts[-1]["instruction"].endswith(f"Attempt {requests + 2} of 4.")
+        def context(d):
+            return {k: v for k, v in d.items() if k != "instruction"}
+        assert context(attempts[-1]) == context(attempts[-2])
+        assert store.get("live_deadline") == deadline
+        after = verify_operations(store)
+        assert after[:len(before)] == before and after[len(before)]["key"].endswith(f"attempt-{requests+1}/code/0")
+
+
+def test_program_discard_requires_remaining_slot_and_matching_parent():
+    from scientisttwo.revision.dispatch import _next_program
+    row = dict(key="model/round-004/task-2/attempt-2/code/3", kind="model", status="failed")
+    payload = dict(task={"design": "fixed"}, previous={"archive_update": "frozen"}, files={})
+    request = dict(role="rebuttal_coder", inputs=payload)
+    assert _next_program(row, request) == "generate"
+    for change in [dict(status="running"), dict(status="success"), dict(kind="experiment"),
+                   dict(key=row["key"].replace("attempt-2", "attempt-3")),
+                   dict(key=row["key"].replace("code/3", "code/2")),
+                   dict(key=row["key"].replace("code/", "edits/"))]:
+        assert _next_program(dict(row, **change), request) is None
+    assert _next_program(row, dict(request, role="paper_meta")) is None
+    for previous in [dict(code="unverified"), dict(execution={}), dict(critique="reject"),
+                     dict(code="wrong", execution=dict(source=digest(b"other"), ok=False))]:
+        assert _next_program(row, dict(request, inputs=dict(payload, previous=previous))) is None
+    method = dict(row, key="model/round-004/method/comparison-1/code/3")
+    engineer = dict(role="full_set_engineer", inputs=dict(plan={"fixed": True}, previous={}, files={}))
+    assert _next_program(method, engineer) == "generate"
+    assert _next_program(dict(method, key="model/round-004/method/comparison-3/code/3"), engineer) is None

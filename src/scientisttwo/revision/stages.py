@@ -185,8 +185,8 @@ def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, his
                         "Read /src/SUPPLEMENT.md. Recheck earlier missing-data assumptions with the "
                         "added files. Keep the original task and report provenance and any limitations."))
                     continue
-                except DiscardedProgram:
-                    use_edits = True
+                except DiscardedProgram as discard:
+                    use_edits = discard.next_action == "edits"
                     continue
             if source.additional_files:
                 files = source.additional_files + files

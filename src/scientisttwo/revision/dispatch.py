@@ -88,37 +88,61 @@ def confirmed_limit(store, row, result):
 
 
 class DiscardedProgram(RuntimeError):
-    """An exhausted full rewrite has no source. The next design slot can edit its parent."""
+    """A confirmed failure consumes its program slot, with no scientific result."""
+
+    def __init__(self, operation, next_action):
+        super().__init__(operation)
+        self.next_action = next_action
 
 
-def _repairable_rewrite(row, request):
-    if not (re.fullmatch(r"model/round-[0-9]{3}/task-[1-3]/attempt-[12]/code/3", row["key"])
-            and row["kind"] == "model" and row["status"] == "failed"
-            and request["role"] == "rebuttal_coder"):
-        return False
-    previous = request["inputs"].get("previous", {})
-    code = previous.get("code")
-    execution = previous.get("execution", {})
-    return bool(code and execution.get("source") == digest(code.encode())
-                and (execution.get("ok") is False or previous.get("critique")))
+def _next_program(row, request):
+    """Derive the continuation from a frozen request, never from the operator."""
+    if row["kind"] != "model" or row["status"] != "failed":
+        return None
+    key, role, inputs = row["key"], request["role"], request["inputs"]
+    previous = inputs.get("previous")
+    if not isinstance(previous, dict):
+        return None
+    if role == "rebuttal_coder" and re.fullmatch(
+            r"model/round-[0-9]{3}/task-[1-3]/attempt-[0-2]/code/3", key):
+        code = previous.get("code")
+        execution = previous.get("execution", {})
+        if ("/attempt-0/" not in key and isinstance(code, str) and code and isinstance(execution, dict)
+                and execution.get("source") == digest(code.encode())
+                and (execution.get("ok") is False or previous.get("critique"))):
+            return "edits"
+        if not inputs.get("task"):
+            return None
+    elif role == "full_set_engineer" and re.fullmatch(
+            r"model/round-[0-9]{3}/method/refinement-[0-9]+/comparison-[0-2]/code/[0-3]", key):
+        # Existing method recovery can forfeit a slot early only with a verified incumbent.
+        return "edits" if inputs.get("incumbent_source") else None
+    elif not (role == "full_set_engineer" and inputs.get("plan") and "incumbent_source" not in inputs
+              and re.fullmatch(r"model/round-[0-9]{3}/method/comparison-[0-2]/code/3", key)):
+        return None
+    # No parent exists on initial generation or following a material request.
+    # Never treat an invalid execution or an unmatched source as a blank slate.
+    if (set(previous) <= {"reason", "archive_update"} and isinstance(inputs.get("files"), dict)
+            and all(isinstance(value, str) for value in previous.values())):
+        return "generate"
+    return None
 
 
 def discarded_rewrite(row, request, result, config):
-    method = (re.fullmatch(r"model/round-\d{3}/method/refinement-\d+/comparison-[0-2]/code/[0-3]", row["key"])
-              and row["kind"] == "model" and row["status"] == "failed"
-              and request["role"] == "full_set_engineer" and bool(request["inputs"].get("incumbent_source")))
-    return ((method or _repairable_rewrite(row, request)) and row["seconds"] >= config["model_seconds"]
+    return (bool(_next_program(row, request)) and row["seconds"] >= config["model_seconds"]
             and result == dict(retry=False, usage=None, reason_sha256=digest(
                 b"Codex invocation timed out. Response discarded.")))
 
 
 def _network_rewrite(row, request, result, diagnostic):
-    if not (_repairable_rewrite(row, request) and _valid_diagnostic(diagnostic)
+    if not (row["key"].endswith("/3") and _next_program(row, request) and _valid_diagnostic(diagnostic)
             and diagnostic["diagnostic_categories"] == ["network"]
             and diagnostic["event_error_codes"] == []):
         return False
-    message = "Codex reported a failed turn; " + json.dumps(diagnostic, sort_keys=True)
-    return result == dict(retry=True, usage=None, reason_sha256=digest(message.encode()))
+    detail = json.dumps(diagnostic, sort_keys=True)
+    return any(result == dict(retry=retry, usage=None, reason_sha256=digest((prefix + detail).encode()))
+               for retry, prefix in ((True, "Codex reported a failed turn; "),
+                                     (False, "Codex exited with status 1; response discarded; ")))
 
 
 def confirm_network_discard(store, rows, path):
@@ -128,7 +152,7 @@ def confirm_network_discard(store, rows, path):
     if not _network_rewrite(row, request, store.json(row["result_ref"]), diagnostic):
         raise IntegrityError("Expected an exhausted rewrite with an exact network failure receipt")
     store.cache("revision/discarded-rewrite/" + row["key"], row,
-                {"terminated": True, "next": "edits", "network": diagnostic})
+                {"terminated": True, "next": _next_program(row, request), "network": diagnostic})
 
 
 def confirm_discard(store, rows, operation, config):
@@ -138,19 +162,20 @@ def confirm_discard(store, rows, operation, config):
     request = store.json(store.get("request/" + operation))
     if not discarded_rewrite(row, request, store.json(row["result_ref"]), config):
         raise IntegrityError("No eligible discarded program with a remaining design attempt")
-    store.cache("revision/discarded-rewrite/" + operation, row, {"terminated": True, "next": "edits"})
+    store.cache("revision/discarded-rewrite/" + operation, row,
+                {"terminated": True, "next": _next_program(row, request)})
 
 
-def is_discarded(store, row, request, result, config):
+def discard_action(store, row, request, result, config):
     marker = store.cached("revision/discarded-rewrite/" + row["key"], row)
     if marker is None:
-        return False
-    expected = {"terminated": True, "next": "edits"}
+        return None
+    expected = {"terminated": True, "next": _next_program(row, request)}
     if marker == expected and discarded_rewrite(row, request, result, config):
-        return True
+        return expected["next"]
     if (isinstance(marker, dict) and marker == dict(expected, network=marker.get("network"))
             and _network_rewrite(row, request, result, marker["network"])):
-        return True
+        return expected["next"]
     raise IntegrityError("Invalid program recovery marker")
 
 

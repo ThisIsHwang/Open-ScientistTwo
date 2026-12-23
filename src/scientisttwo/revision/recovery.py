@@ -11,7 +11,7 @@ from .numeric import OPT_IN
 from .screening import BOUNDARY
 from ..research.coe import DIMENSIONS, result_stands
 from .paths import method_name, result_name, verify_resolution
-from .dispatch import discarded_rewrite, high_start, is_discarded
+from .dispatch import discarded_rewrite, high_start, discard_action
 from .ledger import retry_allowed, terminated_timeout, verify_operations
 from .extension import verify_extension
 from .workflow import SCHEDULE, sources
@@ -107,7 +107,7 @@ def inspect_run(inputs, output):
             result = store.json(last["result_ref"])
             config = inputs.identity["config"]
             request = store.json(store.get("request/" + last["key"]))
-            discarded = (extension and extension["operation"] == last["key"]) or is_discarded(
+            discarded = (extension and extension["operation"] == last["key"]) or discard_action(
                 store, last, request, result, config)
             if state != "budget_reached" and not discarded and (last["key"].endswith("/3")
                     or not retry_allowed(store, last, result, config)):

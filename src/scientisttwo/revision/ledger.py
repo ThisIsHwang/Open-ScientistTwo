@@ -19,7 +19,7 @@ from ..research.codex_retry import timeout_evidence
 from ..research.literature import public_transport
 from ..research.writer_models import codex_effort, codex_model
 from ..store import IntegrityError, canonical, digest
-from .dispatch import DiscardedProgram, confirmed_interruption, confirmed_limit, high_start, is_discarded
+from .dispatch import DiscardedProgram, confirmed_interruption, confirmed_limit, high_start, discard_action
 from .extension import ArchiveTransition
 
 
@@ -307,8 +307,9 @@ class Ledger:
             if row["status"] == "failed" and kind == "model":
                 if self.extension and operation == self.extension["operation"]:
                     raise ArchiveTransition(operation)
-                if is_discarded(self.store, dict(row), saved, result, vars(self.config)):
-                    raise DiscardedProgram(operation)
+                action = discard_action(self.store, dict(row), saved, result, vars(self.config))
+                if action:
+                    raise DiscardedProgram(operation, action)
                 if not retry_allowed(self.store, dict(row), result, vars(self.config)):
                     raise BackendError("Blocked Codex dispatch: " + operation)
             return row["status"], result

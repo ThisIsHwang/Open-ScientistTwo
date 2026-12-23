@@ -172,7 +172,9 @@ def _candidate(cycle, inputs, common, proposal, parent):
         if edit_base is None:
             try:
                 program = cycle.ledger.ask(f"{cycle.prefix}/{name}/code", "full_set_engineer", request, Program)
-            except DiscardedProgram:
+            except DiscardedProgram as discard:
+                if discard.next_action == "generate" and not parent:
+                    continue
                 if not parent:
                     raise IntegrityError("Missing method implementation for verified edits")
                 edit_base = parent["implementation"]

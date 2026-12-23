@@ -229,22 +229,32 @@ retains its unknown usage. This never retries automatically on another
 limit. It cannot reopen a running claim, an exhausted attempt sequence,
 an explicit insufficient-quota code or an authentication failure.
 
-### Continue after an exhausted supplementary program rewrite
+### Continue after a failed coding request
 
 When status reports `confirm_discarded_rewrite`, verify that the local
 process group is gone. Pass `--discard-timed-out-rewrite OPERATION` to
 `revision resume` to leave the full rewrite failed. This requires a discarded
-timeout on its fourth dispatch, a previous executed program requiring
-repairs and at least one remaining program attempt. It never reopens the
-failed call. The next ordinary attempt asks the coder for numbered line
-edits against the prior source and critique. The controller applies the
+timeout on its fourth dispatch and at least one remaining program attempt.
+The failed call stays closed. When an executed program needs repair, the
+next ordinary attempt asks the coder for numbered line edits against the
+prior source and critique. The controller applies the
 edits, executes the entire program and submits the result to the same
 critic. Invalid edits consume a program attempt. Only approved results
 can support revisions. The four-program limit, evidence rules, model
 budget and deadline remain unchanged.
 
-If the fourth dispatch instead ends with a failed Codex turn and status
-reports `inspect_failed_call`, check that the local process group has exited.
+If no implementation exists yet, the next ordinary attempt requests a
+complete program for the same task. This handles initial generation and
+requests for additional material, including a previously authorized archive
+transition. The same rule applies to initial full-set implementation.
+The ledger replays the frozen plan, selected files and prior feedback.
+The controller advances the program counter and records no experimental
+result for the discarded slot. A missing or inconsistent execution receipt
+for an existing source cannot authorize a fresh implementation. Exhausting
+the final program slot cannot create more attempts.
+
+If the fourth dispatch ends with a failed Codex turn or a discarded
+status-1 exit and status reports `inspect_failed_call`, check that the local process group has exited.
 For a network-only failure, pass `--discard-network-rewrite FILE` to
 `revision resume`. Use the same two-field receipt format as for usage limits,
 with the diagnostic from that failed turn. The controller matches the
@@ -302,7 +312,7 @@ the entire implementation slot. The next slot starts from numbered lines
 of the verified parent. The original parent is executed unchanged in the
 comparison. The new implementation must still pass full-set replication,
 a strict gain, controls and independent attribution checks. This option
-does not apply to an initial method with no verified implementation.
+for early termination requires a verified incumbent.
 
 ### CoE integrity audit
 
