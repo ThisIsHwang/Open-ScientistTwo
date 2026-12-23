@@ -116,6 +116,8 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
                                     or not report["phase"].endswith("/reconcile")
                                     or report.get("strengthening_bound") or not resume_with_fix):
             raise typer.BadParameter("Expected an unextended failed reconciliation and --resume-with-fix")
+        if report["state"] == "reconciliation_exhausted":
+            raise typer.BadParameter("All reconciliation drafts rejected. Inspect the amendment reports.")
         if report["state"] == "evidence_exhausted" and not strengthen_evidence:
             raise typer.BadParameter("No validated evidence after all attempts. Inspect the evidence report.")
         if report["state"] == "busy":

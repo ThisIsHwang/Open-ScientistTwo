@@ -483,6 +483,13 @@ count. A repeated resume will not issue another model call or peer score.
 Inspect the recorded limitations and missing inputs before defining a new
 study. A task without verified evidence cannot support the revised paper.
 
+If measurements qualify but all three corresponding manuscript amendments
+are rejected, status reports `reconciliation_exhausted` and
+`inspect_amendments`. The controller binds the rejected proposals, numeric
+reports, prior verdict and ledger prefix before stopping. An ordinary
+resume cannot reopen this stage or send the failed draft for review.
+This is distinct from exhausting the experiments without verified evidence.
+
 #### Strengthen evidence after an exhausted numerical reconciliation
 
 Use `--strengthen-evidence` when creating a revision campaign to enable one

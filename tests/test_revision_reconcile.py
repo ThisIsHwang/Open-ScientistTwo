@@ -65,11 +65,17 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
     with closing(Store(tmp_path / "out")) as store:
         workflow.bind(store, project, False, verify_numbers=True)
         hist = screening.enable(store, [])
+        from scientisttwo.revision.reconcile import STOP
+        from scientisttwo.revision.recovery import inspect_run
+        folder = store.root / "round-000"
+        folder.mkdir()
+        store.set("round-000/verdict", store.put_json({"test": True}))
+
         def run(replay=False):
             ledger = Ledger(store, project.config, SimpleNamespace(invoke=invoke, synthetic=True))
             ledger.historical, ledger.replay = hist, replay
             return recover(ledger, project, SimpleNamespace(inputs=project, experiment=execute,
-                           compile=lambda tex, seconds: tex.encode()), store.root, "round-000", parent,
+                           compile=lambda tex, seconds: tex.encode()), folder, "round-000", parent,
                            evidence, failure)
         if case == "pass":
             result = run()
@@ -86,7 +92,19 @@ def test_derived_evidence_is_screened_verified_and_replayed(project, tmp_path, c
                 run()
             if case in {"spec", "critic"}:
                 assert "draft_enhancer" not in calls
-            assert not (store.root / "reconcile/accepted.json").exists()
+                assert not store.get(STOP)
+            else:
+                summary = inspect_run(project, store.root)
+                assert summary["state"] == "reconciliation_exhausted"
+                assert summary["action"] == "inspect_amendments"
+                before = calls[:]
+                with pytest.raises(RuntimeError, match="Reconciliation exhausted"):
+                    run(True)
+                assert before == calls
+                (folder / "reconcile/edits-2.json").write_text("{}")
+                with pytest.raises(IntegrityError, match="reconciliation stop"):
+                    inspect_run(project, store.root)
+            assert not (folder / "reconcile/accepted.json").exists()
         assert not any(r.startswith("peer_") for r in calls)
 
 

@@ -8,6 +8,7 @@ from ..integrations.paperorchestra.cli import readonly_campaign
 from ..store import IntegrityError, canonical, file_digest
 from .coe import audit_key
 from .numeric import OPT_IN
+from .reconcile import AMENDMENTS, STOP as RECONCILIATION_STOP, rejection_receipt
 from .screening import BOUNDARY
 from .strengthen import BOUND, validate_boundary
 from ..research.coe import DIMENSIONS, result_stands
@@ -155,6 +156,14 @@ def inspect_run(inputs, output):
                 raise IntegrityError("Invalid rejected evidence")
             state, action = "evidence_exhausted", "inspect_evidence"
             info.update(phase=stage, unverified_tasks=len(evidence))
+        rejected = store.get(RECONCILIATION_STOP)
+        if rejected:
+            last = f"round-{verdicts - 1:03d}"
+            if (not verdicts or result or state == "evidence_exhausted"
+                    or store.json(rejected) != rejection_receipt(store, rows, last, store.root / last / "reconcile")):
+                raise IntegrityError("Invalid reconciliation stop")
+            state, action = "reconciliation_exhausted", "inspect_amendments"
+            info.update(phase=last + "/reconcile", amendments=AMENDMENTS)
         if result:
             terminal = store.json(result)
             outcome = _outcome(store, terminal, verdicts, schedule)

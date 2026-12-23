@@ -1,9 +1,27 @@
 """One bounded evidence reconciliation inside an existing peer revision."""
-from ..store import IntegrityError, canonical, digest
+from ..store import IntegrityError, canonical, digest, file_digest
 from .fit import SectionFitExhausted, overflow, section_fit
-from .ledger import publish
+from .ledger import publish, verify_operations
 from .numeric import NumericalMismatch, changed_numbers, verify_draft
 from .stages import Plan, Revision, apply_edits, compile_once, run_plan, visible
+
+STOP = "revision/reconciliation-stop"
+AMENDMENTS = 3
+
+
+def rejection_receipt(store, rows, key, folder):
+    """Bind a terminal rejection to the proposals, audit files and closed operations."""
+    if (folder.is_symlink() or folder.parent.is_symlink() or (folder / "accepted.json").exists()
+            or store.get(key + "/revision")):
+        raise IntegrityError("Conflicting reconciliation stop")
+    paths = [folder / f"edits-{i}.json" for i in range(AMENDMENTS)]
+    paths += sorted(folder.glob("numbers-reconcile-*.json"))
+    if any(p.is_symlink() or not p.is_file() for p in paths):
+        raise IntegrityError("Missing reconciliation stop artifacts")
+    return dict(phase=key + "/reconcile", verdict=store.get(key + "/verdict"),
+                operations=len(rows), prefix=digest(canonical(rows)),
+                files={p.name: file_digest(p) for p in paths})
+
 
 SCOPE = (
     "Only reconcile the reported discrepancies. Recompute derived scalars from the original "
@@ -69,7 +87,7 @@ def _amend(ledger, inputs, worker, folder, key, parent, failure, evidence, limit
     seen = {visible(base), visible(parent)}
     feedback = {}
     following = f"round-{int(key.removeprefix('round-')) + 1:03d}"
-    for n in range(3):
+    for n in range(AMENDMENTS):
         tag = f"reconcile-{n}"
         proposal = ledger.ask(f"{key}/reconcile/write/{n}", "draft_enhancer", dict(
             instruction=(
@@ -138,4 +156,13 @@ def _amend(ledger, inputs, worker, folder, key, parent, failure, evidence, limit
                             checked_lines=candidate.splitlines())
             continue
         return candidate, pdf
+    store = ledger.store
+    receipt = rejection_receipt(store, verify_operations(store), key, folder)
+    prior = store.get(STOP)
+    if prior:
+        if store.json(prior) != receipt:
+            raise IntegrityError("Reconciliation stop changed")
+    elif not ledger.replay:
+        store.set(STOP, store.put_json(receipt))
+        ledger.status("reconciliation_exhausted", phase=receipt["phase"], amendments=AMENDMENTS)
     raise RuntimeError("Reconciliation exhausted. No new review dispatched.")
