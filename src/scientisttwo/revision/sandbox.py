@@ -109,13 +109,23 @@ class Worker:
         record = dict(source=digest(code.encode()), code=result.code, timeout=result.timed_out,
                       truncated=result.stdout_truncated or result.stderr_truncated,
                       stderr=public_text(result.stderr[-4000:]), ok=False)
-        try:
-            stdout = public_text(result.stdout)
-            data = strict_json_loads(stdout)
-            if (result.code or result.timed_out or record["truncated"] or len(stdout) > 40000
-                    or not isinstance(data, dict) or not all(data.get(k) for k in ("results", "checks"))):
-                raise ValueError("Expected successful execution with nonempty results and checks")
-            record.update(ok=True, output=data)
-        except ValueError:
-            record["error"] = "Expected one JSON object with results and checks (max 40000 characters)"
+        # Keep rejected stdout private, but distinguish actionable causes for the next coder.
+        if result.timed_out:
+            record["error"] = "Experiment timeout"
+        elif result.code:
+            record["error"] = "Experiment exited unsuccessfully"
+        elif record["truncated"]:
+            record["error"] = "Worker output truncated"
+        elif len(result.stdout) > 40000:
+            record["error"] = f"JSON output exceeds 40000 characters ({len(result.stdout)} captured)"
+        else:
+            try:
+                data = strict_json_loads(public_text(result.stdout))
+            except ValueError:
+                record["error"] = "Expected one valid, shareable JSON object without auxiliary output"
+            else:
+                if not isinstance(data, dict) or not all(data.get(k) for k in ("results", "checks")):
+                    record["error"] = "Expected a JSON object with nonempty results and checks"
+                else:
+                    record.update(ok=True, output=data)
         return record

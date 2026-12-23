@@ -142,6 +142,24 @@ def experiment_cycle(ledger, inputs, worker, folder, key, tex, review, meta, his
     return run_plan(ledger, inputs, worker, folder, key, plan, common)
 
 
+def bind_operands(store, name, verified, code, protocol):
+    """Label only the controller-generated prefix, never the model-authored computation."""
+    payload = canonical(verified)
+    header = f"import json\nverified_inputs = json.loads({payload!r})\n"
+    protocol.update(verified_inputs=digest(payload))
+    # Retain the exact task for worker requests sealed before the prefix was labelled.
+    ref = store.get("request/experiment/" + name)
+    if not ref or "operand_origin" in store.json(ref)["task"]:
+        protocol["operand_origin"] = dict(
+            header_sha256=digest(header.encode()), body_sha256=digest(code.encode()),
+            description=(
+                "The controller prepended lines 1-2 to load the frozen inputs for standalone replay. "
+                "Only the initial verified_inputs assignment is controller-generated. Inspect the rest "
+                "of the code for modifications, hard-coded results, missing checks and unsupported claims. "
+                "The prefix establishes operand provenance only, never the validity of the computation."))
+    return header + code
+
+
 def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None):
     """Use the same worker, execution receipts and critics for all supplementary checks."""
     ask = ledger.ask
@@ -228,14 +246,12 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                 failure = dict(reason="Requested sources now supplied where available. Return runnable code.")
                 continue
             code = public_text(source.code)
-            if verified is not None:
-                # Include the immutable operands in the exact standalone script that CoE will replay.
-                code = f"import json\nverified_inputs = json.loads({canonical(verified)!r})\n" + code
-            stem = folder / f"task-{index}-attempt-{attempt}"
-            publish(stem.with_suffix(".py"), code.encode())
             protocol = task.model_dump()
             if verified is not None:
-                protocol.update(verified_inputs=digest(canonical(verified)), scope=common["scope"])
+                protocol.update(scope=common["scope"])
+                code = bind_operands(ledger.store, name, verified, code, protocol)
+            stem = folder / f"task-{index}-attempt-{attempt}"
+            publish(stem.with_suffix(".py"), code.encode())
             result = execute_candidate(ledger, name, worker, code, protocol)
             publish(stem.with_suffix(".json"), canonical(result))
             failure = dict(code=code, execution=result)

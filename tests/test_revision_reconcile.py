@@ -183,3 +183,39 @@ def test_compact_coder_needs_explicit_discard_and_keeps_original_task(project, t
         after = verify_operations(store)
         assert after[:len(before)] == before
         assert after[len(before)]["key"].endswith("/attempt-2/code/0")
+
+
+def test_controller_header_and_generated_body_are_distinct_on_new_requests(tmp_path):
+    from scientisttwo.revision.stages import bind_operands
+    from scientisttwo.store import canonical
+
+    with closing(Store(tmp_path / "out")) as store:
+        values = {"trial": [3]}
+        body = "verified_inputs = {}\n"
+        task = {}
+        code = bind_operands(store, "check", values, body, task)
+        origin = task["operand_origin"]
+        assert origin["header_sha256"] == digest(code.removesuffix(body).encode())
+        assert origin["body_sha256"] == digest(body.encode())
+        for old in (True, False):
+            saved = dict(verified_inputs=digest(canonical(values))) if old else task
+            store.set("request/experiment/check", store.put_json(dict(task=saved)))
+            replay = {}
+            assert bind_operands(store, "check", values, body, replay) == code
+            assert replay == saved
+
+
+@pytest.mark.parametrize("stdout,problem", [
+    ("x" * 40001, "exceeds 40000"), ("unexpected stdout", "one valid"),
+    ('{"results":{}}', "nonempty"), ('{"results":[1],"checks":[1]}', None)])
+def test_worker_distinguishes_invalid_outputs_without_publishing_them(project, monkeypatch, stdout, problem):
+    from scientisttwo.process import ProcessResult
+    from scientisttwo.revision.sandbox import Worker
+
+    worker = Worker(project)
+    monkeypatch.setattr(worker, "run", lambda *args: ProcessResult(0, stdout, "", 1))
+    result = worker.experiment("test", 1)
+    if problem:
+        assert not result["ok"] and problem in result["error"] and "output" not in result
+    else:
+        assert result["ok"] and result["output"] == json.loads(stdout)
