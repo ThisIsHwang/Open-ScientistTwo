@@ -3,6 +3,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
+from ..backends import strict_json_loads
 from ..live.adapters import implementation_identity
 from ..live.output_contracts import AgentOutputError
 from ..models import Profile
@@ -239,7 +240,15 @@ def run_schedule(store, inputs, backend, worker, *, resume_with_fix=False, histo
         # Reconstruct the prefix in memory. Do not truncate the published
         # trajectory while replaying the first rounds of a long campaign.
         if not store.get(f"round-{index + 1:03d}/verdict"):
-            write(scores_path, scores)
+            if scores_path.is_symlink():
+                raise IntegrityError("Unsafe score history path")
+            if ledger.replay and scores_path.exists():
+                # Frozen verdicts have sorted JSON keys. Do not reserialize the
+                # score file (and change its digest) when resuming only CoE.
+                if canonical(strict_json_loads(scores_path.read_text())) != canonical(scores):
+                    raise IntegrityError("Score history differs from frozen reviews")
+            else:
+                write(scores_path, scores)
         next_key = key + "/revision"
         saved = store.get(next_key)
         args = (inputs, worker, folder, key, tex, record["review"], record["meta"], history)

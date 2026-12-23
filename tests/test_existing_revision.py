@@ -152,7 +152,15 @@ def test_real_review_repair_revision_rereview_and_replay(project, tmp_path, monk
             assert report["coe_checks"] == dict(score_verification="pass", specification_compliance="pass",
                                                 reference_verification="unverified", method_code_alignment="pass")
             count = len(calls)
+            path = store.root / "scores.json"
+            saved = path.read_bytes()
             assert scores == workflow.run(store, project, Backend(), FakeWorker())
+            assert path.read_bytes() == saved
+            path.write_text("[]")
+            with pytest.raises(IntegrityError, match="Score history"):
+                workflow.run(store, project, Backend(), FakeWorker())
+            assert path.read_text() == "[]"
+            path.write_bytes(saved)
             assert len(calls) == count and len(experiments) == 3
             project.identity["threshold"] = 4
             with pytest.raises(IntegrityError, match="changed"):
