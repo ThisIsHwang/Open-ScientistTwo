@@ -712,3 +712,35 @@ details. Reading or verifying archived values does not demonstrate independent t
 
 Resume with the same command. Use --resume-with-fix only after reviewing a source change.
 Credentials are read from the environment. No scientific files belong in the source commit.
+
+### Resuming a supervised integrity check
+
+After reviewing a source upgrade, use the original project, output directory,
+effort and time limits with `scientisttwo harness run PROJECT OUTPUT --resume
+--resume-with-fix --allow-live --allow-experiments --cached-literature-only`.
+Use the literature network option instead when a new lookup has been authorized.
+A completed submission replays its peer decisions and experimental receipts.
+The controller never grants a fresh vote for an unchanged submission.
+
+During CoE correction the Writer can select verified records to repair
+unambiguous active BibTeX entries. The harness derives escaped fields from
+those records and compiles a separate copy. It binds the resulting assets to
+the PDF and passes the actual entries to independent reference and alignment
+checks. The corresponding files are in `coe/corrected[-N]-assets/` alongside
+the corrected TeX and PDF. The original paper and its score remain frozen.
+A comment alone is not a correction. Unavailable or conflicting evidence can
+remain unresolved.
+
+The four checks are independent. Exhausting the allowed strategies during
+correction preserves the last complete audit in `coe.json`, with a stop
+reason and failed or unverified checks intact. After bibliography review,
+three consecutive assessments retaining an identical unresolved item
+without a reduction in the number of open findings also stop correction. These are operational safeguards.
+A nonmatching replay is not repaired by editing text or selecting a more
+favorable run. Check `result_stands` before interpreting a completed audit.
+
+New supplementary tasks ask the coder to keep required work deterministic
+and fail incomplete runs explicitly. The independent screening prompt checks
+for time-driven omissions and variable diagnostics outside the protocol.
+These measures cannot guarantee determinism. Replays still compare the full
+output, including all checks, and the policy never rewrites an earlier task.

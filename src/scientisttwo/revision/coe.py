@@ -10,7 +10,7 @@ from ..research.manuscript import _measurement_id
 from ..research.paper import AlignmentFinding, FollowupAlignment, PAPER_PROMPTS, finding_cleared
 from ..store import IntegrityError, canonical, digest
 from . import audit_continuation as continuation
-from .corrections import Progress
+from .corrections import OpenFindings, Progress
 from .extension import activate, verify_extension
 from .ledger import Ledger, publish, verify_operations
 from .numeric import _number
@@ -317,6 +317,7 @@ def audit(store, inputs, backend, worker, historical, *, continue_edits=False, c
     history = []
     overlay = {}
     attempted = set()
+    pending = OpenFindings()
 
     def repair(start, *, continuing=False):
         nonlocal report, correction, tex, pdf, invalid, feedback, overlay
@@ -343,12 +344,22 @@ def audit(store, inputs, backend, worker, historical, *, continue_edits=False, c
             if not legacy and not pinned and (not ledger.replay or store.get(prefix + "/bibliography/0")):
                 choices = bib.options(current, tex, report["citations"], overlay)
                 choices = {k: v for k, v in choices.items() if k not in attempted}
+            # A bibliography edit changes the evidence available to both reviewers.
+            # No number of prose changes can correct frozen execution receipts.
+            if not choices and attempted and not feedback and pending.stuck(report):
+                return "persistent_open_findings"
             if choices:
                 attempted.update(choices)
                 proposal = bib.select(ledger, operation, choices, report, reports[-1])
             else:
                 try:
-                    proposal = _proposal(ledger, operation, tex, report, artifacts, feedback)
+                    context = feedback
+                    if attempted:
+                        context = dict(feedback, bibliography_entries=bib.bibliography(current, tex, overlay=overlay),
+                                       scope=("Edit only substantive manuscript text. Bibliography assets are "
+                                              "handled separately. Do not add BibTeX comments, override the "
+                                              "bibliography command or claim that unverified issues are fixed."))
+                    proposal = _proposal(ledger, operation, tex, report, artifacts, context)
                 except StrategiesExhausted:
                     # The latest complete independent audit remains authoritative. A
                     # strategy stop cannot waive any check or dispatch another review.
@@ -367,6 +378,9 @@ def audit(store, inputs, backend, worker, historical, *, continue_edits=False, c
                     ids = ("alignment", "references")
                     amended = apply_edits(tex, proposal, [dict(id=k, valid=True) for k in ids], correction=True)
                     derived = overlay
+                    if attempted and bib.bibliography(current, amended, overlay=derived) != bib.bibliography(
+                            current, tex, overlay=overlay):
+                        raise ValueError("Keep the active bibliography and its citation keys unchanged")
                 ledger.config.job(amended)
                 hashes = bib.hashes(derived)
                 with bib.staged(worker, current, derived) as compiler:

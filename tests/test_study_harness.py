@@ -80,11 +80,13 @@ def test_supervised_repair_rescreens_then_replays_without_calls(project, tmp_pat
                 reply = dict(tasks=[dict(question="Test", design="Control", files=["example.py"])],
                              limitations="Fixture")
             elif role == "rebuttal_coder":
+                assert "workload deterministic" in inputs["instruction"]
                 if executed:
                     assert inputs["recovery"]["excerpts"]["example.py"] == "x = 1"
                 reply = dict(code="# Synthetic program attempt " + str(len(executed)),
                              rationale="Test", additional_files=[])
             elif role == "paper_rules":
+                assert "partial results" in inputs["instruction"]
                 good = len(executed) > 1 or failure != "specification"
                 reply = dict(supported=good, reason="Fixture", corrections=[] if good else ["Fix protocol"])
             elif role == "experiment_critic":

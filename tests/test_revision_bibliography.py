@@ -112,3 +112,61 @@ def test_asset_only_repair_rechecks_actual_file_and_seals_failure(project, tmp_p
             path.write_text("altered")
             with pytest.raises(IntegrityError, match="bibliography"):
                 audit_continuation.verify_files(store, "coe", report, 0)
+
+
+def test_only_persistent_open_items_trigger_stagnation():
+    from scientisttwo.revision.corrections import OpenFindings
+    tracking = OpenFindings()
+    def report(*values):
+        return dict(unresolved=[dict(kind="reference", issue=v) for v in values])
+    assert not tracking.stuck(report("A"))
+    assert not tracking.stuck(report("B"))
+    assert not tracking.stuck(report("a", "B"))
+    assert tracking.stuck(report("A", "B"))
+    assert tracking.stuck(report(" A ", "b"))
+    assert not tracking.stuck(report())
+
+
+def test_fewer_open_items_are_progress_even_with_persistent_issue():
+    from scientisttwo.revision.corrections import OpenFindings
+    tracking = OpenFindings()
+    for items in ("abc", "ab", "a"):
+        assert not tracking.stuck(dict(unresolved=[dict(kind="method", issue=k) for k in items]))
+
+
+def test_strategy_exhaustion_replays_without_an_extra_call(project, tmp_path):
+    from scientisttwo.revision.ledger import Ledger
+    calls = []
+    def invoke(role, inputs, schema):
+        assert role == "rebuttal_planner"
+        action = inputs["allowed"][0]
+        calls.append(action)
+        payload = dict(action=action, instructions="Use checked evidence", diagnosis="No change",
+                       file_ids=[], findings=[1])
+        return AgentResult(model=project.config.model, backend="test", synthetic=True, usage={}, payload=payload)
+    with closing(Store(tmp_path / "out")) as store:
+        workflow.bind(store, project, False)
+        supervision.boundary(store, [], enable=True)
+        ledger = Ledger(store, project.config, SimpleNamespace(synthetic=True, invoke=invoke))
+        def decide(i):
+            return supervision.guide(ledger, f"coe/edit-{i}/writer", "draft_enhancer",
+                                     dict(previous_build_failure=dict(problem="No body change")))
+        for replay in (False, True):
+            ledger.replay = replay
+            for n in (2, 3):
+                decide(n)
+            with pytest.raises(supervision.StrategiesExhausted):
+                decide(4)
+            assert calls == list(supervision.STRATEGIES["compilation"])
+            assert len(verify_operations(store)) == 2
+
+
+def test_index_retry_identity_is_preserved_for_recorded_searches(tmp_path):
+    from scientisttwo.research.scholarpeer.search import ScholarSearch
+    with closing(Store(tmp_path)) as store:
+        def config():
+            return ScholarSearch(store, "2026-01-01", replay=True, allow_network=False, provider="openalex_s2").config
+        original = config()
+        store.set("research/literature/index_policy", "paced-v1")
+        assert config().max_wait_seconds == 60 and config().retry_backoff_seconds == 3
+        assert config() != original

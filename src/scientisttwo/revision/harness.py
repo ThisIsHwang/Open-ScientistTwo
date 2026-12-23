@@ -99,7 +99,7 @@ def disposition(info, job, state):
     """Separate validated completion, an incomplete audit and an eligible next action."""
     if state["unfinished"]:
         return "unknown_completion"
-    if info.get("state") in ("blocked", "busy"):
+    if info.get("state") in ("blocked", "busy", "reconciliation_exhausted", "numeric_resolution_exhausted"):
         return info["state"]
     if info.get("action") in ("inspect_failed_call", "confirm_discarded_rewrite", "confirm_local_termination"):
         return "blocked"

@@ -197,12 +197,13 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
         # Do not change any request already submitted. Persist a per-task
         # switch so a modern task also replays identically after interruption.
         version_key = identifier + "/input-policy"
-        if (extra or ledger.store.get("revision/supervised")) and not ledger.store.get(version_key) and not ledger.replay and not ledger.store.get(
-                "request/model/" + identifier + "/attempt-0/code/0"):
-            ledger.store.set(version_key, "catalog-v3")
+        if (not ledger.store.get(version_key) and not ledger.replay
+                and not ledger.store.get("request/model/" + identifier + "/attempt-0/code/0")):
+            catalog = extra or ledger.store.get("revision/supervised")
+            ledger.store.set(version_key, "catalog-v4" if catalog else "reproducible-v1")
         requested = None
         version = ledger.store.get(version_key)
-        modern = version in ("catalog-v2", "catalog-v3")
+        modern = version in ("catalog-v2", "catalog-v3", "catalog-v4")
         failure = {}
         use_edits = split_task = False
         for attempt in range(4):
@@ -236,6 +237,14 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                         "comment in code. Otherwise additional_files must be []. On failure repair the complete code. "
                         f"Time limit {inputs.config.experiment_seconds} seconds. Attempt {attempt + 1} of 4."
                     ))
+                if version in ("catalog-v4", "reproducible-v1"):
+                    prompt, sep, limit = request["instruction"].rpartition(" Time limit ")
+                    request["instruction"] = prompt + (
+                        " Re-execution compares the complete JSON. Keep the workload deterministic. "
+                        "Never let elapsed time or memory pressure silently select examples, folds or checks. "
+                        "If required work cannot finish, exit unsuccessfully so the implementation can be "
+                        "repaired. Keep variable diagnostics such as elapsed time out of the scored JSON "
+                        "unless explicitly required by the protocol.") + sep + limit
                 if compact:
                     # The worker, critic and later auditor retain their full inputs. Only remove
                     # redundant planning context from the coder after a confirmed discarded call.
@@ -309,7 +318,7 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
                         continue
             if source.additional_files and modern:
                 paths, failure = file_feedback(inputs, source.additional_files, failure)
-                if version == "catalog-v3" and "code" not in failure:
+                if version in ("catalog-v3", "catalog-v4") and "code" not in failure:
                     requested = {k: failure.pop(k) for k in ("requested_paths", "unresolved", "runtime_only")}
                 files = paths + files
                 continue
