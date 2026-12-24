@@ -736,6 +736,45 @@ details. Reading or verifying archived values does not demonstrate independent t
 Resume with the same command. Use --resume-with-fix only after reviewing a source change.
 Credentials are read from the environment. No scientific files belong in the source commit.
 
+### Recheck the same refined submission against additional archive evidence
+
+Use a completed `refine-coe` campaign as the parent. Supply the original frozen project
+and a different directory for the new ledger. The command does not call the Writer,
+change the original experiment, or request another acceptance decision.
+
+```sh
+scientisttwo revision reconnect-coe study/project.json corrected-audit evidence-audit \
+    --allow-live --allow-experiments --allow-literature-network --allow-archive-excerpts
+```
+
+The controller checks the parent source and PDF hashes, original package identity,
+experiment requests, sealed outputs and accepted supplement repeats. It runs all retained
+programs again. A different output stays a reproduction failure. The same manuscript
+goes through all four checks. Previously measured locations are suggestions for
+independent review against fresh outputs. No old score is promoted automatically.
+
+The archive opt-in includes file names, selected text, table headers (including gzipped
+CSV) and possible links from code or documentation to a data file. Review the data
+for sharing before use. These links only guide discovery. Programs must verify full
+keys, eligible populations, versions and units in the isolated worker. The catalogue
+looks one ZIP level deep. A worker may read additional layers in place.
+
+By default the new audit uses the project experiment limit, reserving one execution
+per retained program. To set a separate discovery allowance for this new campaign,
+pass `--evidence-executions N` (0 through 48). The bound then becomes the number of
+retained programs plus N, within the project schema ceiling. Existing ledgers and
+their limits do not change. Model, token and wall-clock limits still apply. Specify
+the same allowance on resume. Use `--resume-with-fix` after inspecting a source
+upgrade. Failed executions and repeats consume slots.
+
+The planner separates checks by source or calculation. Each candidate gets up to
+three attempts within the allowance. An accepted program requires a passing rule
+review and an independent identical repeat. A replacement exporter must satisfy
+the original task and preserve every existing output field while adding evidence.
+The new `coe.json` records superseded execution receipts and unsuccessful attempts.
+Missing evidence, unsupported language and unresolved method discrepancies can still
+prevent certification. Keep both audit directories for provenance.
+
 ### Resuming a supervised integrity check
 
 After reviewing a source upgrade, use the original project, output directory,

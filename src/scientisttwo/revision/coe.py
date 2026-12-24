@@ -137,7 +137,7 @@ def _indexed(tex, index=score_claims.occurrences):
 
 
 def _review(ledger, inputs, folder, key, tex, pdf, artifacts, checks, previous=None, *,
-            authorities=None, pinned=(), by_section=False, overlay=None):
+            authorities=None, pinned=(), by_section=False, overlay=None, suggestions=None):
     refs = references(ledger, inputs, folder, key, tex, authorities=authorities, **({"overlay": overlay} if overlay else {}))
     current = scoped(ledger)
     binding = dict(tex=digest(tex.encode()), pdf=digest(pdf))
@@ -213,7 +213,7 @@ def _review(ledger, inputs, folder, key, tex, pdf, artifacts, checks, previous=N
                     problem="Full source comparison exceeds the bounded model context")
     if current:
         if by_section:
-            alignment = linking.assess(ledger, key, tex, payload)
+            alignment = linking.assess(ledger, key, tex, payload, suggestions=suggestions)
         else:
             schema = coverage.Followup if "previous_findings" in payload else coverage.Alignment
             opts = {"validator": validate} if "previous_findings" in payload else {}

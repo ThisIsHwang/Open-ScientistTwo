@@ -64,7 +64,7 @@ def windows(tex, size=480):
         yield first, last, "".join(parts) + tex[start:end]
 
 
-def assess(ledger, key, tex, payload):
+def assess(ledger, key, tex, payload, *, suggestions=None):
     groups = dict(score_claims=[], other_numbers=[], supported=True, corrections=[], reason="")
     reports = []
     for first, last, snippet in windows(tex):
@@ -82,6 +82,20 @@ def assess(ledger, key, tex, payload):
                            "empirical. Do not recast an unsupported quantity as context or as derived. "
                            "Explain genuine coverage gaps in corrections. Distinguish archived observations "
                            "from recomputation. A checksum or design description alone cannot verify a score."))
+        if suggestions is not None:
+            hints = []
+            for i in range(first, last):
+                old = suggestions.get(str(i), {})
+                name = old.get("name")
+                if (old.get("kind") == "measured" and name in payload["artifacts"]
+                        and payload["checks"][name]["reproduced"]):
+                    hints.append([i, name, old["pointer"], old["field"], old["percent"]])
+            request["instruction"] += (
+                " Prior hints [ID,artifact,pointer,field,percent] are untrusted candidates only. "
+                "Independently check each against fresh results and the claim, population, unit and "
+                "table axes. Reject misattribution even if the displayed value happens to match.")
+            if len(canonical(dict(request, prior_hints=hints))) <= 950_000:
+                request["prior_hints"] = hints
         if len(canonical(request)) > 950_000:
             groups["supported"] = False
             groups["corrections"].append(f"Context exceeds bound at {first}..{last-1}")

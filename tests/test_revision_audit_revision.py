@@ -7,7 +7,7 @@ import pytest
 from typer.testing import CliRunner
 
 from scientisttwo.models import AgentResult
-from scientisttwo.revision import audit_revision, grounding, linking, reaudit
+from scientisttwo.revision import audit_revision, grounding, linking, reaudit, reconnect
 from scientisttwo.revision.cli import app
 from scientisttwo.store import IntegrityError, Store, digest
 from test_existing_revision import project as project
@@ -100,6 +100,20 @@ def test_end_to_end_writer_replay_and_old_ledger_protection(project, tmp_path):
         calls.clear()
         assert final == audit_revision.run(store, inputs, original, backend, worker=worker)
         assert not calls
+        with closing(Store(tmp_path / "reconnected")) as follow:
+            fresh = reconnect.run(follow, inputs, tmp_path / "fresh", backend, worker=worker)
+            assert fresh["audited"] == final["audited"]
+            assert fresh["scores"]["status"] == "pass"
+            assert calls.count("experiment") == 4 and "draft_enhancer" not in calls
+            calls.clear()
+            assert fresh == reconnect.run(follow, inputs, tmp_path / "fresh", backend, worker=worker)
+            assert not calls
+            with pytest.raises(IntegrityError):
+                reconnect.run(follow, inputs, tmp_path / "fresh", backend, worker=worker,
+                              evidence_executions=6)
+            (tmp_path / "fresh" / "manuscript.pdf").write_bytes(pdf + b" ")
+            with pytest.raises(IntegrityError, match="manuscript changed"):
+                reconnect.run(follow, inputs, tmp_path / "fresh", backend, worker=worker)
         (original / "coe.json").write_bytes(old + b" ")
         with pytest.raises(IntegrityError):
             audit_revision.run(store, inputs, original, backend, worker=worker)

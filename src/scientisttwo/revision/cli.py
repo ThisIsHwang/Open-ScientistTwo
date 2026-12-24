@@ -265,8 +265,27 @@ def refine_coe(manifest: Path, parent: Path, output: Path, allow_live: bool = Fa
                allow_archive_excerpts: bool = False, resume_with_fix: bool = False):
     """Correct a sealed re-audit using frozen evidence, then run all four integrity checks."""
     from .audit_revision import run as correct
-    from .reaudit import Frozen
 
+    _paper_audit(correct, manifest, parent, output, allow_live, allow_experiments,
+                 allow_literature_network, allow_archive_excerpts, resume_with_fix)
+
+
+@app.command("reconnect-coe")
+def reconnect_coe(manifest: Path, parent: Path, output: Path, allow_live: bool = False,
+                  allow_experiments: bool = False, allow_literature_network: bool = False,
+                  allow_archive_excerpts: bool = False, resume_with_fix: bool = False,
+                  evidence_executions: int | None = typer.Option(None, min=0, max=48)):
+    """Recheck a sealed refine-coe manuscript in a separate audit without rewriting it."""
+    from .reconnect import run
+
+    _paper_audit(run, manifest, parent, output, allow_live, allow_experiments,
+                 allow_literature_network, allow_archive_excerpts, resume_with_fix,
+                 evidence_executions=evidence_executions)
+
+
+def _paper_audit(correct, manifest, parent, output, allow_live, allow_experiments,
+                 allow_literature_network, allow_archive_excerpts, resume_with_fix, **options):
+    from .reaudit import Frozen
     if not (allow_live and allow_experiments and allow_literature_network and allow_archive_excerpts):
         raise typer.BadParameter("Require live, experiments, literature network and archive excerpt opt-ins")
     inputs = Frozen(manifest)
@@ -284,7 +303,7 @@ def refine_coe(manifest: Path, parent: Path, output: Path, allow_live: bool = Fa
     Worker(inputs).check()
     with locked_store(output) as store:
         backend = CodexBackend(store.root, inputs.config.model, allow_live=True, route_writing=True)
-        correct(store, inputs, parent, backend, resume_with_fix=resume_with_fix)
+        correct(store, inputs, parent, backend, resume_with_fix=resume_with_fix, **options)
 
 
 @app.command("diagnose-numbers")
