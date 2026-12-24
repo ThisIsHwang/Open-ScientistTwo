@@ -409,6 +409,11 @@ def run_plan(ledger, inputs, worker, folder, key, plan, common, *, verified=None
 
 
 def revise(ledger, inputs, worker, folder, key, tex, review, meta, evidence, limits):
+    from . import linked
+    mode = ledger.store.get(linked.MODE)
+    if mode and key > ledger.store.json(mode).get("round", ""):
+        return linked.write(ledger, inputs, worker, folder, key, tex, tex, evidence,
+                            dict(review=review, meta_review=meta, limits=limits))
     feedback = {}
     cfg = inputs.config
     change = ""

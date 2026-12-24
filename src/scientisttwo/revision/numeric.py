@@ -137,15 +137,19 @@ def discrepancies(lines, measurements, audit, *, tokenize=literals):
 
 
 def verify_draft(ledger, inputs, worker, folder, key, tag, parent, candidate, pdf, evidence, *, reconciliation=False,
-                 repair_accounting=False):
+                 repair_accounting=False, authored=None):
     """No scoring authority. Failure returns to the existing edit allowance or stops."""
     policy = ledger.store.get(POLICY)
     if not policy:
         raise IntegrityError("Missing revision verification policy")
     if key in ledger.store.json(policy)["historical"]:
+        if authored:
+            raise IntegrityError("A source-linked draft cannot be exempt")
         return
     mode = ledger.store.json(ledger.store.get(OPT_IN))
     if key in mode["exempt"] or (not mode["enabled"] and key not in mode["checked"]):
+        if authored:
+            raise IntegrityError("A source-linked draft requires numerical review")
         return
     lines = changed_numbers(parent, candidate)
     measured = {e["id"]: e["measured"] for e in evidence if e["valid"]}
@@ -172,7 +176,18 @@ def verify_draft(ledger, inputs, worker, folder, key, tag, parent, candidate, pd
             measured["project-protocol"] = out["results"]
     if reconciliation and not lines:
         problems.append("A reconciliation must retain measured findings")
-    if lines and not problems:
+    if authored is not None and not problems:
+        from .linked import review_map
+        from .source_map import bind
+        receipt, audit = bind(candidate, authored["refs"], evidence)
+        if receipt["errors"] or audit != authored["audit"]:
+            raise IntegrityError("Writer source map changed after compilation")
+        report["audit"] = audit.model_dump()
+        report["lines"] = sorted(authored["refs"])
+        report["scope"], problems = review_map(ledger, name, authored, candidate, parent, measured, binding)
+        if reconciliation and not any(link.evidence_id.startswith(key + "/reconcile/") for link in audit.links):
+            problems.append("No measured claim linked to the reconciliation executions")
+    elif lines and not problems:
         tokenize = grouped_literals if reconciliation else literals
         extra = {}
         if reconciliation:

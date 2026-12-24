@@ -93,22 +93,32 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
            recover_prior_evidence)
 
 
+@app.command("fork-linked")
+def fork_linked(manifest: Path, parent: Path, output: Path, hours: int = typer.Option(..., min=1, max=48)):
+    """Create a source-linked continuation with inherited usage. No live calls."""
+    from .linked import fork
+    mode = fork(Inputs(manifest), parent, output, hours)
+    typer.echo(json.dumps(dict(inherited=mode["start"], deadline=mode["deadline"])))
+
+
 @app.command("until-accept")
 def until_accept(manifest: Path, output: Path, allow_live: bool = False,
                  allow_experiments: bool = False, allow_literature_network: bool = False,
+                 source_linked: bool = typer.Option(False, "--source-linked"),
                  strengthen_evidence: bool = typer.Option(False, "--strengthen-evidence"),
                  verify_numbers: bool = typer.Option(False, "--verify-numbers", help="Check each draft before review."),
                  resume_with_fix: bool = False, all_high: bool = typer.Option(False, "--all-high")):
     """Run bounded rebuttal and meta-refinement. Only a final meta Accept signals acceptance."""
     _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
-           None, None, all_high, None, verify_numbers=verify_numbers, strengthen_evidence=strengthen_evidence)
+           None, None, all_high, None, verify_numbers=verify_numbers, strengthen_evidence=strengthen_evidence,
+           source_linked=source_linked)
 
 
 def _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite=None,
            resolve_annotated_paths=False, extend_after_discard=None, retry_interrupted_call=None, verify_numbers=False,
            strengthen_evidence=False, resolve_numbers=False, continue_edits=False, correction_threshold=None, cached_literature_only=False,
-           recover_prior_evidence=False):
+           recover_prior_evidence=False, source_linked=False):
     actions = [retry_after_limit, retry_terminated_timeout, discard_timed_out_rewrite, discard_network_rewrite,
                extend_after_discard, retry_interrupted_call]
     recovering = sum(a is not None for a in actions)
@@ -128,6 +138,8 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
         raise typer.BadParameter("Use an empty or previously initialized output directory")
     continuing = (output / "campaign.sqlite").exists()
     resume_layout = False
+    if source_linked and (continuing or strengthen_evidence):
+        raise typer.BadParameter("Use --source-linked alone for a fresh run, then resume normally")
     if (cached_literature_only or continue_edits) and not continuing:
         raise typer.BadParameter("An existing campaign is required")
     if continuing:
@@ -155,6 +167,8 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
             raise typer.BadParameter("All reconciliation drafts rejected. Inspect the amendment reports.")
         if report["state"] == "evidence_exhausted" and not strengthen_evidence:
             raise typer.BadParameter("No validated evidence after all attempts. Inspect the evidence report.")
+        if report["state"] == "source_linked_exhausted":
+            raise typer.BadParameter("Source-linked corrections exhausted. Inspect the source map.")
         if report["state"] == "busy":
             raise typer.BadParameter("This campaign is already running")
         if report["source_changed"] and not resume_with_fix:
@@ -188,11 +202,14 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
     worker = Worker(inputs)
     worker.check()
     with locked_store(output) as store:
-        if strengthen_evidence or resolve_numbers or resume_layout or recover_prior_evidence:
+        if source_linked or strengthen_evidence or resolve_numbers or resume_layout or recover_prior_evidence:
             verify_numbers = True
         if recovering or all_high or verify_numbers:
             bind(store, inputs, resume_with_fix, verify_numbers=verify_numbers)
             rows = verify_operations(store)
+            if source_linked:
+                from .linked import start
+                start(store)
             if resolve_numbers:
                 boundary(store, rows, activating=True)
             if recover_prior_evidence:

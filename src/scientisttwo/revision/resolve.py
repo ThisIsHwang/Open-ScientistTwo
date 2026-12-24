@@ -283,6 +283,10 @@ def resolve(ledger, inputs, worker, folder, key, parent, failed, evidence, limit
         feedback = dict(issues=[v.explanation for v in verdict.decisions if not v.resolved] + verdict.regressions)
         if not feedback["issues"]:
             return draft, pdf
+    from . import linked
+    mode = store.get(linked.MODE)
+    if mode and store.json(mode).get("round") == key:
+        return linked.continue_draft(ledger, inputs, worker, sub, key, parent, draft, evidence, issues, n)
     record = dict(boundary=store.get(BOUND), prefix=digest(canonical(verify_operations(store))))
     marker = history.STOP if prior_ref else LAYOUT_FAILED if store.get(FIT) else FAILED
     if store.get(marker):

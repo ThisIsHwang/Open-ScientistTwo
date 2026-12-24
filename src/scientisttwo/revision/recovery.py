@@ -125,6 +125,9 @@ def inspect_run(inputs, output):
                         optional["can_split_next"] = True
                     elif can_edit(store, last, request):
                         optional["can_edit_next"] = True
+        from . import linked
+        linked_mode = linked.validate(store, rows)
+        forked = bool(linked_mode and linked_mode.get("start"))
         verdicts = store.db.execute(
             "SELECT count(*) FROM metadata WHERE key GLOB 'round-*/verdict'").fetchone()[0]
         # A peer score of eight closes a peer cycle, not the campaign. Only
@@ -136,6 +139,10 @@ def inspect_run(inputs, output):
         result = store.get("revision/" + result_name(store))
         mode = store.get(OPT_IN)
         info = {"verify_numbers": store.json(mode)["enabled"]} if mode else {}
+        if linked_mode:
+            info["source_linked"] = True
+            if forked:
+                info["inherited_operations"] = linked_mode["start"]
         stop = store.get("revision/evidence-stop")
         original_stop = validate_boundary(store, rows)
         if original_stop:
@@ -185,9 +192,9 @@ def inspect_run(inputs, output):
                     from .findings import FINAL_KEY
                     if not store.get(prior.PRIOR):
                         raise IntegrityError("Missing prior evidence boundary")
-                    prefix(store, rows, bound, after_prior=True)
+                    prefix(store, rows[:linked_mode["start"]] if forked else rows, bound, after_prior=True)
                     info["prior_comparison_recorded"] = bool(store.get(FINAL_KEY))
-                if not store.get(prior.PRIOR) or store.get(prior.STOP):
+                if not forked and (not store.get(prior.PRIOR) or store.get(prior.STOP)):
                     if result or store.get(bound["phase"].split("/")[0] + "/revision"):
                         raise IntegrityError("Invalid resolution stop")
                     state, action = "numeric_resolution_exhausted", "inspect_amendments"
@@ -203,6 +210,11 @@ def inspect_run(inputs, output):
                 final = json.loads((store.root / last / "reconcile" / FINAL).read_bytes())
                 if final["passed"] is False and final["issues"]:
                     info.update(can_resolve_numbers=True, findings=len(final["issues"]))
+        if store.get(linked.STOP):
+            if not linked_mode or result:
+                raise IntegrityError("Conflicting linked stop")
+            state, action = "source_linked_exhausted", "inspect_source_map"
+            info.update(phase=store.json(store.get(linked.STOP))["phase"])
         if result:
             terminal = store.json(result)
             outcome = _outcome(store, terminal, verdicts, schedule)

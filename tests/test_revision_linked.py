@@ -1,0 +1,119 @@
+from contextlib import closing
+from types import SimpleNamespace
+
+import pytest
+
+from scientisttwo.models import AgentResult
+from scientisttwo.revision import linked, workflow, screening
+from scientisttwo.revision.ledger import Ledger, verify_operations
+from scientisttwo.revision.source_map import Draft, Patch, bind, leaks, rebase, seed, update
+from scientisttwo.store import IntegrityError, Store, digest
+from test_existing_revision import project as project
+
+
+def data():
+    return [dict(id="trial", valid=True, source="sha", measured=dict(
+        results={"x": [.125, -.25], "not": True, "copy": .125, "a/b": 4}))]
+
+
+def test_signed_units_multiplicity_and_escaping():
+    text = "Rate 12.5 vs 12.5 on 4 tasks.\nChange −0.25. Table 1"
+    refs = {1: ["p1/results/x/0", "p1/results/copy", "i1/results/a~1b"], 2: ["i1/results/x/1", "identifier"]}
+    proof, audit = bind(text, refs, data())
+    assert proof["verified"] and len(audit.links) == 4
+    assert [p["ordinal"] for p in proof["positions"]] == [1, 2, 3, 1, 2]
+    assert proof["positions"][1]["pointer"] != proof["positions"][0]["pointer"]
+    assert rebase(text, text.replace("\n", " "), refs) == {1: refs[1] + refs[2]}
+    with pytest.raises(ValueError):
+        rebase(text, text.replace("12.5", "12.0"), refs)
+
+
+@pytest.mark.parametrize("ref", ["i2/results/x/0", "?", "i1/results/not", "i1/results/x/00",
+                                 "p1/results/x/1", "i1/results/a~2b", "i1/results/x/0", "unknown"])
+def test_bad_selectors_do_not_compile(ref):
+    assert bind("12.5", {1: [ref]}, data())[0]["errors"]
+
+
+@pytest.mark.parametrize("s", ["extension/primary/output/의 파일", "index.csv와 draws/", "supplement/",
+                               r"\texttt{postreview/}", r"\path{archive/runs/a.json}", "data.npy", "/src/jobs"])
+def test_artifacts_are_not_manuscript_text(s):
+    assert leaks("section\n" + s) == [2]
+
+
+def test_formulas_urls_and_labels_are_not_artifacts():
+    assert not leaks(r"1/2/3 한국/미국/일본 $a/b$ https://example.edu/archive/test.csv "
+                     r"\includegraphics[width=1cm]{plot/figure/a.pdf} doi:10.1234/name/output")
+
+
+def test_unreviewed_equal_values_not_linked_by_value():
+    text = "4 vs 4"
+    previous = dict(binding=dict(manuscript=digest(text.encode())), audit=dict(links=[
+        dict(line=1, literal="4", evidence_id="trial", pointer=p, scale="identity")
+        for p in ("/a", "/b")]))
+    assert seed(text, data(), previous) == {1: ["?", "?"]}
+    with pytest.raises(IntegrityError):
+        seed(text + " ", data(), previous)
+    assert not bind(text, {1: ["i1/results/a~1b"]}, data())[0]["verified"]
+
+
+def test_author_cannot_reuse_unconfirmed_or_changed_selectors():
+    tex = "\\begin{document}\n4 vs 4\n\\end{document}\n"
+    patch = Patch(line=2, text="5 vs 4", refs=["=", "="])
+    proposal = Draft(changes=[patch], evidence_used=["trial"], rationale="test", confirm_retained=True)
+    _, refs = update(tex, {2: ["protocol", "protocol"]}, proposal, data(), correction=True)
+    assert refs == {2: ["?", "?"]}
+    proposal.confirm_retained = False
+    with pytest.raises(ValueError):
+        update(tex, {}, proposal, data(), correction=True)
+
+
+@pytest.mark.parametrize("fail", ["ok", "semantic", "empty", "path"])
+def test_source_linked_draft_and_replay(project, tmp_path, fail):
+    text = project.tex
+    code = "print('deterministic')"
+    calls, compiled = [], []
+
+    def invoke(role, inputs, schema):
+        calls.append(role)
+        if role == "draft_enhancer":
+            claim = "We measured a response rate of 12.5 percent in the full study."
+            if fail == "path":
+                claim += " See table.csv."
+            payload = dict(changes=[dict(line=5, text=claim, refs=[] if fail == "empty" else ["p1/results/x/0"])],
+                           evidence_used=["round-000/task-1"], rationale="test", confirm_retained=True)
+        else:
+            assert role == "numerical_auditor"
+            payload = dict(checked_lines=inputs["expected_lines"], issues=[], unsupported_context=[],
+                           retained_adverse_results=True, preserves_scope=fail != "semantic",
+                           reader_facing=True, explanation="scope")
+        return AgentResult(model=project.config.model, backend="test", synthetic=True, payload=payload, usage={})
+
+    def compile_paper(tex, seconds):
+        compiled.append(tex)
+        return tex.encode()
+
+    fake = SimpleNamespace(invoke=invoke, synthetic=True)
+    worker = SimpleNamespace(compile=compile_paper, experiment=lambda code, seconds: dict(
+        ok=True, source=digest(code.encode()), output=data()[0]["measured"]))
+    with closing(Store(tmp_path / "out")) as store:
+        workflow.bind(store, project, False, verify_numbers=True)
+        linked.start(store)
+        screening.enable(store, [])
+        ledger = Ledger(store, project.config, fake)
+        item = dict(data()[0], id="round-000/task-1", source=digest(code.encode()))
+        ledger.experiment("round-000/task-1/attempt-0", worker, code, {"design": "fixed"})
+        args = (ledger, project, worker, store.root, "round-000", text, text, [item], {})
+        if fail == "ok":
+            result = linked.write(*args)
+            assert len(compiled) == 1 and "p1/results" not in compiled[0]
+            before = calls[:]
+            ledger.replay = True
+            assert linked.write(*args) == result and calls == before
+            with pytest.raises(IntegrityError):
+                linked.verified_records(store, [dict(item, measured={"fake": 2})], verify_operations(store))
+        else:
+            with pytest.raises(RuntimeError, match="exhausted"):
+                linked.write(*args)
+            assert bool(compiled) == (fail == "semantic")
+            assert not (store.root / "source-linked/accepted.json").exists()
+        assert not any(role.startswith("peer_") for role in calls)

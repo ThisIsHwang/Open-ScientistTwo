@@ -823,3 +823,53 @@ accepted link must refer to the specific verified historical pointer.
 Unsuccessful recovery is terminal. Prior work keeps its original ID for
 the final CoE replay and is never counted as another sample. The existing
 study budget, peer decisions and schedule remain in force.
+
+### Author a source-linked revision
+
+Add `--source-linked` to a fresh `revision until-accept` command. This
+opt-in workflow for existing TeX manuscripts replaces free-form rebuttal
+edits with joint text and measurement assignments. It enables numerical
+review and keeps the ordinary peer, meta and final audit schedule.
+A supplied starting paper is still reviewed as received. The authoring
+contract applies to revised drafts, including method revisions.
+
+To continue a closed, diagnosed prior-source resolution, create a separate
+output. The required window in hours is capped by the original project
+duration and 48 hours. The original deadline stays recorded in the parent
+and the fork lineage. The child inherits all operation receipts, consumed
+tokens, prior votes, models, data, project thresholds and call limits.
+The fork command has no model or literature access.
+
+```sh
+scientisttwo revision fork-linked project/job.json old-campaign new-campaign --hours 12
+scientisttwo revision resume project/job.json new-campaign --allow-live \
+  --allow-experiments --allow-literature-network --verify-numbers --all-high
+```
+
+The controller replays the old schedule and rejected drafts. It binds the
+last rejected text and original diagnostics to the frozen executions. A
+fork of a fork is ineligible. Regular resume never renews a deadline.
+
+The author supplies ordered selectors on the same turn as the TeX edits.
+For example, `p2/results/rate` uses source 2 and the JSON pointer
+`/results/rate`, with a factor of 100. The other prefixes are `i` for the
+recorded units and `f` for division by 100. Every numeric occurrence gets
+its own ordinal. Non-observations have explicit categories. The author
+must verify retained assignments. Equal numbers alone supply no evidence.
+Only previously accepted results with matching executed source and output
+are eligible. The controller tests signed values, units of display,
+precision, paths, multiplicity and internal artifact locators before
+compilation. It stores program digests, selectors, scalars and locations
+in the separate `source-linked` folder. Reader-facing text should explain
+the study design, data origin and reproducibility conditions in domain
+terms. Do not print file paths, workflow labels or JSON pointers.
+
+A protected prose fit must retain the full ordered numeric sequence.
+The independent numerical reviewer inspects the entire manuscript with
+its author map, including unchanged claims, context classifications,
+conclusions and adverse results. Project-specific checks still run.
+An exhausted campaign also requires independent closure of all inherited
+findings. The workflow allows at most seven writing/contract-repair turns
+and at most three fully reviewed builds per round. A validation failure
+does not earn an extra peer review. These bounds are implementation choices
+for the revision system, extending ScientistTwo section 3.5.
