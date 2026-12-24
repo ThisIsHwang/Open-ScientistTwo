@@ -69,6 +69,7 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
                None, help="Confirm you stopped the local child and verified termination. Supply its discard receipt."),
            resolve_numbers: bool = typer.Option(False, "--resolve-numbers",
                                                 help="Check and resolve each finding in a rejected final audit."),
+           finish_layout: bool = typer.Option(False, "--finish-focused-layout"),
            resolve_findings: bool = typer.Option(False, "--resolve-findings"),
            recover_appendix: bool = typer.Option(False, "--recover-appendix-layout"),
            separate_appendix: bool = typer.Option(False, "--separate-appendix"),
@@ -94,7 +95,7 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
            resolve_annotated_paths, extend_after_discard, retry_interrupted_call, verify_numbers, strengthen_evidence,
            resolve_numbers, continue_corrections, correction_token_threshold, cached_literature_only,
            recover_prior_evidence, separate_appendix=separate_appendix, recover_appendix=recover_appendix,
-           resolve_findings=resolve_findings)
+           resolve_findings=resolve_findings, finish_layout=finish_layout)
 
 
 @app.command("fork-linked")
@@ -123,7 +124,7 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite=None,
            resolve_annotated_paths=False, extend_after_discard=None, retry_interrupted_call=None, verify_numbers=False,
            strengthen_evidence=False, resolve_numbers=False, continue_edits=False, correction_threshold=None, cached_literature_only=False,
-           recover_prior_evidence=False, source_linked=False, separate_appendix=False, recover_appendix=False, resolve_findings=False):
+           recover_prior_evidence=False, source_linked=False, separate_appendix=False, recover_appendix=False, resolve_findings=False, finish_layout=False):
     actions = [retry_after_limit, retry_terminated_timeout, discard_timed_out_rewrite, discard_network_rewrite,
                extend_after_discard, retry_interrupted_call]
     recovering = sum(a is not None for a in actions)
@@ -177,7 +178,10 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
         if recover_appendix and (not resume_with_fix or report["state"] != "source_linked_exhausted"
                                  or report.get("appendix_layout_recovery") or separate_appendix):
             raise typer.BadParameter("Expected an unextended final appendix plan and --resume-with-fix")
-        if report["state"] == "focused_findings_exhausted":
+        if finish_layout and (not resume_with_fix or report["state"] != "focused_findings_exhausted"
+                              or report.get("focused_layout") or recovering or separate_appendix):
+            raise typer.BadParameter("Expected a final legacy layout failure and --resume-with-fix")
+        if report["state"] == "focused_findings_exhausted" and not finish_layout:
             raise typer.BadParameter("Focused findings unresolved. Inspect the last verified draft.")
         if resolve_findings and (not resume_with_fix or report["state"] != "source_linked_exhausted"
                                  or recover_appendix or separate_appendix or recovering or resolve_numbers
@@ -218,7 +222,8 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
     worker = Worker(inputs)
     worker.check()
     with locked_store(output) as store:
-        if resolve_findings or recover_appendix or separate_appendix or source_linked or strengthen_evidence or resolve_numbers or resume_layout or recover_prior_evidence:
+        if (finish_layout or resolve_findings or recover_appendix or separate_appendix or source_linked
+                or strengthen_evidence or resolve_numbers or resume_layout or recover_prior_evidence):
             verify_numbers = True
         if recovering or all_high or verify_numbers:
             bind(store, inputs, resume_with_fix, verify_numbers=verify_numbers)
@@ -226,6 +231,9 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
             if source_linked:
                 from .linked import start
                 start(store)
+            if finish_layout:
+                from .focused import layout_boundary as finish_boundary
+                finish_boundary(store, rows, activate=True)
             if resolve_findings:
                 from .focused import boundary as finding_boundary
                 finding_boundary(store, rows, activate=True)

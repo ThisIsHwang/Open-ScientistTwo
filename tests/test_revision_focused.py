@@ -146,3 +146,45 @@ def test_targeted_repair_isolates_bad_rows_and_preserves_other_edits():
     bad = SimpleNamespace(ask=lambda *args: SimpleNamespace(fixes=[]))
     with pytest.raises(InvalidFix, match="exactly"):
         repair(bad, "turn", docs, pending, sources, targets, 10)
+
+
+def test_optional_bridges_last_resort_keeps_every_transferred_result():
+    from scientisttwo.revision.appendix import Move
+    first = "Study breakdown in the second population showed a rate of 40 percent."
+    last = "An independent analysis found a result of 41 percent in the third group."
+    docs = {"main": ("\\begin{document}\n\\section{Test}\n" + first + "\n" + last + "\n\\end{document}\n",
+                     {3: ["p1/results/x"], 4: ["p1/results/y"]}),
+            "appendix": ("\\begin{document}\n\\section*{More}\n\\end{document}\n", {})}
+    moves = [Move(line=3, heading="First", bridge="First bridge."),
+             Move(line=4, heading="Last", bridge="Last bridge.")]
+    plans = list(focused.layouts(docs, moves, [{}], optional_bridges=True))
+    assert len(list(focused.layouts(docs, moves, [{}]))) == 3
+    assert len(plans) == 5 and plans[2]["appendix"] == plans[3]["appendix"] == plans[4]["appendix"]
+    assert "First bridge." in plans[3]["main"][0] and "Last bridge." not in plans[3]["main"][0]
+    assert not plans[4]["main"][1] and first in plans[4]["appendix"][0] and last in plans[4]["appendix"][0]
+    assert list(plans[4]["appendix"][1].values()) == list(docs["main"][1].values())
+
+
+def test_legacy_layout_never_reopens_a_reviewed_or_edited_draft(tmp_path):
+    with closing(Store(tmp_path / "layout")) as store:
+        key = "model/round-000/filtered"
+        store.set(focused.BOUND, store.put_json(dict(phase="round-000")))
+
+        def freeze(key, fixes):
+            store.set("request/" + key, store.put_json(dict(inputs=dict(errors=[], prior_problem="Compiled 11 pages"))))
+            result = store.put_json(dict(payload=dict(fixes=fixes, optional_moves=[dict(bridge="Transition.")])))
+            rows = [dict(key=key, status="success", result_ref=result)]
+            store.set(focused.HALT, store.put_json(dict(boundary=store.get(focused.BOUND),
+                                                       prefix=digest(canonical(rows)))))
+            return rows
+
+        with pytest.raises(IntegrityError):
+            focused.layout_boundary(store, freeze(key, []), activate=True)
+        key = "model/round-000/focused-4/repair/0"
+        with pytest.raises(IntegrityError):
+            focused.layout_boundary(store, freeze(key, ["edit"]), activate=True)
+        rows = freeze(key, [])
+        value = focused.layout_boundary(store, rows, activate=True)
+        assert focused.layout_boundary(store, rows + [{"next": True}]) == value
+        with pytest.raises(IntegrityError):
+            focused.layout_boundary(store, rows, activate=True)

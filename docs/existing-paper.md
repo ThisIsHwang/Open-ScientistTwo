@@ -1005,3 +1005,11 @@ copy, requires exact row coverage, preserves unrelated edits and issue
 IDs, and verifies the entire pair again. If the revised text grew, the
 writer may also rank extra optional appendix paragraphs. Such recovery
 uses the same five-turn allowance.
+
+After exhausting the ranked transfers, new focused runs may omit optional
+newly suggested bridges in reverse priority. This preserves every
+transferred paragraph, subject to the same coherence and numeric review.
+For a legacy run stopped at the last layout-only repair, use
+`revision resume --resume-with-fix --finish-focused-layout` once.
+This cannot authorize further writing turns, repeat a completed review,
+or change the clock or token threshold.

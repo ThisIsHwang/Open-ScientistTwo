@@ -216,7 +216,9 @@ def inspect_run(inputs, output):
         from . import focused
         if store.get(focused.BOUND):
             info.update(focused_findings=True)
-            if store.get(focused.HALT):
+            if store.get(focused.LAYOUT):
+                info.update(focused_layout=True)
+            if store.get(focused.FINISHED if store.get(focused.LAYOUT) else focused.HALT):
                 if result:
                     raise IntegrityError("Conflicting focused stop")
                 state, action = "focused_findings_exhausted", "inspect_finding_decisions"

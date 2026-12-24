@@ -18,6 +18,40 @@ from .stages import compile_once, visible
 BOUND = "revision/focused-findings"
 HALT = "revision/focused-findings-stop"
 WIRE = "linked-findings-v1"
+LAYOUT = "revision/focused-layout"
+FINISHED = "revision/focused-layout-stop"
+ATTEMPTS = 5
+
+
+def layout_boundary(store, rows, *, activate=False):
+    """Resolve a legacy overflow only. Neither another draft nor an extra audit is authorized."""
+    ref = store.get(LAYOUT)
+    if not activate and not ref:
+        return None
+    if (activate and ref or not store.get(HALT) or not store.get(BOUND)
+            or store.json(store.get(BOUND)).get("optional_bridges")):
+        raise IntegrityError("Expected legacy layout exhaustion")
+    n = len(rows) if activate else store.json(ref)["start"]
+    if not 0 < n <= len(rows):
+        raise IntegrityError("Missing last layout")
+    last = rows[n-1]
+    phase = store.json(store.get(BOUND))["phase"]
+    name = f"{phase}/focused-{ATTEMPTS - 1}"
+    if (not re.fullmatch(rf"model/{name}/repair/[0-3]", last["key"]) or last["status"] != "success"
+            or store.json(store.get(HALT)) != dict(boundary=store.get(BOUND), prefix=digest(canonical(rows[:n])))):
+        raise IntegrityError("Expected the last unreviewed layout repair")
+    request = store.json(store.get("request/" + last["key"]))["inputs"]
+    result = store.json(last["result_ref"])["payload"]
+    if (request["errors"] or not request["prior_problem"].startswith("Compiled ")
+            or result["fixes"] or not any(move["bridge"] for move in result["optional_moves"])
+            or activate and store.get(phase + "/revision")):
+        raise IntegrityError("Only an overflow with optional bridge text is recoverable")
+    value = dict(start=n, name=name, stop=store.get(HALT), result=last["result_ref"])
+    if activate:
+        store.set(LAYOUT, store.put_json(value))
+    elif value != store.json(ref):
+        raise IntegrityError("Layout recovery changed")
+    return value
 
 
 def boundary(store, rows, *, activate=False):
@@ -47,11 +81,15 @@ def boundary(store, rows, *, activate=False):
         raise IntegrityError("A passing scope is not eligible for another review")
     value = dict(start=n, phase=key, tag=tag, stop=stop, binding=request["binding"],
                  audit=last["result_ref"], policy=store.get(MODE))
+    if activate or store.json(saved).get("optional_bridges"):
+        value.update(optional_bridges=True)
     if activate:
         store.set(BOUND, store.put_json(value))
     elif value != store.json(saved):
         raise IntegrityError("Focused review boundary changed")
-    if store.get(HALT) and store.json(store.get(HALT)) != dict(
+    layout = layout_boundary(store, rows)
+    terminal = FINISHED if layout else HALT
+    if store.get(terminal) and store.json(store.get(terminal)) != dict(
             boundary=saved, prefix=digest(canonical(rows))):
         raise IntegrityError("Focused review stop changed")
     return value
@@ -121,7 +159,7 @@ def amend(documents, response, count, records):
     return revised
 
 
-def layouts(documents, moves, records):
+def layouts(documents, moves, records, *, optional_bridges=False):
     yield documents
     if not moves or "appendix" not in documents:
         return
@@ -135,6 +173,7 @@ def layouts(documents, moves, records):
         return
     tail.pop()
     refs, arefs = refs.copy(), arefs.copy()
+    bridges = []
     for move in selected:
         i = move.line
         if i not in options or not plain(move.heading) or not plain(move.bridge, optional=True):
@@ -143,14 +182,27 @@ def layouts(documents, moves, records):
         tail.extend([r"\subsection*{" + move.heading + "}", lines[i-1]])
         if i in refs:
             arefs[len(tail)] = refs.pop(i)
+        if move.bridge:
+            bridges.append(i)
         lines[i-1] = move.bridge or " "
         yield dict(main=("\n".join(lines) + "\n", refs.copy()),
                    appendix=("\n".join(tail + [r"\end{document}"]) + "\n", arefs.copy()))
 
+    if optional_bridges:
+        # Omit only optional newly proposed bridges, in reverse priority. No original
+        # sentence, transferred paragraph, or selector is removed by this fallback.
+        for i in reversed(bridges):
+            lines[i-1] = " "
+            yield dict(main=("\n".join(lines) + "\n", refs.copy()),
+                       appendix=("\n".join(tail + [r"\end{document}"]) + "\n", arefs.copy()))
+
 
 def build(ledger, worker, name, documents, moves, records, cfg):
     problems = []
-    for layout in layouts(documents, moves, records):
+    store = ledger.store
+    flexible = (store.get(BOUND) and store.json(store.get(BOUND)).get("optional_bridges")
+                or store.get(LAYOUT) and store.json(store.get(LAYOUT))["name"] == name)
+    for layout in layouts(documents, moves, records, optional_bridges=flexible):
         tex, refs = layout["main"]
         for _, candidate in [(None, tex), *placements(tex)]:
             docs = dict(layout, main=(candidate, refs))
@@ -215,7 +267,7 @@ def correct(ledger, inputs, worker, root, key, parent, documents, records, conce
     builds = 0
     pending = {}
     original = documents
-    for step in range(5):
+    for step in range(ATTEMPTS):
         if builds >= 2:
             break
         tag = f"focused-{step}"
@@ -307,10 +359,11 @@ def correct(ledger, inputs, worker, root, key, parent, documents, records, conce
         publish(root / "accepted.json", canonical(dict(tag=tag, binding=digest(canonical(receipts)))))
         return main, pdfs["main"]
     halt = dict(boundary=store.get(BOUND), prefix=digest(canonical(verify_operations(store))))
-    if store.get(HALT):
-        if halt != store.json(store.get(HALT)):
+    terminal = FINISHED if store.get(LAYOUT) else HALT
+    if store.get(terminal):
+        if halt != store.json(store.get(terminal)):
             raise IntegrityError("Focused stop changed")
     elif not ledger.replay:
-        store.set(HALT, store.put_json(halt))
+        store.set(terminal, store.put_json(halt))
         ledger.status("focused_findings_exhausted", phase=key, checked=builds)
     raise RuntimeError("Focused findings remain unresolved. No peer dispatched.")
