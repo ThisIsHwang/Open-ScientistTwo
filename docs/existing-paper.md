@@ -910,12 +910,15 @@ edits through the ScientistTwo workspace and returns a verified receipt. Only
 the isolated worker runs experimental code. The controller reserves remaining
 replays and requires room for two replacement runs. The original reference
 stays out of the code request. Only varying numeric timing or memory diagnostics
-under the top-level execution log can be omitted, with explicit approval and
-independent review. Timing or resource endpoints must stay intact.
+under the top-level execution log may be compared separately, with explicit
+approval and independent review. Both runs must record the actual values.
+Timing or resource endpoints must stay intact and match. The comparison uses
+a copy with only approved scalar values masked, keeping every field name.
+Older sealed audit policies replay under their original rules.
 
 The replacement must match the complete reference, pass a specification check
-and a separate critique, and produce identical full JSON on a second execution.
-The audit records the failed original, excluded diagnostic names, attempts and
+and a separate critique, and match all required fields on a second execution.
+The audit records the failed original, retained diagnostic names, attempts and
 receipts under each affected execution's workload field. A successful replacement
 certifies the corrected implementation only. The original replay stays failed.
 

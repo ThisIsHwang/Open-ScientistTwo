@@ -4,7 +4,7 @@ from contextlib import closing
 import pytest
 
 from scientisttwo.models import AgentResult
-from scientisttwo.revision import screening, workflow, workload, workload_tools
+from scientisttwo.revision import screening, workflow, workload, workload_records, workload_tools
 from scientisttwo.revision.ledger import Ledger, verify_operations
 from scientisttwo.store import IntegrityError, Store, canonical, digest
 from test_existing_revision import project as project
@@ -31,6 +31,7 @@ class Agent:
     def invoke(self, role, inputs, schema):
         if role == "rebuttal_coder":
             assert inputs["workload_repair"] and "expected" not in inputs
+            assert inputs["retain_execution_keys"] == ["elapsed_seconds"] and "omit_execution_keys" not in inputs
             data = dict(parent_source_ref=digest(CODE.encode()), rationale="remove deadline",
                         edits=[dict(path="experiment.py", before=CODE.splitlines()[2], after="assert len(items)==8")])
         elif role == "experiment_critic":
@@ -45,7 +46,8 @@ class Agent:
         self.repeats += 1
         if code == CODE:
             return receipt(code, SHORT)
-        return receipt(code, SHORT if self.drift and self.repeats % 2 == 0 else FULL)
+        output = dict(FULL, execution=dict(threads=1, elapsed_seconds=1.1 + self.repeats))
+        return receipt(code, SHORT if self.drift and self.repeats % 2 == 0 else output)
 
 
 def fix(ledger, worker):
@@ -88,9 +90,13 @@ def test_replacement_needs_exact_reference_review_and_repeat(project, tmp_path, 
         check, item = fix(ledger, worker)
         assert check["reproduced"] == (mode == "good")
         if mode == "good":
-            assert worker.repeats == 2 and item["output"] == FULL and item["code"] != CODE
+            assert worker.repeats == 2 and item["output"]["results"] == FULL["results"] and item["code"] != CODE
             assert s.json(check["workload"]["original"]["replay"])["output"] == SHORT
-            assert check["workload"]["accepted"] and s.json(check["replay"])["output"] == FULL
+            assert check["workload"]["accepted"] and s.json(check["replay"])["output"] != item["output"]
+            attempt = check["workload"]["attempts"][0]
+            assert attempt["run_hash"] == attempt["repeat_hash"] == check["workload"]["comparison"]["reference"]
+            assert s.json(check["run"])["output"]["execution"]["elapsed_seconds"] == 2.1
+            assert s.json(check["replay"])["output"]["execution"]["elapsed_seconds"] == 3.1
         else:
             assert item == dict(code=CODE, output=ORIGINAL)
         before = verify_operations(s)
@@ -117,3 +123,18 @@ def test_no_scientific_exemptions_and_no_unbound_receipts():
 def test_silent_deadline_branch_and_plain_timing():
     assert workload.signals("from time import monotonic as tick\nt=tick()\nif t > end: quit()", FULL)
     assert not workload.signals("import time\nstarted=time.time()\nprint(time.time()-started)", FULL)
+
+def test_diagnostic_values_stay_present_and_scientific_differences_fail():
+    fields = ["elapsed_seconds"]
+    other = dict(ORIGINAL, execution=dict(threads=1, elapsed_seconds=777.0))
+    before = canonical(other)
+    assert workload_records.compare(ORIGINAL, other, fields)
+    assert canonical(other) == before
+    assert not workload_records.compare(ORIGINAL, other, [])
+    assert not workload_records.compare(ORIGINAL, FULL, fields)
+    assert not workload_records.compare(ORIGINAL, SHORT, fields)
+    assert not workload_records.compare(ORIGINAL, other, fields + ["threads"])
+    assert not workload_records.compare(ORIGINAL, dict(other, checks={"n": 7}), fields)
+    assert not workload_records.compare(ORIGINAL, dict(other, results={"elapsed_seconds": 1}), fields)
+    for bad in (True, None, -1, float("nan"), "unknown", {}):
+        assert not workload_records.compare(ORIGINAL, dict(other, execution=dict(threads=1, elapsed_seconds=bad)), fields)
