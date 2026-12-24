@@ -60,7 +60,9 @@ def _retained(store, rows, count):
 def _replay(ledger, inputs, worker, rows, count, key):
     current, active = activate(inputs, worker, ledger.extension) if ledger.extension else (inputs, worker)
     artifacts, checks = {}, {}
-    for name, operation, request, original in _retained(ledger.store, rows, count):
+    from .workload import repair
+    retained = list(_retained(ledger.store, rows, count))
+    for index, (name, operation, request, original) in enumerate(retained):
         if name in artifacts or name == "project":
             raise IntegrityError("Duplicate retained evidence ID")
         source = request["code"]
@@ -76,6 +78,10 @@ def _replay(ledger, inputs, worker, rows, count, key):
         checks[name] = dict(operation=operation, specification=decision, reproduced=same,
                             replay=ledger.store.put_json(replay), historical=operation in ledger.historical)
         artifacts[name] = dict(code=source, task=request["task"], output=original["output"])
+        if finding_cleared(decision):
+            repair(ledger, key + "/workload/" + name, runner, request, original, replay,
+                   checks[name], artifacts[name],
+                   reserve=len(retained) - index - 1 + int("reproduce.py" in current.files))
     # A supplied paper may enter at the very first Accept, with no supplementary
     # experiment at all. Run its standalone JSON reproduction entry point in Docker.
     if "reproduce.py" in current.files:

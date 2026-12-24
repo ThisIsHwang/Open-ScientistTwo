@@ -50,7 +50,9 @@ def candidate(ledger, key, worker, code, task):
     result = ledger.experiment(key, worker, code, task)
     if (not result["ok"] or ledger.historical is None or "experiment/" + key in ledger.historical):
         return result
-    decision = rules(ledger, key, task, code, result["output"], worker.inputs)
+    from .workload import screen
+    decision = screen(ledger, key, worker, code, task, result) or rules(
+        ledger, key, task, code, result["output"], worker.inputs)
     if finding_cleared(decision):
         return result
     # Keep the actual execution receipt, but withhold its measurements from promotion.

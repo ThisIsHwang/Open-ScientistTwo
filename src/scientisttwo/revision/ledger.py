@@ -154,6 +154,9 @@ def _check_model(request, row, result, config, legacy, high):
             raise IntegrityError("Invalid recorded model failure")
     else:
         response = AgentResult.model_validate(result, strict=True)
+        if role == "rebuttal_coder" and inputs.get("workload_repair") is True and not response.synthetic:
+            from .workload_tools import verify
+            verify(response.payload, response.usage.get("workspace"))
         if response.model != model or _model_tokens(response) != row["tokens"]:
             raise IntegrityError("Recorded model result or token count changed")
 
@@ -371,7 +374,12 @@ class Ledger:
                 self.backend.timeout = min(seconds, self.budget.remaining())
                 started = time.monotonic()
                 try:
-                    result = self.backend.invoke(role, inputs, schema)
+                    if (role == "rebuttal_coder" and inputs.get("workload_repair") is True
+                            and type(self.backend) is CodexBackend and self.backend.executor is _local_execution):
+                        from .workload_tools import invoke
+                        result = invoke(self.backend, role, inputs, schema)
+                    else:
+                        result = self.backend.invoke(role, inputs, schema)
                 except BackendError as exc:
                     message = str(exc)
                     # Only explicit, terminated process failures. Never retry a lost claim.

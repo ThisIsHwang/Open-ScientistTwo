@@ -894,3 +894,27 @@ findings. The workflow allows at most seven writing/contract-repair turns
 and at most three fully reviewed builds per round. A validation failure
 does not earn an extra peer review. These bounds are implementation choices
 for the revision system, extending ScientistTwo section 3.5.
+
+### Experiments that return partial success
+
+New revisions screen nested completion flags, clock-dependent control flow and
+shorter replay arrays. A rule reviewer distinguishes a required timed protocol
+from an implementation that lets elapsed time select part of a planned study.
+A partial candidate returns to the existing repair loop before admission.
+Historical requests and previously sealed reviews remain frozen.
+
+For retained generated code with a complete original result and a partial
+replay, CoE records the original discrepancy and can request up to three
+anchored repairs. The local Codex coder inspects a read-only snapshot, stages
+edits through the ScientistTwo workspace and returns a verified receipt. Only
+the isolated worker runs experimental code. The controller reserves remaining
+replays and requires room for two replacement runs. The original reference
+stays out of the code request. Only varying numeric timing or memory diagnostics
+under the top-level execution log can be omitted, with explicit approval and
+independent review. Timing or resource endpoints must stay intact.
+
+The replacement must match the complete reference, pass a specification check
+and a separate critique, and produce identical full JSON on a second execution.
+The audit records the failed original, excluded diagnostic names, attempts and
+receipts under each affected execution's workload field. A successful replacement
+certifies the corrected implementation only. The original replay stays failed.
