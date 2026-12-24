@@ -205,3 +205,35 @@ def test_appendix_planner_accounts_for_failed_prefixes_and_bridge_length():
     assert later["previous"]["net_characters"] == 7000
     assert later["candidate_pool_characters"] > first["candidate_pool_characters"]
     assert len(later["eligible_lengths"]) == 100
+
+
+def test_transfer_keeps_final_historical_measurement_in_primary():
+    from scientisttwo.revision.appendix import protect, RankedPlan, Move
+    plan = RankedPlan(title="Appendix", moves=[Move(line=i, heading="Extra", bridge="") for i in (1, 2, 3)])
+    sources = [dict(required_pointers=["/results/rate"])]
+    refs = {1: ["p1/results/rate"], 2: ["i1/results/rate"], 3: ["protocol"]}
+    assert [m.line for m in protect(plan, refs, sources)] == [1, 3]
+    assert [m.line for m in plan.moves] == [1, 2, 3]
+
+
+def test_layout_recovery_cannot_reopen_audit_or_reset_stop(tmp_path):
+    from scientisttwo.revision import appendix
+    from scientisttwo.store import canonical
+    with closing(Store(tmp_path / "layout")) as store:
+        linked.start(store)
+        appendix.enable(store, [])
+        key = "model/round-000/linked-6/appendix/1/0"
+        rows = [dict(key=key, status="success")]
+        store.set("request/" + key, store.put_json(dict(inputs={})))
+        stop = dict(phase="round-000", mode=store.get(linked.MODE), prefix=digest(canonical(rows)))
+        store.set(linked.STOP, store.put_json(stop))
+        with pytest.raises(IntegrityError):
+            appendix.recover(store, rows + [dict(key="model/round-000/numbers-linked-6/scope/0",
+                                                status="success")], activate=True)
+        appendix.recover(store, rows, activate=True)
+        with pytest.raises(IntegrityError):
+            appendix.recover(store, rows, activate=True)
+        assert linked.validate(store, rows + [{"later": True}])
+        with pytest.raises(IntegrityError):
+            linked.validate(store, [dict(rows[0], status="failed")])
+        assert store.json(store.get(linked.STOP)) == stop

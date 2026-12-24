@@ -952,3 +952,13 @@ The transfer planner receives character counts and prior page-fit
 failures. It can nominate up to 48 optional moves. The estimate only
 sizes the candidate pool. Actual, independent PDF compilation determines
 the first fitting prefix. Earlier plans replay with their original schema.
+
+The compiler reserves the final primary occurrence of each required
+historical result. If both plans fail, one layout fallback uses the last
+plan without optional bridges, leaving those required lines in the main
+article. Both documents still need a complete independent audit. For an
+older source-linked run stopped immediately after the last unaudited
+second appendix plan, `revision resume --resume-with-fix --recover-appendix-layout`
+enables just that fallback once. It preserves the old stop and its
+operation prefix, does not reopen an audited draft, and adds no writer
+turns or review budget.

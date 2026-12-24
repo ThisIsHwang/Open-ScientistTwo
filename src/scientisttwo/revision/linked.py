@@ -42,7 +42,14 @@ def validate(store, rows):
             raise IntegrityError("Source-linked fork changed")
     if store.get(STOP):
         end = store.json(store.get(STOP))
-        if end["mode"] != ref or end["prefix"] != digest(canonical(rows)):
+        from .appendix import recover, EXHAUSTED
+        layout = recover(store, rows)
+        frozen = rows[:layout["start"]] if layout else rows
+        if store.get(EXHAUSTED):
+            final = store.json(store.get(EXHAUSTED))
+            if not layout or final != dict(mode=ref, phase=end["phase"], prefix=digest(canonical(rows))):
+                raise IntegrityError("Appendix layout stop changed")
+        if end["mode"] != ref or end["prefix"] != digest(canonical(frozen)):
             raise IntegrityError("Source-linked stop changed")
     return mode
 
@@ -334,11 +341,14 @@ def write(ledger, inputs, worker, folder, key, parent, base, evidence, concerns,
         publish(root / "accepted.json", canonical(dict(tag=tag, binding=digest(canonical(receipt)))))
         return tex, pdf
     terminal = dict(mode=store.get(MODE), phase=key, prefix=digest(canonical(verify_operations(store))))
-    if store.get(STOP):
-        if terminal != store.json(store.get(STOP)):
+    from .appendix import RECOVER, EXHAUSTED
+    recovery = store.get(RECOVER)
+    stop_key = EXHAUSTED if recovery and store.json(recovery)["name"].startswith(key + "/") else STOP
+    if store.get(stop_key):
+        if terminal != store.json(store.get(stop_key)):
             raise IntegrityError("Source-linked stop changed")
     elif not ledger.replay:
-        store.set(STOP, store.put_json(terminal))
+        store.set(stop_key, store.put_json(terminal))
         ledger.status("source_linked_exhausted", phase=key, checked=built)
     raise RuntimeError("Source-linked amendments exhausted. No peer dispatched.")
 

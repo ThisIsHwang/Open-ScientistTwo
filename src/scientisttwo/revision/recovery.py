@@ -210,7 +210,10 @@ def inspect_run(inputs, output):
                 final = json.loads((store.root / last / "reconcile" / FINAL).read_bytes())
                 if final["passed"] is False and final["issues"]:
                     info.update(can_resolve_numbers=True, findings=len(final["issues"]))
-        if store.get(linked.STOP):
+        from .appendix import RECOVER, EXHAUSTED
+        if store.get(RECOVER):
+            info.update(appendix_layout_recovery=True)
+        if store.get(linked.STOP) and (not store.get(RECOVER) or store.get(EXHAUSTED)):
             if not linked_mode or result:
                 raise IntegrityError("Conflicting linked stop")
             state, action = "source_linked_exhausted", "inspect_source_map"
