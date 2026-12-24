@@ -126,7 +126,7 @@ def rebase(before, after, refs):
     return dict(moved)
 
 
-def bind(tex, refs, records):
+def bind(tex, refs, records, *, supplement=False):
     """Resolve each selector before compilation. No automatic nearest-value matching."""
     errors = [f"Line {i}: remove internal artifact locator" for i in leaks(tex)]
     measured = {v["id"]: v["measured"] for v in records}
@@ -168,12 +168,13 @@ def bind(tex, refs, records):
                 errors.append(f"Line {i} occurrence {j}: invalid reference {ref!r} for {literal}")
     if set(refs) - set(range(1, len(tex.splitlines()) + 1)):
         errors.append("Reference outside manuscript")
-    if not links:
+    if not links and not supplement:
         errors.append("No empirical measurements bound")
     proof = Audit(links=links, context_only=context, issues=[])
     if not errors:
         errors.extend(discrepancies(numbers, measured, proof, tokenize=grouped_literals))
         from .prior import require_links
-        errors.extend(require_links(records, proof))
+        if not supplement:
+            errors.extend(require_links(records, proof))
     return dict(manuscript=digest(tex.encode()), evidence=digest(canonical(records)), positions=positions,
                 errors=errors, verified=not errors), proof

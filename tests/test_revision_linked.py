@@ -117,3 +117,79 @@ def test_source_linked_draft_and_replay(project, tmp_path, fail):
             assert bool(compiled) == (fail == "semantic")
             assert not (store.root / "source-linked/accepted.json").exists()
         assert not any(role.startswith("peer_") for role in calls)
+
+
+def test_separate_appendix_preserves_both_documents_and_replays(project, tmp_path):
+    from scientisttwo.revision import appendix
+    project.config.pages = 10
+    code = "print('detail')"
+    text = project.tex.replace("Initial missing evidence.",
+                               "\\section{Results}\nInitial missing evidence.\nInitial detail.")
+    detail = "A separate breakdown of secondary outcomes has a rate of 12.5 percent."
+    item = dict(data()[0], id="round-000/task-1", source=digest(code.encode()))
+    calls = []
+
+    def invoke(role, inputs, schema):
+        calls.append(schema.__name__)
+        if schema is Draft:
+            payload = dict(changes=[
+                dict(line=6, text="There were 4 units in the study with full results reported here.",
+                     refs=["i1/results/a~1b"]),
+                dict(line=7, text=detail, refs=["p1/results/x/0"])],
+                evidence_used=[item["id"]], rationale="test", confirm_retained=True)
+        elif schema is appendix.Plan:
+            payload = dict(title="Supplement", moves=[dict(line=7, heading="Breakdown", bridge="")])
+        else:
+            assert schema is linked.JointReview and detail not in inputs["manuscript"]
+            assert detail in inputs["appendix"]["manuscript"]
+            payload = dict(checked_lines=[6], checked_appendix_lines=[6], issues=[],
+                           unsupported_context=[], preserves_scope=True, retained_adverse_results=True,
+                           reader_facing=True, explanation="standalone")
+        return AgentResult(model=project.config.model, backend="test", synthetic=True, payload=payload, usage={})
+
+    class Worker:
+        inputs = project
+
+        def compile(self, tex, seconds):
+            assert (detail in tex) == (self.inputs.config.pages is None)
+            return tex.encode()
+
+        def experiment(self, program, seconds):
+            return dict(ok=True, source=item["source"], output=item["measured"])
+
+    worker = Worker()
+    with closing(Store(tmp_path / "out")) as store:
+        workflow.bind(store, project, False, verify_numbers=True)
+        linked.start(store)
+        appendix.enable(store, [])
+        screening.enable(store, [])
+        ledger = Ledger(store, project.config, SimpleNamespace(invoke=invoke, synthetic=True))
+        ledger.experiment("round-000/task-1/attempt-0", worker, code, {"design": "fixed"})
+        args = (ledger, project, worker, store.root, "round-000", text, text, [item], {})
+        result = linked.write(*args)
+        assert detail not in result[0] and project.config.pages == 10
+        assert detail in (store.root / "source-linked/linked-0-appendix-0.tex").read_text()
+        ledger.replay = True
+        assert linked.write(*args) == result and calls == ["Draft", "Plan", "JointReview"]
+
+
+@pytest.mark.parametrize("bridge", ["Fake result 100", r"\input{foo}", "x\nmore", "data/foo.csv"])
+def test_appendix_rejects_injected_claims(bridge):
+    from scientisttwo.revision import appendix
+    move = appendix.Move(line=3, heading="More", bridge=bridge)
+    with pytest.raises(ValueError):
+        appendix.split("\\begin{document}\n\\section{Main}\n" + "Details " * 16 + "\n\\end{document}",
+                       {}, "Appendix", [move])
+
+
+def test_appendix_boundary_preserves_ledger(tmp_path):
+    from scientisttwo.revision import appendix
+    with closing(Store(tmp_path / "bound")) as store:
+        linked.start(store)
+        rows = [dict(key="model/round-001/linked-3/writer/0", status="success")]
+        with pytest.raises(IntegrityError):
+            appendix.enable(store, [dict(rows[0], status="running")])
+        appendix.enable(store, rows)
+        assert appendix.boundary(store, rows) == "round-001/linked-3"
+        with pytest.raises(IntegrityError):
+            appendix.boundary(store, [])

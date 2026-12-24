@@ -69,6 +69,7 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
                None, help="Confirm you stopped the local child and verified termination. Supply its discard receipt."),
            resolve_numbers: bool = typer.Option(False, "--resolve-numbers",
                                                 help="Check and resolve each finding in a rejected final audit."),
+           separate_appendix: bool = typer.Option(False, "--separate-appendix"),
            recover_prior_evidence: bool = typer.Option(False, "--recover-prior-evidence",
                help="Replay specific candidate sources from a prior reviewed round once."),
            continue_corrections: bool = typer.Option(False, "--continue-corrections",
@@ -90,7 +91,7 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite,
            resolve_annotated_paths, extend_after_discard, retry_interrupted_call, verify_numbers, strengthen_evidence,
            resolve_numbers, continue_corrections, correction_token_threshold, cached_literature_only,
-           recover_prior_evidence)
+           recover_prior_evidence, separate_appendix=separate_appendix)
 
 
 @app.command("fork-linked")
@@ -104,6 +105,7 @@ def fork_linked(manifest: Path, parent: Path, output: Path, hours: int = typer.O
 @app.command("until-accept")
 def until_accept(manifest: Path, output: Path, allow_live: bool = False,
                  allow_experiments: bool = False, allow_literature_network: bool = False,
+                 separate_appendix: bool = typer.Option(False, "--separate-appendix"),
                  source_linked: bool = typer.Option(False, "--source-linked"),
                  strengthen_evidence: bool = typer.Option(False, "--strengthen-evidence"),
                  verify_numbers: bool = typer.Option(False, "--verify-numbers", help="Check each draft before review."),
@@ -111,14 +113,14 @@ def until_accept(manifest: Path, output: Path, allow_live: bool = False,
     """Run bounded rebuttal and meta-refinement. Only a final meta Accept signals acceptance."""
     _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
            None, None, all_high, None, verify_numbers=verify_numbers, strengthen_evidence=strengthen_evidence,
-           source_linked=source_linked)
+           source_linked=source_linked, separate_appendix=separate_appendix)
 
 
 def _start(manifest, output, allow_live, allow_experiments, allow_literature_network, resume_with_fix,
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite=None,
            resolve_annotated_paths=False, extend_after_discard=None, retry_interrupted_call=None, verify_numbers=False,
            strengthen_evidence=False, resolve_numbers=False, continue_edits=False, correction_threshold=None, cached_literature_only=False,
-           recover_prior_evidence=False, source_linked=False):
+           recover_prior_evidence=False, source_linked=False, separate_appendix=False):
     actions = [retry_after_limit, retry_terminated_timeout, discard_timed_out_rewrite, discard_network_rewrite,
                extend_after_discard, retry_interrupted_call]
     recovering = sum(a is not None for a in actions)
@@ -138,6 +140,8 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
         raise typer.BadParameter("Use an empty or previously initialized output directory")
     continuing = (output / "campaign.sqlite").exists()
     resume_layout = False
+    if separate_appendix and (not inputs.config.pages or not (source_linked or continuing and resume_with_fix)):
+        raise typer.BadParameter("A separate appendix needs page-bounded source-linked writing or explicit resume-with-fix")
     if source_linked and (continuing or strengthen_evidence):
         raise typer.BadParameter("Use --source-linked alone for a fresh run, then resume normally")
     if (cached_literature_only or continue_edits) and not continuing:
@@ -202,7 +206,7 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
     worker = Worker(inputs)
     worker.check()
     with locked_store(output) as store:
-        if source_linked or strengthen_evidence or resolve_numbers or resume_layout or recover_prior_evidence:
+        if separate_appendix or source_linked or strengthen_evidence or resolve_numbers or resume_layout or recover_prior_evidence:
             verify_numbers = True
         if recovering or all_high or verify_numbers:
             bind(store, inputs, resume_with_fix, verify_numbers=verify_numbers)
@@ -210,6 +214,9 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
             if source_linked:
                 from .linked import start
                 start(store)
+            if separate_appendix:
+                from .appendix import enable as enable_appendix
+                enable_appendix(store, rows)
             if resolve_numbers:
                 boundary(store, rows, activating=True)
             if recover_prior_evidence:

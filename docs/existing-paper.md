@@ -918,3 +918,32 @@ and a separate critique, and produce identical full JSON on a second execution.
 The audit records the failed original, excluded diagnostic names, attempts and
 receipts under each affected execution's workload field. A successful replacement
 certifies the corrected implementation only. The original replay stays failed.
+
+### Optional separate appendix for existing TeX manuscripts
+
+Use `revision until-accept --source-linked --separate-appendix` with a
+page target. For an ongoing source-linked study, add `--separate-appendix`
+once to `revision resume --resume-with-fix` at a completed linked writer
+boundary before its next operation. Resume normally thereafter. The
+boundary records the existing operation prefix. It preserves consumed
+calls, the deadline, all previous writing requests and review decisions.
+
+The writer ranks self-contained secondary prose for transfer. The
+controller tries prefixes of those moves with at most two plans per
+draft. Selected text and its exact ordered numerical references travel
+together. A plain qualitative bridge may remain in the main article.
+This replaces the line and section compression passes for new drafts.
+Structural elements, citations, cross-references, tables and figures
+stay in the article. This mode needs a standalone document start line
+and conventional section headings. Projects with custom continuation
+layouts are unsupported.
+
+Both documents compile separately. The primary paper must meet its
+original page policy and keep all required historical evidence. The
+optional PDF has an independent build cache. The auditor checks coverage
+and meaning in both documents, including whether the main paper stands
+alone. A failed split or audit returns to the existing bounded writer
+loop with the full text. Only the main paper goes to ScholarPeer.
+The source-linked directory contains appendix TeX, PDF and a separate
+source map tied to the main manuscript and PDF digests. This option
+does not presume a venue allows extra submission pages or file uploads.
