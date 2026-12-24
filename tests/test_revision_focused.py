@@ -121,3 +121,28 @@ assert '측정값' in prompt and json.loads(prompt)['inputs']['text'] == {wordin
     backend = CodexBackend(tmp_path / "work", "fake-model", executable=str(cli), allow_live=True)
     assert backend.invoke("numerical_auditor", {"focus_protocol": focused.WIRE, "text": wording},
                           CriticDecision).payload["decision"] == "Good"
+
+def test_targeted_repair_isolates_bad_rows_and_preserves_other_edits():
+    from scientisttwo.revision.focus_repair import repair, InvalidFix
+
+    docs = {"main": ("\\documentclass{article}\n\\begin{document}\nOld 40.\nAnother line.\n\\end{document}\n",
+                     {3: ["p1/results/value"]})}
+    draft = example(text="Rate 40, repeated 40.")
+    draft.changes.append(focused.Change(line=4, document="main", text="Keep the qualification.", refs=[], issues=[2]))
+    sources = [dict(id="test", valid=True, measured=dict(results=dict(value=.4)), source="verified")]
+    pending = dict(proposal=draft.model_dump(), error="changed numbers")
+    targets = [dict(issue=1), dict(issue=2)]
+
+    def ask(key, role, inputs, schema):
+        assert [row["line"] for row in inputs["errors"]] == [3]
+        return schema(fixes=[dict(document="main", line=3, text=None,
+                                  refs=["p1/results/value"] * 2)], optional_moves=[])
+
+    fixed = repair(SimpleNamespace(ask=ask), "turn", docs, pending, sources, targets, 10)
+    assert fixed.changes[1] == draft.changes[1]
+    assert fixed.changes[0].text == draft.changes[0].text
+    assert fixed.changes[0].refs == ["p1/results/value"] * 2
+    assert pending["proposal"] == draft.model_dump()
+    bad = SimpleNamespace(ask=lambda *args: SimpleNamespace(fixes=[]))
+    with pytest.raises(InvalidFix, match="exactly"):
+        repair(bad, "turn", docs, pending, sources, targets, 10)

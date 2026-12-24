@@ -998,3 +998,10 @@ rejoins normal peer and meta-review. No score is inferred from issue
 counts. The focused directory holds the target list, per-turn author
 patches, source maps, PDFs and numerical reports with decisions. Inspect
 the final report before using any unaccepted draft.
+
+On a deterministic selector failure the next writer turn can repair only
+the erroneous rows. The controller diagnoses all broken bindings in a
+copy, requires exact row coverage, preserves unrelated edits and issue
+IDs, and verifies the entire pair again. If the revised text grew, the
+writer may also rank extra optional appendix paragraphs. Such recovery
+uses the same five-turn allowance.
