@@ -62,9 +62,10 @@ class Job:
                     or spec.engine_version != "research-v2" or spec.workflow.literature.get("providers") != ["openalex_s2"]):
                 raise IntegrityError("Expected a pinned Codex paper profile with explicit index access")
             return spec
+        campaign = self.output if self.resume else None
         if self.mode == Mode.reaudit:
-            return reaudit.Frozen(self.manifest)
-        return Inputs(self.manifest, historical=self.resume)
+            return reaudit.Frozen(self.manifest, campaign=campaign)
+        return Inputs(self.manifest, historical=self.resume, campaign=campaign)
 
     def identity(self, inputs):
         if self.mode == Mode.research:

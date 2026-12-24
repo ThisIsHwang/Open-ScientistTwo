@@ -44,7 +44,7 @@ def check(manifest: Path, check_containers: bool = False):
 def status(manifest: Path, output: Path):
     """Inspect recovery state without starting containers, searches or model calls."""
     try:
-        report = inspect_run(Inputs(manifest, historical=True), output)
+        report = inspect_run(Inputs(manifest, historical=True, campaign=output), output)
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, IntegrityError) as exc:
         # Do not dump input excerpts, provider output or validation details.
         reason = "unknown_completion" if str(exc).startswith(("Unknown completion", "Unresolved literature")) else "invalid_checkpoint"
@@ -97,7 +97,7 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
 def fork_linked(manifest: Path, parent: Path, output: Path, hours: int = typer.Option(..., min=1, max=48)):
     """Create a source-linked continuation with inherited usage. No live calls."""
     from .linked import fork
-    mode = fork(Inputs(manifest), parent, output, hours)
+    mode = fork(Inputs(manifest, campaign=parent), parent, output, hours)
     typer.echo(json.dumps(dict(inherited=mode["start"], deadline=mode["deadline"])))
 
 
@@ -131,7 +131,7 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
     if not (allow_live and allow_experiments and allow_literature_network != cached_literature_only):
         raise typer.BadParameter("Requires --allow-live --allow-experiments and exactly one of "
                                  "--allow-literature-network or --cached-literature-only")
-    inputs = Inputs(manifest)
+    inputs = Inputs(manifest, campaign=output)
     if output.is_symlink() or output.resolve().is_relative_to(inputs.root):
         raise typer.BadParameter("Place output outside the input directory")
     if output.exists() and any(output.iterdir()) and not (output / "campaign.sqlite").is_file():
@@ -258,7 +258,7 @@ def reaudit(manifest: Path, output: Path, allow_live: bool = False, allow_experi
 
     if not (allow_live and allow_experiments and allow_literature_network):
         raise typer.BadParameter("Requires --allow-live --allow-experiments --allow-literature-network")
-    inputs = Frozen(manifest)
+    inputs = Frozen(manifest, campaign=output)
     if (output.is_symlink() or output.resolve().is_relative_to(inputs.root)
             or (output / "campaign.sqlite").is_symlink()
             or (output.exists() and any(output.iterdir()) and not (output / "campaign.sqlite").is_file())):
@@ -305,7 +305,7 @@ def _paper_audit(correct, manifest, parent, output, allow_live, allow_experiment
     from .reaudit import Frozen
     if not (allow_live and allow_experiments and allow_literature_network and allow_archive_excerpts):
         raise typer.BadParameter("Require live, experiments, literature network and archive excerpt opt-ins")
-    inputs = Frozen(manifest)
+    inputs = Frozen(manifest, campaign=parent)
     if (output.is_symlink() or parent.is_symlink() or (output / "campaign.sqlite").is_symlink()
             or any(output.resolve().is_relative_to(p.resolve()) or p.resolve().is_relative_to(output.resolve())
                    for p in (inputs.root, parent))
@@ -328,7 +328,7 @@ def diagnose_numbers(manifest: Path, output: Path, allow_live: bool = False, res
     """Compare original and remaining findings once. Never revise, re-score or reopen a stopped study."""
     from .findings import diagnose
     from .ledger import Ledger
-    inputs = Inputs(manifest)
+    inputs = Inputs(manifest, campaign=output)
     report = inspect_run(inputs, output)
     if not allow_live or report["state"] != "numeric_resolution_exhausted" or report.get("can_fit_resolution"):
         raise typer.BadParameter("Expected --allow-live and a stopped numerical resolution with an audit")

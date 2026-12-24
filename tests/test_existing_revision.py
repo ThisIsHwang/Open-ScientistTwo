@@ -238,3 +238,43 @@ base64() { echo 'result'; }
     assert (result.returncode == 0) == success
     assert ("result" in result.stdout) == success
     assert len((tmp_path / "calls").read_text().splitlines()) == passes
+
+
+@pytest.mark.parametrize("cap, remaining, expected", [
+    (None, 17120.5, 17120.5), (300, 17120.5, 300), (300, 135.5, 135.5)
+])
+def test_experiment_uses_remaining_campaign_time(project, tmp_path, monkeypatch, cap, remaining, expected):
+    path = project.root / "project.json"
+    values = dict(json.loads(path.read_text()), campaign_seconds=21600)
+    if cap is not None:
+        values["experiment_seconds"] = cap
+    path.write_text(json.dumps(values))
+    inputs = Inputs(path)
+    assert inputs.config.experiment_seconds == (cap or 21600)
+    with closing(Store(tmp_path / "run")) as store:
+        workflow.bind(store, inputs, False)
+        ledger = Ledger(store, inputs.config, Worker(inputs))
+        monkeypatch.setattr(ledger.budget, "remaining", lambda: remaining)
+
+        def run(code, seconds):
+            assert seconds == expected
+            return dict(source=digest(code.encode()), ok=True, output={"results": [1]})
+
+        worker = Worker(inputs)
+        monkeypatch.setattr(worker, "experiment", run)
+        assert ledger.experiment("coe/replay/t", worker, "print(1)", {})["ok"]
+
+
+def test_preserve_legacy_implicit_experiment_limit(project, tmp_path):
+    path = project.root / "project.json"
+    original = json.loads(path.read_text())
+    root = tmp_path / "old"
+    path.write_text(json.dumps(dict(original, experiment_seconds=900)))
+    old = Inputs(path)
+    with closing(Store(root)) as store:
+        workflow.bind(store, old, False)
+    path.write_text(json.dumps(original))
+    assert Inputs(path, campaign=root, historical=True).identity == old.identity
+    assert Inputs(path).config.experiment_seconds == original["campaign_seconds"]
+    path.write_text(json.dumps(dict(original, experiment_seconds=650)))
+    assert Inputs(path, campaign=root).config.experiment_seconds == 650

@@ -35,8 +35,8 @@ class Package(Record):
 
 
 class Frozen(Inputs):
-    def __init__(self, manifest):
-        super().__init__(manifest)
+    def __init__(self, manifest, *, campaign=None):
+        super().__init__(manifest, campaign=campaign)
         self.bundle = self.root / "bundle"
         self.identity["bundle"] = inventory(self.bundle)
         self.plan = Package.model_validate(strict_json_loads(self.text("audit.json")))

@@ -26,7 +26,10 @@ class Project(Record):
     max_calls: int = Field(ge=21, le=2000)
     max_experiments: int = Field(ge=1, le=300)
     token_stop_threshold: int = Field(ge=1, le=60_000_000)
-    experiment_seconds: int = Field(default=900, ge=5, le=10800)
+    # Ledger.experiment takes the minimum with the live remaining budget.
+    # Materialize a numeric value for prompts, frozen identities and replay.
+    experiment_seconds: int = Field(default_factory=lambda data: data.get("campaign_seconds", 0),
+                                    ge=5, le=604800)
     model_seconds: int = Field(default=1800, ge=30, le=7200)
     free_index_only: bool = True
 
@@ -72,9 +75,19 @@ class _HistoricalProject(Project):
 
 
 class Inputs:
-    def __init__(self, manifest: Path, *, historical=False):
+    def __init__(self, manifest: Path, *, historical=False, campaign: Path | None = None):
         schema = _HistoricalProject if historical else Project
-        self.config = schema.model_validate(strict_json_loads(manifest.read_text()))
+        values = strict_json_loads(manifest.read_text())
+        self.config = schema.model_validate(values)
+        # Pre-upgrade ledgers materialized the old implicit limit. Restore
+        # only that default, never import arbitrary limits from a database.
+        if (campaign is not None and "experiment_seconds" not in values
+                and not campaign.is_symlink() and (campaign / "campaign.sqlite").is_file()):
+            from ..integrations.paperorchestra.cli import readonly_campaign
+            with readonly_campaign(campaign) as previous:
+                ref = previous.get("revision/input")
+                if ref and previous.json(ref)["project"]["config"].get("experiment_seconds") == 900:
+                    self.config = schema.model_validate(dict(values, experiment_seconds=900))
         self.root = manifest.resolve().parent
         self.paper = self.root / "paper"
         self.data = self.root / "materials"

@@ -81,6 +81,12 @@ image digests, the title, review date, guidelines and resource ceilings:
 }
 ```
 
+By default a new revision or CoE experiment can use the remaining campaign
+time. A long run can leave too little time for later reviews. Set
+`experiment_seconds` to impose a shorter per-experiment limit. Resuming a
+frozen campaign preserves its original settings, including a legacy implicit
+900-second limit. No experiment resets or extends the campaign deadline.
+
 Omit `pages` if there is no fixed count. The Python image needs Python and
 the project's dependencies. The TeX image needs sh, XeLaTeX, pdfinfo,
 base64 and the selected template's dependencies. Use a local Docker socket.
