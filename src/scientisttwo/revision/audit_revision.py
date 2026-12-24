@@ -16,7 +16,7 @@ from .dispatch import enable_high
 from .ledger import Ledger, publish, verify_operations
 from .reaudit import execute
 from .sandbox import Worker
-from .stages import Revision, apply_edits, compile_once
+from .stages import Revision, apply_edits, compile_once, prior_compile_rejection
 from .workflow import bind
 
 
@@ -100,13 +100,24 @@ def revise(ledger, inputs, worker, outputs, findings, support):
         guidelines=inputs.config.author_guidelines,
         manuscript="\n".join(f"{n} | {line}" for n, line in enumerate(submitted.splitlines(), 1)))
     failure = None
+    guidance = None
     for attempt in range(4):
-        proposal = ledger.ask(f"correction/writer-{attempt}", "draft_enhancer",
-                              dict(context, prior_attempt=failure), Revision)
+        key = f"correction/writer-{attempt}"
+        prompt = dict(context, prior_attempt=failure)
+        if failure:
+            # Previously issued calls retain the original prompt and validation.
+            request = ledger.store.get("request/model/" + key + "/0")
+            if not request or "range_guidance" in ledger.store.json(request)["inputs"]:
+                guidance = range_guidance(submitted, findings["conflicts"], proposals)
+                if guidance:
+                    prompt["range_guidance"] = guidance
+        proposal = ledger.ask(key, "draft_enhancer", prompt, Revision)
         try:
             tex = apply_edits(submitted, proposal, evidence, correction=True)
             inputs.config.job(tex)
-            moved = linking.remap(submitted, tex, proposals, findings["conflicts"])
+            moved = linking.remap(submitted, tex, proposals, findings["conflicts"],
+                                   explicit_ranges=bool(guidance))
+            prior_compile_rejection(ledger, tex, proposal, f"correction/writer-{attempt+1}")
             pdf = compile_once(ledger, worker, tex)
             if target and boundary(tex, pdf) != target:
                 raise ValueError(f"Restore the page boundary {target}. Obtained {boundary(tex, pdf)}.")
@@ -155,3 +166,27 @@ def run(store, inputs, parent, backend, *, worker=Worker, resume_with_fix=False)
     ledger.status("coe_complete", coe_checks=outcomes, result_stands=result["result_stands"],
                   audited=result["audited"])
     return result
+
+
+def range_guidance(tex, conflicts, proposals):
+    """Offer one new strategy when a historical range endpoint was parsed as negative."""
+    literals = spans(tex)
+    positions = {i for group in proposals for i in group["positions"]}
+    positions.update(v["position"] for v in conflicts)
+    rows = sorted({tex.count("\n", 0, literals[i]["start"]) + 1 for i in positions})
+    lines = tex.splitlines()
+    affected = [n for n in rows if re.search(r"(?<=\d)--(?=\.\d)", lines[n - 1])]
+    if not affected:
+        return None
+    return dict(
+        bound_lines=rows, range_lines=affected,
+        instructions=(
+            "The previous writer failed the strict line-preserving validator. Return a new proposal "
+            "against the ORIGINAL manuscript. On every listed bound line keep every word, space, unit, "
+            "column and number position exactly as printed. Only correct numerical literals in place "
+            "according to the measured evidence. One exception is required: on listed range lines "
+            "replace each TeX double dash directly between a number and a leading-dot endpoint with "
+            "the exact text ' to ' including its two spaces. This is an interval, not a negative sign. "
+            "Keep actual signs and use the recorded endpoints, with adequate precision. Never use "
+            "a hyphen followed by a plus. If further method explanations are needed for a bound "
+            "paragraph, put them on an adjacent independent line. Preserve qualifications and layout."))

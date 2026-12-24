@@ -128,3 +128,44 @@ def test_end_to_end_writer_replay_and_old_ledger_protection(project, tmp_path):
         (original / "coe.json").write_bytes(old + b" ")
         with pytest.raises(IntegrityError):
             audit_revision.run(store, inputs, original, backend, worker=worker)
+
+
+def test_range_repair_retains_columns_and_checks_both_endpoints():
+    from scientisttwo.revision import linking
+    from scientisttwo.revision.audit_revision import range_guidance
+
+    source = "\\begin{document}\nLow .05--.12 and .01--.07.\n\\end{document}"
+    refs = [dict(position=i, field="aggregate", percent=False, recorded=x)
+            for i, x in enumerate([".05", ".12", ".01", ".07"])]
+    assert range_guidance(source, refs, [])["range_lines"] == [2]
+    draft = source.replace("--", " to ")
+    with pytest.raises(ValueError):
+        linking.remap(source, draft, [], refs)
+    assert linking.remap(source, draft, [], refs, explicit_ranges=True) == []
+    for bad in (draft.replace(".12", "-.12"), draft.replace(".07", ".02"),
+                draft.replace("Low", "High"), draft.replace(" to ", "-+")):
+        with pytest.raises(ValueError):
+            linking.remap(source, bad, [], refs, explicit_ranges=True)
+    assert range_guidance(draft, refs, []) is None
+
+
+def test_only_bound_rejections_can_replay_without_compiled_output():
+    from types import SimpleNamespace
+    from scientisttwo.revision.stages import prior_compile_rejection
+    from scientisttwo.store import IntegrityError, canonical, digest
+    proposal = SimpleNamespace(model_dump=lambda: {"edits": ["failed"]})
+    note = dict(previous=proposal.model_dump(), issue="Compilation failed: overfull")
+    request = dict(role="draft_enhancer", inputs=dict(feedback=note))
+    row = {"request_hash": digest(canonical(request))}
+    db = SimpleNamespace(execute=lambda *args: SimpleNamespace(fetchone=lambda: row))
+    store = SimpleNamespace(db=db, get=lambda k: k if k.startswith("request/") else None,
+                            json=lambda ref: request)
+    ledger = SimpleNamespace(replay=True, store=store)
+    with pytest.raises(ValueError, match="Compilation failed"):
+        prior_compile_rejection(ledger, "x", proposal, "next", feedback="feedback")
+    ledger.replay = False
+    prior_compile_rejection(ledger, "x", proposal, "next", feedback="feedback")
+    ledger.replay = True
+    note["issue"] += " changed"
+    with pytest.raises(IntegrityError):
+        prior_compile_rejection(ledger, "x", proposal, "next", feedback="feedback")

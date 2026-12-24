@@ -627,3 +627,23 @@ def compile_once(ledger, worker, tex, *, bibliography=None):
     pdf = worker.compile(tex, min(180, ledger.budget.remaining()))
     ledger.store.set(key, ledger.store.put(pdf, "pdf", "compiled-manuscript"))
     return pdf
+
+
+def prior_compile_rejection(ledger, tex, proposal, next_call, *, feedback="prior_attempt"):
+    """Only rejected drafts may lack a PDF. Validate their diagnostic in the next bound request."""
+    if not ledger.replay or ledger.store.get("compiled/" + digest(tex.encode())):
+        return
+    operation = "model/" + next_call + "/0"
+    ref = ledger.store.get("request/" + operation)
+    if not ref:
+        return
+    request = ledger.store.json(ref)
+    row = ledger.store.db.execute("SELECT request_hash FROM live_operations WHERE key=?", (operation,)).fetchone()
+    if not row or row["request_hash"] != digest(canonical(request)) or request["role"] != "draft_enhancer":
+        raise IntegrityError("Unverified rejected submission")
+    note = request["inputs"].get(feedback)
+    if not isinstance(note, dict):
+        return
+    old, problem = ("previous", "issue") if feedback == "feedback" else ("proposal", "problem")
+    if note.get(old) == proposal.model_dump() and str(note.get(problem)).startswith("Compilation failed:"):
+        raise ValueError(note[problem])

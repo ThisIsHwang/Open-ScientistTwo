@@ -7,9 +7,9 @@ from ..store import canonical
 from . import coverage
 
 
-def remap(parent, amended, proposals, conflicts):
+def remap(parent, amended, proposals, conflicts, *, explicit_ranges=False):
     """Anchor to unchanged runs of lines, allowing numeric edits only within a matched line."""
-    def layout(tex):
+    def layout(tex, original=False):
         index, end, lines = {}, 0, []
         numbers = iter(enumerate(coverage.spans(tex)))
         item = next(numbers, None)
@@ -19,7 +19,14 @@ def remap(parent, amended, proposals, conflicts):
             positions, parts = [], []
             while item and item[1]["start"] < end:
                 pos, span = item
-                parts.extend([tex[start:span["start"]], "\0"])
+                gap = tex[start:span["start"]]
+                if (explicit_ranges and original and positions and gap == "-"
+                        and re.fullmatch(r"-(?:[.]\d+)(?:\\%)?", span["literal"])
+                        and tex[start - 1].isdigit()):
+                    # The legacy parser consumed the second dash as a minus.
+                    # Match only the explicit prose separator in a fresh correction.
+                    gap = " to "
+                parts.extend([gap, "\0"])
                 start = span["end"]
                 index[pos] = (n, len(positions))
                 positions.append(pos)
@@ -27,7 +34,7 @@ def remap(parent, amended, proposals, conflicts):
             lines.append(("".join(parts) + tex[start:end], positions))
         return index, lines
 
-    source, before = layout(parent)
+    source, before = layout(parent, original=True)
     _, after = layout(amended)
     matcher = SequenceMatcher(None, [r[0] for r in before], [r[0] for r in after], autojunk=False)
     matched = {i + n: j + n for i, j, size in matcher.get_matching_blocks() for n in range(size)}
