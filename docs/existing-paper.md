@@ -781,6 +781,21 @@ The new `coe.json` records superseded execution receipts and unsuccessful attemp
 Missing evidence, unsupported language and unresolved method discrepancies can still
 prevent certification. Keep both audit directories for provenance.
 
+When a table exists in multiple releases, new audits supply candidate versions
+and nearby manuscript claims to the coder. Check the complete record keys and
+the generating protocol before selecting a release. Where earlier scope checks
+needed supporting programs, their successful fresh replays precede the original
+checks. An archived program alone cannot justify an implementation claim.
+
+For one further audit of unresolved findings, add `--prior-evidence evidence-audit`
+to the command above, retain the same corrected parent and use another fresh
+output directory. Only approved, repeated, non-replacement discovery programs
+from an intact first audit of those exact bytes can carry forward. They require
+new execution and screening. The harness starts from the original trials again
+for repairs, preserves the prior ledger and stops on a prior replay mismatch.
+Budget enough slots for the retained programs. Additional discovery is bounded
+to leave space for numerical verification. An oversized context cannot pass.
+
 ### Resuming a supervised integrity check
 
 After reviewing a source upgrade, use the original project, output directory,

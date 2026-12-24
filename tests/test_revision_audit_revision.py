@@ -111,6 +111,17 @@ def test_end_to_end_writer_replay_and_old_ledger_protection(project, tmp_path):
             with pytest.raises(IntegrityError):
                 reconnect.run(follow, inputs, tmp_path / "fresh", backend, worker=worker,
                               evidence_executions=6)
+            with closing(Store(tmp_path / "continued")) as follow_again:
+                replay = reconnect.run(follow_again, inputs, tmp_path / "fresh", backend, worker=worker,
+                                       prior_evidence=tmp_path / "reconnected", evidence_executions=2)
+                assert replay["audited"] == final["audited"]
+                assert set(replay["executions"]) == {"a", "support-0", "discovery-0", "followup-0"}
+                assert replay["scores"]["status"] == "pass"
+                assert "draft_enhancer" not in calls
+                calls.clear()
+                assert replay == reconnect.run(follow_again, inputs, tmp_path / "fresh", backend, worker=worker,
+                                               prior_evidence=tmp_path / "reconnected", evidence_executions=2)
+                assert not calls
             (tmp_path / "fresh" / "manuscript.pdf").write_bytes(pdf + b" ")
             with pytest.raises(IntegrityError, match="manuscript changed"):
                 reconnect.run(follow, inputs, tmp_path / "fresh", backend, worker=worker)

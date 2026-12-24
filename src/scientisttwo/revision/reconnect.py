@@ -6,7 +6,7 @@ from ..integrations.paperorchestra.cli import readonly_campaign
 from ..research.coe import result_stands
 from ..research.paper import finding_cleared
 from ..store import IntegrityError, canonical, digest
-from . import discovery, grounding, linking
+from . import discovery, grounding, linking, release_trace
 from .coe import _outcomes, _review
 from .dispatch import enable_high
 from .ledger import Ledger, publish, verify_operations
@@ -42,7 +42,7 @@ def sealed(inputs, parent, synthetic):
         paper.tex = public_text((parent / "manuscript.tex").read_bytes().decode())
         paper.pdf = (parent / "manuscript.pdf").read_bytes()
         rows = {r["key"]: r for r in verify_operations(old)}
-        originals, extra, issues = {}, {}, {}
+        originals, extra, issues, prior_context = {}, {}, {}, {}
         trials = list(inputs.plan.trials)
         for name, check in previous["executions"].items():
             receipt = old.json(check["replay"])
@@ -58,6 +58,10 @@ def sealed(inputs, parent, synthetic):
                 if canonical(old.json(check["expected"])) != canonical(receipt["output"]):
                     raise IntegrityError("Original output mismatch")
                 originals[name] = receipt["output"]
+                prefix = f"request/model/reaudit/trial-{trials.index(name)}/specification/0"
+                review = old.json(old.get(prefix))["inputs"]["task"]
+                if review.get("prior_finding") and review.get("independent_evidence"):
+                    prior_context[name] = review["prior_finding"]
                 if not finding_cleared(check["specification"]):
                     issues[name] = check["specification"]
                 continue
@@ -81,7 +85,7 @@ def sealed(inputs, parent, synthetic):
         denied = [row["specification"]["corrections"] for row in previous["discarded_support"].values()
                   if row.get("specification")]
         details = old.json(previous["scores"]["details"])
-        return paper, ref, originals, extra, issues, findings, denied, details
+        return paper, ref, originals, extra, issues, findings, denied, details, prior_context
 
 
 def intact(before, after):
@@ -137,11 +141,31 @@ def attempt(ledger, inputs, worker, records, schema, task, key, feedback, issues
     request.update(catalogue=inventory, excerpts=discovery.context(inputs, records, task, neighbors),
                    headers={str(i): headers[i] for i in task.files if i in headers
                             and records[i][0] == task.archive})
+    if release_trace.enabled(ledger):
+        request["release_candidates"] = release_trace.variations(inputs, records, task)
+        request["claim_context"] = release_trace.quotations(inputs.tex, request["issues"])
+        request["instruction"] += (
+            " Compare sibling versions across snapshots using the source protocol, exact scope, "
+            "record keys, run counts and provenance. Prefixes only guide retrieval. If an earlier "
+            "release in the plan differs from the manuscript, check both. Explicitly distinguish "
+            "the applicable version and conflicting versions. Never choose by score agreement. "
+            "Check generator dependencies before guessing fields. Use short relative paths and compact "
+            "table arrays. Do not print raw replicates when the requested output is a summary.")
+        if original:
+            request["existing_output_bytes"] = len(canonical(original["output"]))
+            request["instruction"] += (
+                " Keep the entire supplied original source including formatting of all output fields. "
+                "Insert only the extra checks and new result keys before its final print. Keep existing "
+                "keys, strings, numeric types, labels and lists exactly unchanged. Total output including "
+                "all prior fields must fit the worker limit of 40000 characters.")
     program = ledger.ask(key + "/program", "rebuttal_coder", request, Program)
     if program.additional_files:
         ids = [int(x) for x in program.additional_files if re.fullmatch(r"[0-9]{1,7}", x)]
         request.update(excerpts=discovery.context(inputs, records, task, neighbors, extra=ids),
                        instruction=request["instruction"] + " Finalize now. No further file requests.")
+        if release_trace.enabled(ledger):
+            selected = {int(k) for k in request["excerpts"]} | set(ids) | set(task.files)
+            request["catalogue"] = [row for row in inventory if row[0] in selected]
         program = ledger.ask(key + "/expanded", "rebuttal_coder", request, Program)
         if program.additional_files:
             return dict(error="Unresolved file request"), None
@@ -186,6 +210,10 @@ def recover(ledger, paper, worker, artifacts, checks, rejected, issues, denied, 
     schema = discovery.index(paper, records)
     # Keep some of the execution allowance for local repairs on large plans.
     slots = min(12, (available - available // 6) // 2)
+    if release_trace.enabled(ledger):
+        # Preserve room for complete tables in every independent numerical review.
+        occupied = sum(len(canonical(v["output"])) for v in artifacts.values())
+        slots = min(slots, max(1, (750000 - occupied) // 27000))
     plan = discovery.plan(ledger, paper, records, schema, issues, slots, repairs, denied)
     publish(ledger.store.root / "discovery.json", canonical(plan))
     tasks = []
@@ -202,7 +230,8 @@ def recover(ledger, paper, worker, artifacts, checks, rejected, issues, denied, 
         for i, task in enumerate(tasks[:slots]):
             if i in complete or available < 2:
                 continue
-            name = task.repair or f"discovery-{i}"
+            prefix = "followup" if paper.identity.get("evidence_parent") else "discovery"
+            name = task.repair or f"{prefix}-{i}"
             if not task.repair and name in checks:
                 raise IntegrityError("Discovery name collides with a frozen trial")
             key = f"probe-{i}-{turn}"
@@ -224,8 +253,20 @@ def recover(ledger, paper, worker, artifacts, checks, rejected, issues, denied, 
     return history, discarded
 
 
-def run(store, inputs, parent, backend, *, evidence_executions=None, worker=Worker, resume_with_fix=False):
-    paper, ref, outputs, extra, rejected, issues, denied, details = sealed(inputs, parent, backend.synthetic)
+def run(store, inputs, parent, backend, *, evidence_executions=None, prior_evidence=None,
+        worker=Worker, resume_with_fix=False):
+    paper, ref, outputs, extra, rejected, issues, denied, details, prior_context = sealed(
+        inputs, parent, backend.synthetic)
+    evidence_ref = None
+    if prior_evidence:
+        evidence_ref, accepted, disputed, issues, details = release_trace.inherit(
+            prior_evidence, paper, ref, backend.synthetic, outputs, extra)
+        extra.update(accepted)
+        for name, finding in disputed.items():
+            if name not in prior_context:
+                rejected[name] = finding
+            else:
+                prior_context[name] = finding
     required = len(outputs) + len(extra)
     limit = inputs.config.max_experiments if evidence_executions is None else required + evidence_executions
     if limit < required or (evidence_executions is not None and (
@@ -234,14 +275,26 @@ def run(store, inputs, parent, backend, *, evidence_executions=None, worker=Work
     config = type(inputs.config).model_validate(dict(inputs.config.model_dump(), max_experiments=limit))
     paper.identity = dict(inputs.identity, refined_audit=ref, evidence_executions=limit-required,
                           config=config.model_dump())
+    if evidence_ref:
+        paper.identity["evidence_parent"] = evidence_ref
     bind(store, paper, resume_with_fix)
     enable_high(store, verify_operations(store))
     ledger = Ledger(store, config, backend)
     final = store.get("revision/reconnected-audit")
     ledger.replay = bool(final)
     ledger.status("reconnecting", retained=required, evidence_executions=limit-required)
-    artifacts, checks = execute(ledger, inputs, worker, previous=outputs)
-    restore(ledger, inputs, worker, extra, artifacts, checks)
+    if release_trace.enabled(ledger):
+        artifacts, checks = {}, {}
+        restore(ledger, inputs, worker, extra, artifacts, checks)
+        approved = {name: v for name, v in artifacts.items() if checks[name]["reproduced"]
+                    and finding_cleared(checks[name]["specification"])}
+        original, original_checks = execute(ledger, inputs, worker, previous=outputs, support=approved,
+                                            issues=prior_context)
+        artifacts.update(original)
+        checks.update(original_checks)
+    else:
+        artifacts, checks = execute(ledger, inputs, worker, previous=outputs)
+        restore(ledger, inputs, worker, extra, artifacts, checks)
     history, discarded = recover(ledger, paper, worker, artifacts, checks, rejected, issues,
                                  denied, limit-required)
     pinned = linking.remap(inputs.tex, paper.tex, [b.model_dump() for b in inputs.plan.bindings], [])
@@ -259,6 +312,8 @@ def run(store, inputs, parent, backend, *, evidence_executions=None, worker=Work
                   result_stands=result_stands(outcomes), report=store.put_json(report), scores=report["scores"],
                   executions=checks, superseded=history, discarded_support=discarded,
                   project=store.get("revision/input"), synthetic=backend.synthetic)
+    if evidence_ref:
+        result["evidence_parent"] = evidence_ref
     saved = store.put_json(result)
     if final and saved != final:
         raise IntegrityError("Reconnected audit changed on replay")

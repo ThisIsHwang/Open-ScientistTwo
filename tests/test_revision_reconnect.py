@@ -7,7 +7,7 @@ import zipfile
 import pytest
 from typer.testing import CliRunner
 
-from scientisttwo.revision import discovery, grounding, reconnect
+from scientisttwo.revision import discovery, grounding, reconnect, release_trace
 from scientisttwo.revision.cli import app
 from scientisttwo.store import Store, digest
 
@@ -39,10 +39,10 @@ def test_additive_repairs_preserve_types_and_all_existing_axes():
 
 def test_repair_cannot_replace_unreproduced_result_or_lose_another_success(tmp_path, monkeypatch):
     source = SimpleNamespace(data=tmp_path, files={})
-    paper = SimpleNamespace(archives={"a": source})
+    paper = SimpleNamespace(archives={"a": source}, identity={})
     plan = discovery.Checks(tasks=[discovery.Check(archive="a", objective="independent", files=[])],
                             limitations="")
-    ledger = SimpleNamespace(store=SimpleNamespace(root=tmp_path))
+    ledger = SimpleNamespace(store=SimpleNamespace(root=tmp_path, get=lambda key, default: default))
     monkeypatch.setattr(discovery, "plan", lambda *a: plan)
     failure = dict(supported=False, corrections=["incomplete"])
     okay = dict(supported=True, corrections=[])
@@ -94,3 +94,22 @@ def test_repaired_program_needs_preservation_screen_and_repeat(tmp_path, monkeyp
 def test_reconnect_explicit_authorization():
     assert CliRunner().invoke(app, ["reconnect-coe", "x", "y", "z", "--allow-live",
                                     "--allow-experiments", "--allow-literature-network"]).exit_code == 2
+
+def test_schema_siblings_trace_different_vintages_with_same_name(tmp_path):
+    for folder, n in [("older", 5), ("recent", 20)]:
+        dest = tmp_path / folder / "scores"
+        dest.mkdir(parents=True)
+        (dest / "history.csv").write_text(f"n,score\n{n},10")
+    arc = SimpleNamespace(data=tmp_path, files={"older/scores/history.csv": "", "recent/scores/history.csv": ""})
+    inputs = SimpleNamespace(archives={"a": arc, "b": arc})
+    records = grounding.catalogue(inputs)
+    task = discovery.Check(archive="a", objective="validate", files=[0, 3])
+    versions = release_trace.variations(inputs, records, task)
+    assert {v["prefix"] for v in versions.values()} == {"n,score\n5,10", "n,score\n20,10"}
+    assert {j[0] for v in versions.values() for j in v["candidates"]} == {0, 1}
+
+
+def test_review_context_uses_occurrence_ids():
+    tex = r"\begin{document}Measured 9 here.\end{document}"
+    assert release_trace.quotations(tex, ["IDs 0–1 need a direct check."]) == [tex]
+    assert not release_trace.quotations(tex, ["ID 600 absent."])

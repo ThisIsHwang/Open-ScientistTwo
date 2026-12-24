@@ -291,13 +291,18 @@ def refine_coe(manifest: Path, parent: Path, output: Path, allow_live: bool = Fa
 def reconnect_coe(manifest: Path, parent: Path, output: Path, allow_live: bool = False,
                   allow_experiments: bool = False, allow_literature_network: bool = False,
                   allow_archive_excerpts: bool = False, resume_with_fix: bool = False,
-                  evidence_executions: int | None = typer.Option(None, min=0, max=48)):
+                  evidence_executions: int | None = typer.Option(None, min=0, max=48),
+                  prior_evidence: Path | None = None):
     """Recheck a sealed refine-coe manuscript in a separate audit without rewriting it."""
     from .reconnect import run
 
+    if prior_evidence and (prior_evidence.is_symlink()
+            or output.resolve().is_relative_to(prior_evidence.resolve())
+            or prior_evidence.resolve().is_relative_to(output.resolve())):
+        raise typer.BadParameter("Use separate evidence and output directories")
     _paper_audit(run, manifest, parent, output, allow_live, allow_experiments,
                  allow_literature_network, allow_archive_excerpts, resume_with_fix,
-                 evidence_executions=evidence_executions)
+                 evidence_executions=evidence_executions, prior_evidence=prior_evidence)
 
 
 def _paper_audit(correct, manifest, parent, output, allow_live, allow_experiments,
