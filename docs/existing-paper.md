@@ -947,3 +947,8 @@ loop with the full text. Only the main paper goes to ScholarPeer.
 The source-linked directory contains appendix TeX, PDF and a separate
 source map tied to the main manuscript and PDF digests. This option
 does not presume a venue allows extra submission pages or file uploads.
+
+The transfer planner receives character counts and prior page-fit
+failures. It can nominate up to 48 optional moves. The estimate only
+sizes the candidate pool. Actual, independent PDF compilation determines
+the first fitting prefix. Earlier plans replay with their original schema.

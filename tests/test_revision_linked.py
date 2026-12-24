@@ -137,7 +137,7 @@ def test_separate_appendix_preserves_both_documents_and_replays(project, tmp_pat
                      refs=["i1/results/a~1b"]),
                 dict(line=7, text=detail, refs=["p1/results/x/0"])],
                 evidence_used=[item["id"]], rationale="test", confirm_retained=True)
-        elif schema is appendix.Plan:
+        elif schema is appendix.RankedPlan:
             payload = dict(title="Supplement", moves=[dict(line=7, heading="Breakdown", bridge="")])
         else:
             assert schema is linked.JointReview and detail not in inputs["manuscript"]
@@ -170,7 +170,7 @@ def test_separate_appendix_preserves_both_documents_and_replays(project, tmp_pat
         assert detail not in result[0] and project.config.pages == 10
         assert detail in (store.root / "source-linked/linked-0-appendix-0.tex").read_text()
         ledger.replay = True
-        assert linked.write(*args) == result and calls == ["Draft", "Plan", "JointReview"]
+        assert linked.write(*args) == result and calls == ["Draft", "RankedPlan", "JointReview"]
 
 
 @pytest.mark.parametrize("bridge", ["Fake result 100", r"\input{foo}", "x\nmore", "data/foo.csv"])
@@ -193,3 +193,15 @@ def test_appendix_boundary_preserves_ledger(tmp_path):
         assert appendix.boundary(store, rows) == "round-001/linked-3"
         with pytest.raises(IntegrityError):
             appendix.boundary(store, [])
+
+
+def test_appendix_planner_accounts_for_failed_prefixes_and_bridge_length():
+    from scientisttwo.revision.appendix import Move, RankedPlan, sizing
+    options = {i: "d" * 300 for i in range(100)}
+    prior = RankedPlan(title="Detail", moves=[Move(line=i, heading="Aside", bridge="x" * 50)
+                                             for i in range(28)])
+    first = sizing("a" * 40000, 10, options, None, [])
+    later = sizing("a" * 40000, 10, options, prior, [dict(reason="Compiled 11 pages, require 10.")])
+    assert later["previous"]["net_characters"] == 7000
+    assert later["candidate_pool_characters"] > first["candidate_pool_characters"]
+    assert len(later["eligible_lengths"]) == 100
