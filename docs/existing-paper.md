@@ -965,3 +965,36 @@ second appendix plan, `revision resume --resume-with-fix --recover-appendix-layo
 enables just that fallback once. It preserves the old stop and its
 operation prefix, does not reopen an audited draft, and adds no writer
 turns or review budget.
+
+### Addressing the last independent audit
+
+A stopped source-linked run whose **last** operation was a failed
+scientific assessment by the numerical auditor can use
+`revision resume --resolve-findings --resume-with-fix` with the usual
+live, experiment, and literature flags. The audit operation itself must
+have completed normally. This option cannot reopen a passing audit, a
+reviewed revision, a layout failure, or an earlier stage. Supply it only
+once. An interrupted run resumes normally.
+
+This opt-in extension to ScientistTwo section 3.5 preserves the earlier
+rejection, operation prefix, deadline, cumulative usage, reviewer votes
+and acceptance rules. It assigns stable numbers to the final findings
+and replays the exact manuscript, optional appendix, and experimental
+records. Each writer patch identifies its document, line, ordered source
+selectors and relevant issue numbers. Every finding needs a response
+or an explicit unresolved disposition. The main paper must stand alone.
+If necessary, the writer can nominate optional transfers of supplementary
+detail. Layout recovery preserves mandatory primary measurements. New
+prompt text uses UTF-8 JSON without changing the stored request values.
+
+At most five writing or contract repair turns and two compiled audit
+attempts share the remaining campaign budget. No new experimental
+results are inferred. Every candidate must pass the original project
+checks, evidence bindings, compilation, and independent scope verification
+of both documents. The auditor must also evaluate each original target
+exactly once. Any negative decision or additional finding blocks review.
+Earlier independent closure requirements still apply. A passing draft
+rejoins normal peer and meta-review. No score is inferred from issue
+counts. The focused directory holds the target list, per-turn author
+patches, source maps, PDFs and numerical reports with decisions. Inspect
+the final report before using any unaccepted draft.

@@ -69,6 +69,7 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
                None, help="Confirm you stopped the local child and verified termination. Supply its discard receipt."),
            resolve_numbers: bool = typer.Option(False, "--resolve-numbers",
                                                 help="Check and resolve each finding in a rejected final audit."),
+           resolve_findings: bool = typer.Option(False, "--resolve-findings"),
            recover_appendix: bool = typer.Option(False, "--recover-appendix-layout"),
            separate_appendix: bool = typer.Option(False, "--separate-appendix"),
            recover_prior_evidence: bool = typer.Option(False, "--recover-prior-evidence",
@@ -92,7 +93,8 @@ def resume(manifest: Path, output: Path, allow_live: bool = False, allow_experim
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite,
            resolve_annotated_paths, extend_after_discard, retry_interrupted_call, verify_numbers, strengthen_evidence,
            resolve_numbers, continue_corrections, correction_token_threshold, cached_literature_only,
-           recover_prior_evidence, separate_appendix=separate_appendix, recover_appendix=recover_appendix)
+           recover_prior_evidence, separate_appendix=separate_appendix, recover_appendix=recover_appendix,
+           resolve_findings=resolve_findings)
 
 
 @app.command("fork-linked")
@@ -121,7 +123,7 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
            retry_terminated_timeout, retry_after_limit, all_high, discard_timed_out_rewrite, discard_network_rewrite=None,
            resolve_annotated_paths=False, extend_after_discard=None, retry_interrupted_call=None, verify_numbers=False,
            strengthen_evidence=False, resolve_numbers=False, continue_edits=False, correction_threshold=None, cached_literature_only=False,
-           recover_prior_evidence=False, source_linked=False, separate_appendix=False, recover_appendix=False):
+           recover_prior_evidence=False, source_linked=False, separate_appendix=False, recover_appendix=False, resolve_findings=False):
     actions = [retry_after_limit, retry_terminated_timeout, discard_timed_out_rewrite, discard_network_rewrite,
                extend_after_discard, retry_interrupted_call]
     recovering = sum(a is not None for a in actions)
@@ -175,7 +177,13 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
         if recover_appendix and (not resume_with_fix or report["state"] != "source_linked_exhausted"
                                  or report.get("appendix_layout_recovery") or separate_appendix):
             raise typer.BadParameter("Expected an unextended final appendix plan and --resume-with-fix")
-        if report["state"] == "source_linked_exhausted" and not recover_appendix:
+        if report["state"] == "focused_findings_exhausted":
+            raise typer.BadParameter("Focused findings unresolved. Inspect the last verified draft.")
+        if resolve_findings and (not resume_with_fix or report["state"] != "source_linked_exhausted"
+                                 or recover_appendix or separate_appendix or recovering or resolve_numbers
+                                 or strengthen_evidence or continue_edits or recover_prior_evidence):
+            raise typer.BadParameter("Expected an unextended rejected linked audit and --resume-with-fix")
+        if report["state"] == "source_linked_exhausted" and not (recover_appendix or resolve_findings):
             raise typer.BadParameter("Source-linked corrections exhausted. Inspect the source map.")
         if report["state"] == "busy":
             raise typer.BadParameter("This campaign is already running")
@@ -210,7 +218,7 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
     worker = Worker(inputs)
     worker.check()
     with locked_store(output) as store:
-        if recover_appendix or separate_appendix or source_linked or strengthen_evidence or resolve_numbers or resume_layout or recover_prior_evidence:
+        if resolve_findings or recover_appendix or separate_appendix or source_linked or strengthen_evidence or resolve_numbers or resume_layout or recover_prior_evidence:
             verify_numbers = True
         if recovering or all_high or verify_numbers:
             bind(store, inputs, resume_with_fix, verify_numbers=verify_numbers)
@@ -218,6 +226,9 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
             if source_linked:
                 from .linked import start
                 start(store)
+            if resolve_findings:
+                from .focused import boundary as finding_boundary
+                finding_boundary(store, rows, activate=True)
             if recover_appendix:
                 from .appendix import recover
                 recover(store, rows, activate=True)

@@ -592,6 +592,10 @@ class CodexBackend:
                 "inputs": wire_inputs,
             }
         ).decode()
+        if inputs.get("focus_protocol") == "linked-findings-v1" and role in ("draft_enhancer", "numerical_auditor"):
+            # Preserve the JSON value and receipt digest of the actual prompt. Avoid inflating
+            # multilingual TeX into six-character escapes during joint authoring and verification.
+            prompt = json.dumps(json.loads(prompt), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         argv = [
             self.executable,
             "exec",

@@ -213,7 +213,14 @@ def inspect_run(inputs, output):
         from .appendix import RECOVER, EXHAUSTED
         if store.get(RECOVER):
             info.update(appendix_layout_recovery=True)
-        if store.get(linked.STOP) and (not store.get(RECOVER) or store.get(EXHAUSTED)):
+        from . import focused
+        if store.get(focused.BOUND):
+            info.update(focused_findings=True)
+            if store.get(focused.HALT):
+                if result:
+                    raise IntegrityError("Conflicting focused stop")
+                state, action = "focused_findings_exhausted", "inspect_finding_decisions"
+        elif store.get(linked.STOP) and (not store.get(RECOVER) or store.get(EXHAUSTED)):
             if not linked_mode or result:
                 raise IntegrityError("Conflicting linked stop")
             state, action = "source_linked_exhausted", "inspect_source_map"

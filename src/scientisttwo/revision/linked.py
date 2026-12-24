@@ -41,6 +41,10 @@ def validate(store, rows):
                 or mode["verdict"] != store.get(mode["round"] + "/verdict")):
             raise IntegrityError("Source-linked fork changed")
     if store.get(STOP):
+        from .focused import boundary
+        focus = boundary(store, rows)
+        if focus:
+            rows = rows[:focus["start"]]
         end = store.json(store.get(STOP))
         from .appendix import recover, EXHAUSTED
         layout = recover(store, rows)
@@ -114,7 +118,22 @@ def review_map(ledger, name, source, candidate, parent, measured, binding):
             "and any dependence of the submission on the optional appendix. Only the primary manuscript "
             "will go to peer review.") if extra else ""
 
+    targets = source.get("target_findings")
+    extra_inputs = {}
+    schema = JointReview if extra else Review
+    if targets:
+        from .focused import WIRE, FocusedReview, FocusedJointReview
+        schema = FocusedJointReview if extra else FocusedReview
+        extra_inputs.update(focus_protocol=WIRE, target_findings=targets)
+        note += (" Independently decide each target finding exactly once by its issue number. Give a "
+                 "specific location and scientific reason per decision, with resolved=false for any "
+                 "remaining concern. Check both documents. List any other regressions in issues. "
+                 "Preserve all prior concerns. Do not infer resolution from the existence of an edit.")
+
     def complete(reply):
+        if targets:
+            from .resolve import complete as decisions_complete
+            decisions_complete(reply.decisions, len(targets))
         if Counter(reply.checked_lines) != Counter(expected):
             raise AgentOutputError("Return each supplied numerical line exactly once")
         if extra and Counter(reply.checked_appendix_lines) != Counter(r["line"] for r in extra["rows"]):
@@ -137,8 +156,10 @@ def review_map(ledger, name, source, candidate, parent, measured, binding):
         binding=binding, parent=parent, manuscript=candidate, measured=measured,
         ordered_lines=rows(candidate, source["refs"]), expected_lines=expected,
         key=source["key"], concerns=source["concerns"], rules=RULES,
-        **({"appendix": extra} if extra else {})), JointReview if extra else Review, validator=complete)
+        **extra_inputs, **({"appendix": extra} if extra else {})), schema, validator=complete)
     issues = list(result.issues)
+    if targets:
+        issues.extend(f"Finding {v.issue}: {v.explanation}" for v in result.decisions if not v.resolved)
     if result.unsupported_context:
         issues.append("Unjustified context classifications at " + str(result.unsupported_context))
     if not (result.retained_adverse_results and result.preserves_scope and result.reader_facing):
@@ -317,6 +338,20 @@ def write(ledger, inputs, worker, folder, key, parent, base, evidence, concerns,
             verify_draft(ledger, inputs, worker, root, key, tag, parent, tex, pdf, records,
                          reconciliation=previous is not None, authored=source)
         except NumericalMismatch as exc:
+            from . import focused
+            focus_ref = store.get(focused.BOUND)
+            if focus_ref:
+                mode = store.json(focus_ref)
+                if mode["phase"] == key and mode["tag"] == tag:
+                    audit = json.loads((root / f"numbers-{tag}.json").read_bytes())
+                    if audit["binding"] != mode["binding"] or audit["passed"] or audit["issues"] != exc.issues:
+                        raise IntegrityError("Rejected audit differs from the finding boundary")
+                    docs = {"main": (tex, refs)}
+                    if extra:
+                        docs["appendix"] = (extra["manuscript"],
+                                            {r["line"]: r["selectors"] for r in extra["rows"]})
+                    return focused.correct(ledger, inputs, worker, root, key, parent, docs, records,
+                                           concerns, exc.issues, seen)
             if extra:
                 tex, refs = full
             feedback = dict(diagnostics=exc.issues)
