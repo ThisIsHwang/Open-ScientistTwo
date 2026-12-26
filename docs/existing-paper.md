@@ -1013,3 +1013,29 @@ For a legacy run stopped at the last layout-only repair, use
 `revision resume --resume-with-fix --finish-focused-layout` once.
 This cannot authorize further writing turns, repeat a completed review,
 or change the clock or token threshold.
+
+### Repeated appendix overflow
+
+When a focused revision with a separate appendix overflows twice on the
+same text, source selectors and page target, the next available turn
+tries a local layout search before requesting another proposal. Earlier
+requests replay as recorded. The search ranks intact author proposals
+by remaining primary length, tries up to three, and never pools individual
+paragraphs across proposals. It uses the existing protected transfer
+rules. Only newly suggested optional bridges may be omitted in reverse
+priority. Unchanged original text, tables, adverse evidence requirements
+and the primary page target remain protected.
+
+Each plan permits up to twelve actual pair checks. Measured overflow
+and undershoot steer the search. Float placement may break monotonicity,
+so neighboring alternatives are also tried. Only a successful PDF build
+and valid source maps for both documents can advance to the unchanged
+independent scientific checks. An audit may still reject the result.
+The focused directory records the proposal hash, omitted bridge count
+and both source digests in the bridge search receipt.
+
+If the search fails, the author receives the formatting problem once
+for substantive restructuring. Repeating that same failed manuscript
+ends the cycle. A new layout does not earn a new review allowance, alter
+the required score or reset usage. This is a local production recovery
+within the manuscript enhancement step of ScientistTwo section 3.5.

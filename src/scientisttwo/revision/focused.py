@@ -197,14 +197,15 @@ def layouts(documents, moves, records, *, optional_bridges=False):
                        appendix=("\n".join(tail + [r"\end{document}"]) + "\n", arefs.copy()))
 
 
-def build(ledger, worker, name, documents, moves, records, cfg):
+def build(ledger, worker, name, documents, moves, records, cfg, *, exact=False):
     problems = []
     store = ledger.store
     flexible = (store.get(BOUND) and store.json(store.get(BOUND)).get("optional_bridges")
                 or store.get(LAYOUT) and store.json(store.get(LAYOUT))["name"] == name)
     for layout in layouts(documents, moves, records, optional_bridges=flexible):
         tex, refs = layout["main"]
-        for _, candidate in [(None, tex), *placements(tex)]:
+        candidates = [(None, tex)] if exact else [(None, tex), *placements(tex)]
+        for _, candidate in candidates:
             docs = dict(layout, main=(candidate, refs))
             receipts = {}
             for doc, (text, selectors) in docs.items():
@@ -228,7 +229,7 @@ def build(ledger, worker, name, documents, moves, records, cfg):
                     if ledger.replay:
                         raise IntegrityError("Missing rejected focused layout") from exc
                     ledger.store.cache(key, checkpoint, dict(problem=str(exc)[:1200]))
-                if not overflow(str(exc), cfg.pages):
+                if exact or not overflow(str(exc), cfg.pages):
                     raise
                 problems.append(str(exc))
                 # Try alternative float anchors once, then transfer only approved details.
@@ -267,13 +268,28 @@ def correct(ledger, inputs, worker, root, key, parent, documents, records, conce
     builds = 0
     pending = {}
     original = documents
+    from .layout_recovery import OverflowHistory
+    history = OverflowHistory()
+    amended = None
     for step in range(ATTEMPTS):
         if builds >= 2:
             break
         tag = f"focused-{step}"
         name = f"{key}/{tag}"
-        draft = None
-        if pending and not store.get(f"request/model/{name}/writer/0"):
+        draft = built = None
+        if pending:
+            outcome = history.recover(ledger, worker, root, name, amended, records, cfg)
+            if outcome == "stop":
+                break
+            if outcome == "rewrite":
+                feedback = dict(feedback, layout="Repeated overflow on identical text. Reorganize the "
+                                "secondary analysis into the separate appendix. Keep decisive results, "
+                                "adverse findings and scope in a standalone primary article. Do not "
+                                "resubmit an unchanged manuscript with another move ranking.")
+                pending = {}
+            elif outcome:
+                draft, built = outcome
+        if draft is None and pending and not store.get(f"request/model/{name}/writer/0"):
             from .focus_repair import repair, InvalidFix
             try:
                 draft = repair(ledger, name, documents, pending, records, numbered, cfg.pages)
@@ -312,19 +328,24 @@ def correct(ledger, inputs, worker, root, key, parent, documents, records, conce
                 earlier_concerns=concerns, pages=cfg.pages, guidelines=cfg.author_guidelines,
                 diagnostics=feedback, rejected_proposal=pending), Response)
         publish(root / (tag + "-writer.json"), canonical(draft))
+        amended = None
         try:
-            amended = amend(documents, draft, len(numbered), records)
-            revised, receipts, pdfs, proof = build(ledger, worker, name, amended, draft.optional_moves, records, cfg)
+            if built is None:
+                amended = amend(documents, draft, len(numbered), records)
+                built = build(ledger, worker, name, amended, draft.optional_moves, records, cfg)
+            revised, receipts, pdfs, proof = built
             main, refs = revised["main"]
             prior = store.get("reviewed/" + digest(visible(main).encode()))
             following = f"round-{int(key.split('-')[1])+1:03d}"
             if visible(main) in seen or prior and not (ledger.replay and prior == following):
                 raise ValueError("Substantive corrections to the primary manuscript are required")
         except ValueError as exc:
+            history.record(amended, draft, str(exc), cfg.pages)
             pending = dict(proposal=draft.model_dump(), error=str(exc)[:3000])
             publish(root / (tag + "-rejected.json"), canonical(pending))
             continue
         pending = {}
+        history.reset()
         documents = revised
         seen.add(visible(main))
         builds += 1
