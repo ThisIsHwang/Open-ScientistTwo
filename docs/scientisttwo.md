@@ -17,6 +17,10 @@ from a campaign describe that campaign only.
 
 ## Prepare a run
 
+For public supervised benchmarks, [start from one paper URL](from-url.md)
+to automate data and protocol preparation. The manual path below also
+supports trusted adapters and privately prepared data.
+
 1. Prepare an isolated [workspace](benchmark-grid.md#prepare-the-task)
    or [native task](benchmarks.md). A workspace can omit its protected final
    grader. The trusted adapter must support baseline reconstruction and

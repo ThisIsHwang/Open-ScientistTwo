@@ -7,7 +7,24 @@ and command are `scientisttwo`. This project is unaffiliated with the paper
 authors. Cite this repository revision for the implementation and the paper
 for the method.
 
-## Start from an existing paper
+## Start research from one URL
+
+After [one-time worker and budget setup](docs/from-url.md#set-up-one-trusted-machine),
+start a new study with a public paper URL.
+
+```sh
+uv run --frozen scientisttwo from-url "$PAPER_URL"
+```
+
+The controller reads the PDF, locates the experiment and public data,
+checks the original splits and reported score, freezes a study and runs the
+paper workflow. Automatic preparation supports [supervised row-based
+benchmarks](docs/from-url.md#supported-inputs-and-limits), including text.
+Unsupported or unverifiable tasks stop with a reason. Use `--inspect-only`
+to read a paper without model calls or `--prepare-only` for budgeted setup
+without starting experiments.
+
+## Revise an existing manuscript
 
 Use [manuscript revision](docs/existing-paper.md) for a TeX manuscript and
 a shareable reproduction package. The optional `scientisttwo revision until-accept`
