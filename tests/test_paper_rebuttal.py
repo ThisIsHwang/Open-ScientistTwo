@@ -664,3 +664,35 @@ def test_alignment_receives_verifiable_writer_receipts_and_history(campaign):
         with pytest.raises(IntegrityError, match="frozen Writer context"):
             verify_alignment_evidence(store, ledger, altered, required=True)
     assert roles.count("paper_alignment") == 1
+
+
+def test_post_ablation_recovery_runs_meta_then_final_audit_once(campaign, monkeypatch):
+    controller, store, roles = campaign
+    snapshots = []
+
+    class Boundary(BaseException):
+        pass
+
+    def checkpoint(prefix, best, evidence):
+        snapshots.append((prefix, best, evidence))
+        raise Boundary
+
+    with monkeypatch.context() as patch:
+        patch.setattr(controller, "write_review_pipeline", checkpoint)
+        with pytest.raises(Boundary):
+            controller.run()
+    prefix, best, evidence = snapshots[0]
+    before = tuple(e.id for e in evidence)
+    with pytest.raises(IntegrityError):
+        controller.resume_paper_from_evidence(prefix, dict(best, id="other"), evidence)
+    state = controller.resume_paper_from_evidence(prefix, best, evidence)
+    assert state["status"] == "complete"
+    assert tuple(e.id for e in evidence) == before
+    assert roles.index("paper_meta") < roles.index("paper_alignment")
+    result = store.get("paper/result")
+    assert result["bundle_ref"] == store.get("research_final_bundle")
+    assert result["integrity_ref"] == store.get("paper/current_integrity")
+    assert verify_paper(store, controller.config)[0]["verified_reviews"] == 2
+    with pytest.raises(IntegrityError):
+        controller.resume_paper_from_evidence(prefix, best, evidence)
+    assert roles.count("paper_meta") == 1

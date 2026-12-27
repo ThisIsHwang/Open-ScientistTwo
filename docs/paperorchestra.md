@@ -26,6 +26,39 @@ reviews the manuscript and checks page layout at `max`. The per-call logs
 record both model and effort. OpenAlex and Semantic Scholar handle
 discovery. Plots and PDF operations run in isolated containers.
 
+### Inputs to the writing agents
+
+ScientistTwo v2 passes the pinned agent prompt and its original media to the
+model. The prompt may already contain the experimental log, the idea and
+the figure description. The transport retains the upstream role, response
+kind, attachment checks, structured output schema and required tool routing.
+Revisions retain their parent manuscript and reviewer feedback.
+
+The controller saves the evidence inventory and method context in separate
+audit receipts, bound to the upstream prompt digest. It does not append a
+second measurement index, code excerpts, method context, paper contract,
+or controller writing guidance to the agent input. The final auditor still
+has access to the frozen evidence. Version 1 retains its older contract.
+To change this boundary for a partially written study, use a separate child
+from the verified pre-writing checkpoint. Preserve prior charges, deadlines
+and receipts. A completion from a different input contract cannot be replayed
+as an upstream-only response.
+
+### Recovering at the writing boundary
+
+For an already restored and locked controller, call
+`controller.resume_paper_from_evidence(prefix, best, evidence)` with the
+post-ablation method prefix, selected candidate and original observations.
+Restore its trial history, baselines, sources, attribution, implementation
+and remaining budget first. The controller pins the handoff, runs the
+review and rebuttal loop and applies the same bounded method refinement
+and rollback logic as an ordinary run. It calls `paper_final_review()` on
+the retained submission after meta-review before recording `paper/result`.
+Unresolved editorial limits block completion. The separate post-hoc
+score replay remains an explicit evaluation operation.
+
+### Template and writing budget
+
 The original ICLR template is staged unchanged in `driver_template/`.
 The driver copies it into the writing directory and populates it with the
 literature sections. `template-compatibility.json` identifies the original

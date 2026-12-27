@@ -607,13 +607,21 @@ def _replay(store, key, request, synthetic, ref, role, kind, prompt_sha256, ledg
         raise IntegrityError("Missing committed writing request")
     original = store.json(ref)
     result = store.cached("live-agent/" + key, original)
+    inventory = original["inputs"].get("evidence_inventory")
+    receipt = store.get("paperorchestra-evidence-inventory/" + key)
+    proof = store.json(receipt) if receipt else {}
+    if proof.get("delivery") == "audit_only":
+        if ("evidence_inventory" in original["inputs"] or proof["upstream_role"] != role
+                or proof["upstream_prompt_sha256"] != prompt_sha256):
+            raise IntegrityError("Inconsistent audit-only writer receipt")
+        inventory = proof["inventory"]
     if (
         not result
         or original["role"] != "paperorchestra_model"
         or original["model"] != request.model_name
         or original["inputs"]["upstream_role"] != role
         or original["inputs"]["response_kind"] != kind
-        or original["inputs"].get("evidence_inventory") != authoritative_evidence_inventory(ledger)
+        or inventory != authoritative_evidence_inventory(ledger)
         or record["index"] != 1
         or record["status"] != "completed"
         or record["role"] != role

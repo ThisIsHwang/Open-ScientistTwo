@@ -248,3 +248,36 @@ def test_unresolved_attribution_reaches_writer_without_promoting_controls(contex
     transport(context)(request(controller, role, kind))
     assert calls[0]["inputs"]["paper_contract"]["attribution"] == attribution
     assert CLAIM_SCOPE in calls[0]["inputs"]["instruction"]
+
+
+@pytest.mark.parametrize(("role", "kind"), [
+    ("outline", "json"), ("figure_plan", "json"), ("figure_style", "json"),
+    ("figure_critic", "json"), ("figure_caption", "text"), ("plot_code", "text"),
+    ("diagram_render", "text"), ("literature_review", "latex"), ("section_writing", "latex"),
+    ("peer_review", "json"), ("format_review", "json"), ("format_revision", "latex"),
+    ("content_refinement", "json_latex"),
+])
+def test_v2_preserves_upstream_model_inputs_and_separate_receipts(context, role, kind):
+    controller, ledger, _ = context
+    controller.config.workflow.version = 2
+    controller.config.workflow.profile = PAPER_PROFILE
+    controller.backend.synthetic = False
+    controller.backend.paper_harness = True
+    calls = scripted_output(controller, '{"complete":true}')
+    original = request(controller, role, kind)
+    writer = transport(context, cap=10000)
+    assert writer(original).raw_text == '{"complete":true}'
+    expected = dict(prompt=original.prompt, media=[], upstream_role=role, response_kind=kind)
+    if role == "diagram_render":
+        expected["paper_diagram_generation"] = True
+    assert calls[0]["inputs"] == expected
+    store = controller.store
+    for prefix in ("request", "raw_request"):
+        assert store.json(store.get(prefix + "/bounded/upstream/0001"))["inputs"] == expected
+    for suffix in ("writer-context", "evidence-inventory"):
+        receipt = store.json(store.get("paperorchestra-" + suffix + "/bounded/upstream/0001"))
+        assert receipt["delivery"] == "audit_only"
+        assert receipt["upstream_prompt_sha256"] == digest(original.prompt.encode())
+    assert receipt["inventory"] == bridge.authoritative_evidence_inventory(ledger)
+    assert transport(context, cap=10000)(original).raw_text == '{"complete":true}'
+    assert len(calls) == 1

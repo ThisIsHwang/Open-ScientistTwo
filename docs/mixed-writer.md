@@ -217,3 +217,13 @@ the same response-only writer request and an executor with
 one subsequent verified timeout retry beyond the ordinary cap for that
 request. Existing receipts, unknown usage, model, executable, attachments,
 campaign limits, scientific checks and review counts are preserved.
+
+
+### Image routing before the first request
+
+When a provider cannot serve images, a fresh mixed study may select
+`MixedWriter(policy, credential, codex_images=True)` before attachment.
+Image requests go directly to the signed-in CLI with the same model and
+reasoning effort. Text requests retain the API policy. The routing choice
+is frozen on attachment. An existing study with an API image failure still
+requires the receipt-bound handoff described above.

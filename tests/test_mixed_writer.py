@@ -338,3 +338,17 @@ def test_opt_in_same_model_media_handoff_replays_both_receipts(tmp_path, monkeyp
         live_pilot.paper_dispatches(store, config, completed=True)
     finally:
         store.close()
+
+
+def test_preselected_codex_images_never_dispatch_to_api(controller):
+    policy_v = policy()
+    writer = mixed.MixedWriter(policy_v, lambda: pytest.fail("unexpected API credential"), codex_images=True)
+    writer.attach(controller)
+    controller.backend.model_for_request = lambda *a: "m"
+    controller.backend.effort_for_request = lambda *a: "max"
+    controller.paper_attempts = NS(invoke=lambda ctl, key, request, schema: key)
+    request = req("figure_critic")
+    request["inputs"]["media"] = [{"mime_type": "image/png", "sha256": "a" * 64}]
+    assert ask(controller, "image", request) == "image"
+    with pytest.raises(IntegrityError, match="image transport"):
+        mixed.MixedWriter(policy_v, lambda: None).attach(controller)

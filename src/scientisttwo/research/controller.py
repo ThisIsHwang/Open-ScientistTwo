@@ -330,7 +330,11 @@ class ResearchController(ResearchStages):
         # Final scores are never input to a role, including after resume.
         if self.store.get("live_frozen") or self.store.get("paper/result"):
             raise IntegrityError("No agent invocation after final candidate freeze or research completion")
-        raw_inputs = {"instruction": PROMPTS[role], **inputs}
+        if role == "paperorchestra_model" and getattr(self.config.workflow, "version", 1) == 2:
+            # Do not re-inject the controller's authoring instructions after projection.
+            raw_inputs = dict(inputs)
+        else:
+            raw_inputs = {"instruction": PROMPTS[role], **inputs}
         if self.paper_mode and role in {
             "implement", "result_comparison", "ablation_coder",
             *SEARCH_CRITICS.values(), *SEARCH_ENGINEERS.values(),
@@ -1495,6 +1499,95 @@ class ResearchController(ResearchStages):
                 break
         return self.write_review_pipeline(prefix, best, evidence)
 
+    def resume_paper_from_evidence(self, prefix, best, evidence):
+        """Resume a locked, restored ScientistTwo controller at the post-ablation boundary.
+
+        The caller restores the original trials, baselines, source state and budget.
+        Only the first ablation is skipped. Meta refinement, rollback and the
+        retained manuscript audit follow the very same path as run().
+        """
+        if (not self.paper_mode or not self.research_enabled or self.config.mode != "research"
+                or self.store.get("live_frozen") or self.store.get("live_final") or self.store.get("paper/result")
+                or not evidence or not self.best or canonical(self.best) != canonical(best)):
+            raise IntegrityError("Expected an active paper and the restored selected method")
+        cycles = {f"method/{i}": i for i in range(self.config.meta_refinements + 1)}
+        if prefix not in cycles:
+            raise IntegrityError("Invalid review cycle at paper handoff")
+        ref = self.store.get("live_spec_ref")
+        if (not ref or canonical(self.store.json(ref)) != canonical(self.config)
+                or self.config.implementation != implementation_identity()):
+            raise IntegrityError("Changed implementation or configuration at paper handoff")
+        attribution = self.store.get("paper/current_attribution")
+        if not attribution or self.store.json(attribution)["candidate_id"] != best["id"]:
+            raise IntegrityError("Missing attribution for the restored method")
+        handoff = {"cycle": cycles[prefix], "candidate": digest(canonical(best)), "attribution": attribution,
+                   "observations": [digest(canonical(item)) for item in evidence], "spec": ref}
+        checkpoint = self.store.put_json(handoff, "paper-review-handoff")
+        if self.store.get("paper/review_handoff") not in (None, checkpoint):
+            raise IntegrityError("Changed paper review handoff")
+        self.store.set("paper/review_handoff", checkpoint)
+        retained, stopped = self._review_methods(best, start=cycles[prefix], evidence=evidence)
+        return stopped if stopped is not None else self._finish_reviewed_paper(retained)
+
+    def _review_methods(self, best, *, start=0, evidence=None):
+        previous = None
+        for cycle in range(start, self.config.meta_refinements + 1):
+            try:
+                prefix = f"method/{cycle}"
+                if cycle == start and evidence is not None:
+                    best, meta = self.write_review_pipeline(prefix, best, list(evidence))
+                else:
+                    best, meta = self.downstream(prefix, best)
+            except UnsupportedContribution as error:
+                if not self.paper_mode or previous is None:
+                    raise
+                # A new numerical winner failed attribution. Keep the last
+                # already reviewed code/manuscript pair, never mix versions.
+                best, attribution = previous
+                self.set_best(best)
+                self.store.set("paper/current_attribution", attribution)
+                self.store.set("paper/meta_rollback", {"cycle": cycle, "reason": str(error)})
+                self.restore_review_state()
+                break
+            if meta.decision == "ReviseManuscript":
+                return best, self.finish(
+                    "manuscript_revision_limit",
+                    "Manuscript revision allowance exhausted; unresolved feedback, latest draft and incumbent preserved",
+                    status="blocked",
+                )
+            if meta.decision == "Accept" or cycle == self.config.meta_refinements:
+                break
+            if meta.decision != "ReviseMethod":
+                raise IntegrityError("Unknown meta-review action")
+            if self.paper_mode:
+                previous = (best, self.store.get("paper/current_attribution"))
+            best, improved = self.refine(f"meta/{cycle}", best, {
+                "meta": meta.model_dump(),
+                "evidence": [e.model_dump() for e in self.downstream_evidence],
+            })
+            if not improved:
+                break
+            if self.paper_mode:
+                # Reviews and supplemental requests refer to the old method.
+                # Their artifacts and search traces remain in the store.
+                self.scientific_reviews = []
+                self.supplementary_records = {}
+                self.research_diagnostics = []
+        return best, None
+
+    def _finish_reviewed_paper(self, best):
+        # §§3.5–3.6 return the selected method and manuscript. Review
+        # the retained version even after a rejected meta refinement.
+        reviewed = self.store.json(self.store.get("paper/current_submission"))["bundle_ref"]
+        self.paper_final_review(best, self.downstream_evidence, self.downstream_draft)
+        final = self.store.get("research_manuscript_bundle")
+        self.store.set("research_final_bundle", final)
+        self.store.set("paper/result", {
+            "best": best, "reviewed_bundle_ref": reviewed, "bundle_ref": final,
+            "integrity_ref": self.store.get("paper/current_integrity"),
+        })
+        return self.finish("development_improvement", "Completed full benchmark and manuscript")
+
     def write_review_pipeline(self, prefix, best, evidence):
         previous_draft = previous_feedback = None
         meta = None
@@ -1994,57 +2087,11 @@ class ResearchController(ResearchStages):
                 if meta.decision == "ReviseManuscript":
                     return self.finish("manuscript_revision_limit", "Negative-outcome manuscript remains unresolved within editorial allowance", status="blocked")
             if self.config.mode == "research" and self.best:
-                previous = None
-                for cycle in range(self.config.meta_refinements + 1):
-                    try:
-                        best, meta = self.downstream(f"method/{cycle}", best)
-                    except UnsupportedContribution as error:
-                        if not self.paper_mode or previous is None:
-                            raise
-                        # A new numerical winner failed attribution. Keep the last
-                        # already reviewed code/manuscript pair, never mix versions.
-                        best, attribution = previous
-                        self.set_best(best)
-                        self.store.set("paper/current_attribution", attribution)
-                        self.store.set("paper/meta_rollback", {"cycle": cycle, "reason": str(error)})
-                        self.restore_review_state()
-                        break
-                    if meta.decision == "ReviseManuscript":
-                        return self.finish(
-                            "manuscript_revision_limit",
-                            "Manuscript revision allowance exhausted; unresolved feedback, latest draft and incumbent preserved",
-                            status="blocked",
-                        )
-                    if meta.decision == "Accept" or cycle == self.config.meta_refinements:
-                        break
-                    if meta.decision != "ReviseMethod":
-                        raise IntegrityError("Unknown meta-review action")
-                    if self.paper_mode:
-                        previous = (best, self.store.get("paper/current_attribution"))
-                    best, improved = self.refine(f"meta/{cycle}", best, {
-                        "meta": meta.model_dump(),
-                        "evidence": [e.model_dump() for e in self.downstream_evidence],
-                    })
-                    if not improved:
-                        break
-                    if self.paper_mode:
-                        # Reviews and supplemental requests refer to the old method.
-                        # Their artifacts and search traces remain in the store.
-                        self.scientific_reviews = []
-                        self.supplementary_records = {}
-                        self.research_diagnostics = []
+                best, stopped = self._review_methods(best)
+                if stopped is not None:
+                    return stopped
             if self.paper_mode:
-                # §§3.5–3.6 return the selected method and manuscript. Review
-                # the retained version even after a rejected meta refinement.
-                reviewed = self.store.json(self.store.get("paper/current_submission"))["bundle_ref"]
-                self.paper_final_review(best, self.downstream_evidence, self.downstream_draft)
-                final = self.store.get("research_manuscript_bundle")
-                self.store.set("research_final_bundle", final)
-                self.store.set("paper/result", {
-                    "best": best, "reviewed_bundle_ref": reviewed, "bundle_ref": final,
-                    "integrity_ref": self.store.get("paper/current_integrity"),
-                })
-                return self.finish("development_improvement", "Completed full benchmark and manuscript")
+                return self._finish_reviewed_paper(best)
             self.transition(
                 "freeze", "freeze", "Freeze selected method before protected final grading"
             )

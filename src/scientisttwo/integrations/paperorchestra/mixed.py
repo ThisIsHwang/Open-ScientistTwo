@@ -15,6 +15,7 @@ from ...store import IntegrityError, canonical, digest
 
 PREFIX = "paperorchestra-api/"
 POLICY = "mixed_writer_policy"
+CLI_IMAGES = "mixed_writer_cli_images"
 ROLES = frozenset({
     "outline", "literature_review", "section_writing", "peer_review", "content_refinement",
     "format_review", "format_revision", "figure_plan", "figure_retrieval", "figure_style",
@@ -336,6 +337,8 @@ def _inventory(store, *, completed=False):
     for key in keys:
         request = store.json(store.get("request/" + key))
         wire = digest(canonical(build_body(store, policy, request)))
+        if store.get(CLI_IMAGES) and _has_images(request):
+            raise IntegrityError("Unexpected API receipt under signed-in image routing")
         switched = key == route.get("key")
         rows, _ = _history(store, key, request, wire, recovery, length=route["count"] if switched else None)
         if not rows:
@@ -375,7 +378,10 @@ def verified_operations(store, *, completed=False):
 class MixedWriter:
     """Use only with a dedicated direct PaperOrchestra model and one locked store."""
 
-    def __init__(self, policy, credential, *, outline=None):
+    def __init__(self, policy, credential, *, outline=None, codex_images=False):
+        if type(codex_images) is not bool:
+            raise ValueError("Expected an explicit image routing choice")
+        self.codex_images = codex_images
         self.policy = policy
         self.credential = credential
         self.outline = outline
@@ -391,6 +397,12 @@ class MixedWriter:
         ref = store.put_json(asdict(self.policy), "mixed-writer-policy")
         if store.get(POLICY) not in (None, ref):
             raise IntegrityError("Mixed writer policy changed")
+        # A fresh campaign can select the signed-in image transport up front,
+        # without repeating a known unsupported paid-provider request.
+        if store.get(POLICY) and store.get(CLI_IMAGES, False) is not self.codex_images:
+            raise IntegrityError("Cannot change the image transport on resume")
+        if self.codex_images:
+            store.set(CLI_IMAGES, True)
         store.set(POLICY, ref)
         verified_operations(store)
         controller.mixed_writer = self
@@ -399,7 +411,9 @@ class MixedWriter:
         store, budget = controller.store, controller.budget
         policy = self.policy
         recovery = _recovery(store)
-        if (store.get(MEDIA_ROUTE) and _has_images(request)
+        if store.get(CLI_IMAGES, False) is not self.codex_images:
+            raise IntegrityError("Image transport changed after writer attachment")
+        if ((self.codex_images or store.get(MEDIA_ROUTE)) and _has_images(request)
                 and not store.cached(PREFIX + key, request)):
             _media_policy(store)
             if (not routes(request["role"], request["inputs"]) or request["model"] != policy.model
