@@ -417,6 +417,10 @@ class ResearchController(ResearchStages):
         proof["status"] = "pass"
         self.store.set("context/" + key, self.store.put_json(proof, "agent-context-proof"))
         cached = self.store.cached("live-agent/" + key, request)
+        if writer := getattr(self, "mixed_writer", None):
+            from ..integrations.paperorchestra.mixed import routes
+            if routes(role, inputs):
+                return writer.invoke(self, key, request, schema)
         if cached and not self.paper_attempts:
             result = AgentResult.model_validate(cached)
             if result.model != model or result.synthetic != self.backend.synthetic:

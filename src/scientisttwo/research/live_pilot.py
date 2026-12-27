@@ -581,7 +581,7 @@ def _verify_prepared_sources(store, config):
 
 def run_prepared_live(store, config, adapter, runner, *, allow_live=False, executable="codex",
                       process_executor=run_process, allow_network_literature=False,
-                      allow_timeout_retries=False):
+                      allow_timeout_retries=False, mixed_writer=None):
     """Run a prepared research-v2 campaign through durable local model accounting.
 
     Native benchmark and bundled-pilot entrypoints share this dispatch boundary.
@@ -598,6 +598,10 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
     if config.model.startswith(("scripted", "fixture")):
         raise ValueError("Live research requires an explicit non-fixture model identifier")
     _verify_prepared_sources(store, config)
+    if mixed_writer is not None and not codex_retry.enabled(store, config):
+        raise ValueError("Mixed writer requires direct ScientistTwo execution")
+    if store.get("mixed_writer_policy") and mixed_writer is None:
+        raise IntegrityError("Resume requires the saved mixed writer policy")
     if config.provider.kind != "codex" and any(store.get(key) for key in (
         "inherited_model_accounting_ref", "contract_repair_manifest_ref", "study_plan_ref",
         "study_compute_budget", "native_binding_recovery_manifest_ref",
@@ -654,6 +658,8 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
                                paper_harness=config.workflow.profile == PAPER_PROFILE)
         controller = ResearchController(store, config, adapter, backend, runner, budget=runner.budget,
                                         allow_network_literature=allow_network_literature)
+        if mixed_writer is not None:
+            mixed_writer.attach(controller)
         failure = None
         try:
             state = controller.run()

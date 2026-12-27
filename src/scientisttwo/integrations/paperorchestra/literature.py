@@ -390,6 +390,11 @@ def _parallel_discovery(controller, tasks, cutoff, render, runtime, idea):
     def fetch(url, *, timeout, max_bytes):
         return send(url, timeout=min(remaining(), timeout), max_bytes=max_bytes)
 
+    # Preserve the caller's explicit quota guard across the worker adapter.
+    from inspect import getattr_static
+    if getattr_static(send, "preflight", None) is not None:
+        fetch.preflight = send.preflight
+
     pending, response = Future(), Future()
     transport = runtime.transport
     output = runtime.output

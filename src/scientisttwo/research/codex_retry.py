@@ -705,6 +705,13 @@ def reconcile(store, policy, *, completed):
     parser_retry.verify_rejections(store, logical, completed=completed)
     _require(calls.keys() <= logical, "cached response without a model operation")
     _require(rejected <= logical - calls.keys(), "rejected response was cached or lost")
+    if store.get("mixed_writer_policy"):
+        from ..integrations.paperorchestra.mixed import verified_operations
+        _require(store.json(store.get("mixed_writer_policy"))["model"] ==
+                 getattr(policy, "orchestra_model", None), "wrong mixed writer model")
+        api = verified_operations(store)
+        operations -= api
+        logical -= {op.removeprefix("model/").rsplit("/", 1)[0] for op in api}
     for key in logical:
         base, number = split_key(key)
         if number:

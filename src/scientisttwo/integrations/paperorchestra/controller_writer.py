@@ -477,6 +477,10 @@ class ControllerTransport:
                       "response_instruction": "Return the COMPLETE upstream response verbatim in output, "
                       "including requested JSON/LaTeX fences. Preserve evidence and citation identities. "
                       "Never invent empirical results or executed supplementary work."}
+            if images and getattr(self.controller, "mixed_writer", None):
+                from .mixed import routes
+                if routes("paperorchestra_model", inputs):
+                    inputs["image_delivery"] = "openai_responses_input_image"
             from ...research.controller import PROMPTS
             inventory = authoritative_evidence_inventory(self.ledger)
             inputs.update(evidence_inventory=inventory,

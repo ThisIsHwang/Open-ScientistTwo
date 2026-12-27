@@ -161,6 +161,23 @@ def _writer_spec_ref(store, ledger):
     """Preserve the original numeric sources for an inherited, sealed ledger."""
     current = store.get("live_spec_ref")
     fact = ledger.get("entries", {}).get("method:writer_context", {})
+    # Rebuild a recovered outline against the recorded experimental declaration,
+    # including when the new writer has not yet created its first context fact.
+    parent = store.get("handoff/mixed-writer/live_spec_ref") if current else None
+    if parent and store.get("mixed_writer_policy"):
+        prior, active = (store.json(ref) for ref in (parent, current))
+        model = store.json(store.get("mixed_writer_policy"))["model"]
+        if (active["workflow"].get("paperorchestra_codex_model") != model
+                or prior["workflow"].get("paperorchestra_codex_model") not in (None, model)):
+            raise IntegrityError("Unapproved mixed writer model change")
+        for spec in (prior, active):
+            LiveSpec.model_validate(spec)
+            for key in ("implementation", "token_stop_threshold", "max_calls", "campaign_seconds", "call_seconds"):
+                spec.pop(key, None)
+            spec["workflow"].pop("paperorchestra_codex_model", None)
+        if canonical(prior) != canonical(active):
+            raise IntegrityError("Mixed writer handoff changed the research specification")
+        current = parent
     if not current or fact.get("metadata_contract") != CONTEXT_VERSION:
         return current
     context = store.json(fact["evidence_ref"])

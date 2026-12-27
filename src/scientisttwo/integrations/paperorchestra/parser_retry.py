@@ -193,7 +193,8 @@ def ask(transport, request, key, inputs):
     """Keep the runtime slot, prompt, schema and real image attachments fixed."""
     controller = transport.controller
     store = controller.store
-    regenerate = (transport.previous_latex is not None and request.response_kind == "json"
+    regenerate = (not getattr(controller, "mixed_writer", None)
+                  and transport.previous_latex is not None and request.response_kind == "json"
                   and not transport.synthetic and getattr(controller, "paper_attempts", None) is not None
                   and _structured({"role": "paperorchestra_model", "inputs": inputs}))
     for number in range(retry.MAX_RETRIES + 1):

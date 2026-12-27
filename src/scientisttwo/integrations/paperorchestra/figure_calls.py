@@ -39,6 +39,9 @@ def _can_overlap(transport, count):
     if not isinstance(transport, ControllerTransport):
         return transport.synthetic
     controller = transport.controller
+    # One admission path for the API sub-budget, including concurrent synthesis.
+    if getattr(controller, "mixed_writer", None) is not None:
+        return False
     if type(controller.budget) is not Budget or controller.budget.shared is not None:
         return False
     if not transport.synthetic:

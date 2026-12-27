@@ -501,6 +501,22 @@ def structured_schema(schema):
     return StructuredOutputCodec(schema).wire_schema
 
 
+def structured_inputs(inputs, codec):
+    """Share the exact structured envelope across response transports."""
+    if STRUCTURED_WIRE_CONTRACT_KEY in inputs:
+        raise BackendError("Reserved structured-output metadata key already exists; no model request was made")
+    wire_inputs = {**inputs, STRUCTURED_WIRE_CONTRACT_KEY: {
+        "version": codec.version, "codec_identity": codec.identity,
+        "relay_envelope_version": "scientisttwo-v1",
+        "instruction": "Follow the supplied response schema. Fields labeled json-map-wire-v1 "
+        "must be JSON strings containing one object; preserve all keys and original JSON value types. "
+        "Nested objects inside that string remain objects, not extra wire strings. "
+        "Return all required fields. Original domain validation runs after decoding.",
+        "scope": "Wire representation only; do not change scientific claims, values or evidence.",
+    }}
+    return wire_inputs
+
+
 class CodexBackend:
     name = "codex"
     synthetic = False
@@ -565,17 +581,7 @@ class CodexBackend:
         except (ValueError, TypeError) as error:
             raise BackendError("Unsupported structured-output schema; no model request was made") from error
         schema.write_bytes(canonical(codec.wire_schema))
-        if STRUCTURED_WIRE_CONTRACT_KEY in inputs:
-            raise BackendError("Reserved structured-output metadata key already exists; no model request was made")
-        wire_inputs = {**inputs, STRUCTURED_WIRE_CONTRACT_KEY: {
-            "version": codec.version, "codec_identity": codec.identity,
-            "relay_envelope_version": "scientisttwo-v1",
-            "instruction": "Follow the supplied response schema. Fields labeled json-map-wire-v1 "
-            "must be JSON strings containing one object; preserve all keys and original JSON value types. "
-            "Nested objects inside that string remain objects, not extra wire strings. "
-            "Return all required fields. Original domain validation runs after decoding.",
-            "scope": "Wire representation only; do not change scientific claims, values or evidence.",
-        }}
+        wire_inputs = structured_inputs(inputs, codec)
         # Unique role invocation files must not reuse a stale response after a failed process.
         if output.exists():
             output.unlink()
