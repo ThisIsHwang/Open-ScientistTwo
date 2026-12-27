@@ -789,11 +789,14 @@ class LocalService:
                     result["stdout"], event_error = safe_events(raw.stdout, paper_tools_enabled=use_tools, execution=execution)
                     if (timeouts is not None and event_error == FAILED_EVENT and usage_status == "known"
                             and not (use_tools or use_diagram or execution or wave is not None)
-                            and request["role"] == "paperorchestra_model" and request["media"]
-                            and timeouts.store.get("codex/archived-response-reconnect-v1")
+                            and request["role"] == "paperorchestra_model"
+                            and (timeouts.store.get("codex/validated-reconnect-v2") is True
+                                 or (request["media"] and timeouts.store.get("codex/archived-response-reconnect-v1")))
                             and output and not output_path.is_symlink() and not result["limit_exceeded"]):
                         from ..research.codex_retry import completed_reconnect
-                        recovered = completed_reconnect(raw, result["stderr"], output, request["schema"])
+                        from ..integrations.paperorchestra.mixed import routes
+                        recovered = (routes(request["role"], prompt["inputs"])
+                                     and completed_reconnect(raw, result["stderr"], output, request["schema"]))
                         if recovered:
                             result["stdout"], cli_diagnostics["completed_reconnect"] = recovered
                             event_error = None

@@ -776,3 +776,101 @@ def test_new_reconnected_response_is_independently_bound(campaign, bad):
         assert marker["response_sha256"] == digest(output.encode())
         assert "Reconnecting" not in clean and "discarded" not in clean
         assert codex_retry.relay.usage_tokens(clean) == 12
+
+
+@pytest.mark.parametrize("count", [1, 2, 7, 128])
+def test_many_verified_reconnects_keep_one_response_and_one_charge(campaign, count):
+    c = campaign
+    codex_retry.enable_completed_reconnects(c.store)
+    stderr = codex_retry._STARTUP_WARNINGS[1]
+    response_turn(c, stderr, answer={"answer": "intact"})
+    c.cli.events[2:3] = [
+        {"type": "error", "message": "Reconnecting... waiting for network" if i % 2 == 0
+         else "Reconnecting... 1/5 (connection reset by peer)"}
+        for i in range(count)]
+    c.cli.options = {"stderr_bytes": len(stderr.encode())}
+    kwargs = dict(role="paperorchestra_model", inputs={"upstream_role": "figure_critic", "prompt": "check"})
+    assert c.run(**kwargs).answer == c.run(**kwargs).answer == "intact"
+    assert len(c.cli.calls) == 1 and [r["tokens"] for r in c.budget.summary()] == [12]
+    live_pilot.paper_dispatches(c.store, c.config, completed=True)
+    folder, = (c.store.root / "model-ledger/claims").iterdir()
+    receipt = json.loads((folder / "dispatch.json").read_bytes())
+    response = json.loads((folder / "response.json").read_bytes())
+    marker = receipt["cli_diagnostics"]["completed_reconnect"]
+    assert marker["notice_count"] == count and "Reconnecting" not in json.dumps([receipt, response])
+    assert marker["response_sha256"] == response["response_sha256"]
+    marker["notice_count"] += 1
+    with pytest.raises(IntegrityError, match="inconsistent completed reconnect"):
+        codex_retry._verify_completed_reconnect(receipt, response["process"], response, kwargs)
+
+
+@pytest.mark.parametrize("bad", ["unknown", "denial", "metadata", "turn.failed", "late", "tool", "unmatched"])
+def test_many_reconnects_check_each_event(campaign, bad):
+    from scientisttwo.backends import failure_diagnostic
+    cli = campaign.cli
+    response_turn(campaign, "")
+    error = {"type": "error", "message": "Reconnecting... waiting for network"}
+    cli.events.insert(2, dict(error))
+    cli.events.insert(3, error)
+    if bad == "unknown":
+        error["message"] += " (other)"
+    elif bad == "denial":
+        error["message"] += " permission denied"
+    elif bad == "metadata":
+        error["code"] = "authentication_error"
+    elif bad == "turn.failed":
+        error["type"] = "turn.failed"
+    elif bad == "late":
+        cli.events.insert(-1, cli.events.pop(3))
+    elif bad == "tool":
+        cli.events.insert(3, {"type": "item.completed", "item": {"type": "mcp_tool_call"}})
+    else:
+        cli.failed_output = '{"answer":"changed"}'
+    stdout = "\n".join(map(json.dumps, cli.events))
+    raw = ProcessResult(0, stdout, "", 1)
+    assert codex_retry.completed_reconnect(raw, failure_diagnostic(stdout, ""), cli.failed_output,
+                                             Answer.model_json_schema()) is None
+
+
+def test_archived_multiple_reconnects_extend_only_the_exhausted_request(campaign):
+    c = campaign
+    c.config.workflow.paperorchestra_codex_model = c.config.model
+    stderr = codex_retry._STARTUP_WARNINGS[1]
+    response_turn(c, stderr)
+    c.cli.options = {"stderr_bytes": len(stderr.encode())}
+    original = c.cli.events
+    c.cli.failures = 4
+
+    class Interrupted:
+        def __iter__(self):
+            if len(c.cli.calls) < 4:
+                return iter(original)
+            return iter(original[:2] + [{"type": "error", "message": "Reconnecting... waiting for network"}] * 2
+                        + original[3:])
+
+    c.cli.events = Interrupted()
+    kwargs = dict(role="paperorchestra_model", inputs={"upstream_role": "figure_critic", "prompt": "check"})
+    with pytest.raises(BackendError):
+        c.run(**kwargs)
+    store = c.store
+    assert len(c.cli.calls) == 4
+    op = "model/" + KEY + "/3"
+    ledger = store.root / "model-ledger"
+    policy = live_pilot.direct_policy_from_mapping(c.config, json.loads((ledger / "policy.json").read_bytes()))
+    ledger.rename(store.root / "archive")
+    with pytest.raises(IntegrityError):
+        codex_retry.authorize_archived_reconnect(store, policy, "archive", op)
+    codex_retry.authorize_archived_reconnect(store, policy, "archive", op, extend_exhausted=True)
+    assert codex_retry._attempt_limit(store, KEY) == 5
+    assert codex_retry._attempt_limit(store, "other") == 4
+    with pytest.raises(IntegrityError):
+        codex_retry.authorize_archived_reconnect(store, policy, "archive", op, extend_exhausted=True)
+    req = store.json(store.get("request/" + KEY))
+    prior = codex_retry._check_rows(store, req, codex_retry._attempt_rows(store, KEY))
+    assert prior["archived_ledger"] == "archive"
+    assert store.cached("live-agent/" + KEY, req) is None
+    assert [r["tokens"] for r in c.budget.summary()] == [12] * 4
+    path = store.root / "archive/claims" / prior["request_id"] / "dispatch.json"
+    path.write_text("{}")
+    with pytest.raises(IntegrityError, match="changed archived attempt"):
+        codex_retry._check_rows(store, req, codex_retry._attempt_rows(store, KEY))

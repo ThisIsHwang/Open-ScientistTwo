@@ -145,24 +145,36 @@ automatically. Successful API calls remain on their original receipts.
 Text requests continue through Responses. Account and usage limits for
 each service remain in force.
 
-## Reconnection during signed-in image evaluation
+## Reconnection in response-only paper turns
 
-A prior CLI may have discarded its only completed answer because an
-unclassified reconnect notice appeared with the exact noninteractive
-startup advisory. A reconnect count alone cannot establish the cause.
-After authenticating and archiving the prior local ledger, the operator
-can authorize another attempt with
-`codex_retry.authorize_archived_reconnect(store, prior_policy, archive_name, operation)`.
-This verifies the claim, dispatch, response digests, diagnostic category,
-startup warning digest, known usage, matching discarded file and message
-hashes, and the remaining attempt count. It preserves the failed receipt
-and never recovers text from a digest. A new attempt must use the same CLI
-executable, input, schema, model and images.
+Under the lock, call `codex_retry.enable_completed_reconnects(store)` to
+validate new response-only PaperOrchestra turns across reconnect notices.
+The direct paper controller applies the same checks to image and text
+turns. It never filters tools, experiment activity or failed turns.
 
-On this opt-in path a new image response can survive a single recognized
-transport notice in a completed response-only CLI turn. The original
-exit status must be zero. The unique final message and file must agree,
-structured decoding must succeed, and normal controller validation still
-runs. Unrecognized or denied events, extra activity, partial responses
-and unknown usage remain blocked. The CLI ledger retains the diagnostic
-and notice hashes. No review decision or research result is synthesized.
+Each top-level transport notice must be recognized independently between
+the start of the turn and the sole final answer. The count is limited by
+the normal capture size. The original CLI must have exited successfully
+without truncation, with empty stderr, a stdin banner or an exact startup
+advisory. The final message and response file must agree. A complete turn,
+positive known usage, structured decoding and controller validation are
+required. No exception applies to unrelated errors or access denials.
+The receipt binds the notice count and ordered notice digests to the clean
+stream and output. Replaying a completed call incurs no extra dispatch.
+
+An old harness may have discarded the only answer and kept its digest.
+After verifying and archiving the original CLI ledger in a child campaign,
+use `codex_retry.authorize_archived_reconnect(store, prior_policy, archive_name, operation)`.
+This enables the above validation and binds a new attempt to the rejected
+receipt. Historical reconnect hints alone cannot establish success. All
+reported errors must be consistent with reconnect hints, a known startup
+advisory, one completed message, matching discarded response and recorded
+usage. The discarded answer is never reconstructed or used.
+
+When the ordinary retry count was exhausted, explicitly pass
+`extend_exhausted=True` to authorize one additional physical attempt for
+that exact operation. This authorization is single-use per campaign, does
+not reset the original attempt history, and cannot override the global
+call budget or deadline. The same executable, request, schema, model and
+attachments are required. This is transport recovery and does not create
+a research, ablation or review round.
