@@ -273,7 +273,21 @@ _LOG_PREFIX = re.compile(
 )
 
 
-def _response_only_notices(raw, diagnostic, counts):
+# Network disconnects can accompany the CLI's fixed approval advisory. Only
+# recognize complete transport messages. A prefix alone cannot clear a denial.
+_DISCONNECT = (
+    r"stream disconnected(?: before completion)?"
+    rf"(?:: (?:{_CAUSE}|connection (?:closed|reset)(?: by peer)?|"
+    r"an error occurred while processing your request\. You can retry your request, "
+    r"or contact us through our help center at help\.openai\.com if the error persists\. "
+    r"Please include the request ID [a-z0-9_-]{8,128} in your message\.))?"
+)
+_NETWORK_NOTICE = re.compile(
+    rf"(?:reconnecting(?:\.\.\.|…)? [1-9]\d*/[1-9]\d* \({_DISCONNECT}\)|{_DISCONNECT})", re.I,
+)
+
+
+def _response_only_notices(raw, diagnostic, counts, *, startup=False):
     """Certify a single empty turn. Any extra data or unrecognized error stops it."""
     if diagnostic["event_error_codes"] or counts["unknown"] or not sum(counts.values()):
         return None
@@ -285,9 +299,20 @@ def _response_only_notices(raw, diagnostic, counts):
             or next(events, None) != {"type": "turn.started"}):
         return None
     for event in events:
-        if (set(event) != {"type", "message"} or event["type"] != "error"
-                or not isinstance(event["message"], str) or not _NOTICE.fullmatch(event["message"])):
+        message = event.get("message")
+        fields = {"type", "message", "item"} if startup else {"type", "message"}
+        if (event.keys() - fields or event.get("item") is not None or event["type"] != "error"
+                or not isinstance(message, str)
+                or not (_NOTICE.fullmatch(message) or startup and _NETWORK_NOTICE.fullmatch(message))):
             return None
+    if startup:
+        if (not known_startup_warning(raw.stderr) or raw.stderr_bytes != len(raw.stderr.encode())
+                or raw.stdout_bytes != len(raw.stdout.encode())
+                or diagnostic.get("stderr_sha256") != digest(raw.stderr.encode())
+                or diagnostic.get("stdout_sha256") != digest(raw.stdout.encode())):
+            return None
+        return {"version": 2, "counts": counts, "stderr_notices": 0, "output_bytes": 0,
+                "startup_warning": "approval_policy_advisory", "diagnostic_sha256": digest(canonical(diagnostic))}
     lines = raw.stderr.splitlines()
     if any(not _NOTICE.fullmatch(_LOG_PREFIX.sub("", line)) for line in lines):
         return None
@@ -299,9 +324,10 @@ def timeout_evidence(raw, reaped, diagnostic, *, tools, execution=False, respons
     """Record observed cancellation, never infer remote cost or accept a partial response."""
     diagnostic = strict_json_loads(diagnostic)
     categories = diagnostic["diagnostic_categories"]
+    startup = known_startup_warning(raw.stderr)
     if (not raw.timed_out or raw.code != -signal.SIGKILL or len(reaped) != 1
             or raw.limit_exceeded is not None or raw.stdout_truncated or raw.stderr_truncated
-            or categories not in (["network"], ["unknown"]) or _DENIED.search(raw.stderr)):
+            or categories not in (["network"], ["unknown"]) or (not startup and _DENIED.search(raw.stderr))):
         return None
     tokens, log = relay.usage_diagnostic(raw.stdout)
     if (log["usage_error"] and log["usage_error"]["code"] != "missing_completed_turn"
@@ -310,12 +336,12 @@ def timeout_evidence(raw, reaped, diagnostic, *, tools, execution=False, respons
     marker = {"kind": "local_group_reaped", "pgid": reaped[0], "signal": "SIGKILL",
               "group_gone": True, "observed_tokens": tokens}
     errors = log["event_counts"].get("error", 0)
-    if errors and categories == ["unknown"]:
-        if (not response_only or tools or execution or tokens is not None or log["item_counts"]
+    if startup or (errors and categories == ["unknown"]):
+        if (not errors or not response_only or tools or execution or tokens is not None or log["item_counts"]
                 or type(reaped[0]) is not int or reaped[0] <= 0
                 or log["event_counts"] != {"thread.started": 1, "turn.started": 1, "error": errors}):
             return None
-        notices = _response_only_notices(raw, diagnostic, relay.timeout_error_counts(raw.stdout))
+        notices = _response_only_notices(raw, diagnostic, relay.timeout_error_counts(raw.stdout), startup=startup)
         if notices is None:
             return None
         return {**marker, "usage": None, "transport_error_events": errors,
@@ -348,6 +374,11 @@ def _verify_notices(dispatch, process, request, marker, diagnostic):
     info = dispatch["cli_diagnostics"]
     raw, log = info["original_process"], info["jsonl"]
     notices = marker["response_only_notices"]
+    startup = notices.get("version") == 2 if isinstance(notices, dict) else False
+    if startup:
+        _require(any(diagnostic.get("stderr_sha256") == digest(text.encode())
+                     and raw["stderr_bytes"] == len(text.encode()) for text in _STARTUP_WARNINGS),
+                 "unverified timeout startup warning")
     counts = info.get("timeout_error_counts")
     errors = marker["transport_error_events"]
     _require(
@@ -356,7 +387,9 @@ def _verify_notices(dispatch, process, request, marker, diagnostic):
         and "concurrent_figures" not in dispatch
         and not {"paper_execution", "experiment_wait_seconds", "paper_harness", "paper_diagram",
                  "structured_response_overflow"}.intersection(info)
-        and diagnostic["diagnostic_categories"] == ["unknown"] and not diagnostic["event_error_codes"]
+        and (diagnostic["diagnostic_categories"] == ["unknown"]
+             or startup and diagnostic["diagnostic_categories"] == ["network"])
+        and not diagnostic["event_error_codes"]
         and marker["usage"] is None and errors > 0 and log["item_counts"] == {}
         and log["event_counts"] == {"thread.started": 1, "turn.started": 1, "error": errors}
         and log["record_count"] == errors + 2 and info["agent_messages"] == relay.structured_message_diagnostic("")
@@ -367,9 +400,10 @@ def _verify_notices(dispatch, process, request, marker, diagnostic):
         and not counts["unknown"] and sum(counts.values()) == errors
         and isinstance(notices, dict) and type(notices.get("stderr_notices")) is int
         and 0 <= notices["stderr_notices"] <= raw["stderr_bytes"]
-        and bool(notices["stderr_notices"]) == bool(raw["stderr_bytes"])
+        and (notices["stderr_notices"] == 0 if startup else bool(notices["stderr_notices"]) == bool(raw["stderr_bytes"]))
         and canonical(notices) == canonical({
-            "version": 1, "counts": counts, "stderr_notices": notices["stderr_notices"],
+            "version": 2 if startup else 1, "counts": counts, "stderr_notices": notices["stderr_notices"],
+            **({"startup_warning": "approval_policy_advisory"} if startup else {}),
             "output_bytes": 0, "diagnostic_sha256": digest(canonical(diagnostic)),
         }), "invalid response-only timeout evidence",
     )
@@ -402,6 +436,10 @@ def _timeout(dispatch, process, output, request=None):
         and marker["observed_tokens"] == dispatch["observed_tokens"],
         "invalid timeout or cancellation evidence",
     )
+    if any(diagnostic.get("stderr_sha256") == digest(text.encode()) for text in _STARTUP_WARNINGS):
+        notices = marker.get("response_only_notices")
+        _require(isinstance(notices, dict) and notices.get("version") == 2,
+                 "missing timeout startup warning evidence")
     if "response_only_notices" in marker:
         _verify_notices(dispatch, process, request, marker, diagnostic)
     usage = marker["usage"]

@@ -21,7 +21,7 @@ def executable(c, results):
     directory = c.store.root.parent
     command = directory / "offline-cli"
     counter = directory / "calls"
-    command.write_text("#!" + sys.executable + "\n" + f"directory={str(directory)!r}\nresults={results!r}\n" + '''
+    command.write_text("#!" + sys.executable + "\n" + f"directory={str(directory)!r}\nresults={results!r}\nadvisory={codex_retry._APPROVAL_ADVISORY!r}\n" + '''
 import json,os,pathlib,sys,subprocess,time
 directory=pathlib.Path(directory)
 counter=directory/"calls"
@@ -51,6 +51,13 @@ elif mode in ("disconnect", "mixed", "unclassified"):
     send({"type":"error","message":"stream disconnected"})
     second={"mixed":"safety refusal","unclassified":"unknown problem"}.get(mode,"connection closed")
     send({"type":"error","message":second})
+elif mode=="advisory":
+    send({"type":"thread.started"})
+    send({"type":"turn.started"})
+    sys.stderr.write(advisory)
+    sys.stderr.flush()
+    for i in range(1,4):
+        send({"type":"error","message":f"Reconnecting... {i}/5 (stream disconnected before completion: connection reset by peer)","item":None})
 elif mode=="notices":
     send({"type":"thread.started","thread_id":"00000000-0000-0000-0000-000000000001"})
     send({"type":"turn.started"})
@@ -349,3 +356,62 @@ def test_only_complete_transport_notices_in_an_empty_response_only_turn_can_retr
         {"type": "item.started", "item": {"type": "command_execution"}},
     ]:
         assert not evidence([event])
+
+
+def test_advisory_disconnects_retry_only_with_permission_and_bind_warning(campaign):
+    run = executable(campaign, ["advisory", "success"])
+    request = {"role": "paperorchestra_model", "inputs": {"upstream_role": "outline"}}
+    with pytest.raises(BackendError, match="--allow-timeout-retries"):
+        run(approved=False, **request)
+    assert run(**request).answer == "ok"
+    assert run(**request).answer == "ok"
+    assert len(run.counter.read_text().splitlines()) == 2
+    assert [row["tokens"] for row in campaign.budget.summary()] == [None, 12]
+    live_pilot.paper_dispatches(campaign.store, campaign.config, completed=True)
+    folder = campaign.store.root / "model-ledger/claims"
+    failed, = [p for p in folder.glob("*/dispatch.json") if json.loads(p.read_text())["timed_out"]]
+    receipt = json.loads(failed.read_text())
+    process = json.loads(failed.with_name("response.json").read_text())["process"]
+    marker = receipt["cli_diagnostics"]["paper_timeout"]["response_only_notices"]
+    assert marker["startup_warning"] == "approval_policy_advisory" and marker["version"] == 2
+    assert "Reconnecting" not in failed.read_text()
+    assert codex_retry._timeout(receipt, process, None, request)
+    timeout = receipt["cli_diagnostics"]["paper_timeout"]
+    del timeout["response_only_notices"]
+    with pytest.raises(IntegrityError):
+        codex_retry._timeout(receipt, process, None, request)
+    timeout["response_only_notices"] = marker
+    diagnostic = json.loads(process["stderr"])
+    diagnostic["stderr_sha256"] = "0" * 64
+    process["stderr"] = json.dumps(diagnostic)
+    with pytest.raises(IntegrityError):
+        codex_retry._timeout(receipt, process, None, request)
+
+
+def test_timeout_advisory_is_never_blanket_retry_permission():
+    def check(events, *, stderr=codex_retry._APPROVAL_ADVISORY, **kw):
+        stdout = "\n".join(map(json.dumps, [{"type": "thread.started"}, {"type": "turn.started"}, *events]))
+        raw = ProcessResult(-9, stdout, stderr, 2, timed_out=True, stdout_bytes=len(stdout.encode()),
+                            stderr_bytes=len(stderr.encode()))
+        return codex_retry.timeout_evidence(raw, (23,), failure_diagnostic(stdout, stderr),
+                                            tools=False, response_only=True, **kw)
+    event = {"type": "error", "message": "stream disconnected before completion"}
+    for advisory in codex_retry._STARTUP_WARNINGS:
+        assert check([event], stderr=advisory)
+        assert not check([event], stderr=advisory + "permission denied")
+    message = (
+        "Reconnecting... 2/5 (stream disconnected before completion: An error occurred while processing "
+        "your request. You can retry your request, or contact us through our help center at help.openai.com "
+        "if the error persists. Please include the request ID 12345678-1234-1234-1234-123456789012 in your message.)"
+    )
+    assert check([{**event, "message": message}] * 3)
+    assert not check([{**event, "message": message + " permission denied"}])
+    assert not check([])
+    assert not check([event], execution=True)
+    for bad in [{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 2}},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "partial"}},
+                {"type": "item.started", "item": {"type": "command_execution"}},
+                {**event, "item": {}}, {**event, "code": "rate_limit_exceeded"},
+                {**event, "message": "stream disconnected: HTTP 429"},
+                {**event, "message": "stream disconnected before completion: policy denied"}]:
+        assert not check([event, bad])

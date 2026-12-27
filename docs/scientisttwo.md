@@ -124,8 +124,16 @@ preceded by its standard stdin notice. Additional stderr disqualifies this
 exception. An accounted response-only turn still needs recognized transport
 notices, a single final message, a matching output file and a valid wire
 response. The same advisory can appear on a successful text-only turn with
-the exact four-event sequence required for validation recovery. Neither case
-changes permissions, timeout policy or the shared retry limit.
+the exact four-event sequence required for validation recovery.
+
+On a hard timeout, the same advisory is permitted only for an empty
+response-only turn containing recognized transport notices. The relay checks
+the full advisory, both stream digests and lengths, the event sequence,
+the absence of output and the local process group cancellation. The audit
+checks the recorded warning digest and counts again. Additional stderr,
+partial answers, tool activity, unknown notices and denials still stop
+the run. The existing timeout opt-in and shared retry limit apply. Old
+discarded streams cannot be certified retroactively from counts alone.
 
 A failed event with an accounted completion records event counts, the
 message digest and whether a discarded response file matches it. The relay
