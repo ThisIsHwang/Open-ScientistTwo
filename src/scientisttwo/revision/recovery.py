@@ -102,7 +102,9 @@ def inspect_run(inputs, output):
         state, action = "stopped", "resume"
         if changed:
             action = "review_source_change"
-        if ((deadline is not None and deadline <= time.time())
+        from . import open_budget
+        approval = open_budget.verify(store, rows)
+        if not approval and ((deadline is not None and deadline <= time.time())
                 or counts["model"] >= inputs.config.max_calls
                 or counts["experiment"] >= inputs.config.max_experiments
                 or (inputs.config.token_stop_threshold is not None and tokens >= inputs.config.token_stop_threshold)):
@@ -270,7 +272,7 @@ def inspect_run(inputs, output):
                 info.update(coe_checks=checks, result_stands=report["result_stands"], audited=report["audited"])
             if info.get("continuation_pending"):
                 if state != "blocked":
-                    if (deadline <= time.time() or (info["correction_threshold"] is not None
+                    if not approval and (deadline <= time.time() or (info["correction_threshold"] is not None
                             and tokens >= info["correction_threshold"])
                             or counts["model"] >= inputs.config.max_calls):
                         state, action = "budget_reached", "inspect_budget"
@@ -282,6 +284,9 @@ def inspect_run(inputs, output):
                 info.update(outcome=outcome, coe_pending=True)
                 if state == "stopped":
                     state = "coe_pending"
+        if approval:
+            optional.update(open_approval=approval, prior_deadline=deadline, token_stop_threshold=None)
+            deadline = None
         return dict(**info, state=state, action=action, source_changed=changed, deadline=deadline,
                     verdicts=verdicts, **optional,
                     operations=counts, failed_operations=len(failed), observed_tokens=tokens,

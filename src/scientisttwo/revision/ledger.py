@@ -12,13 +12,13 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 from ..backends import BackendError, CodexBackend, failure_diagnostic, jsonl_lines, strict_json_loads
 from ..live.output_contracts import AgentOutputError
-from ..live.runtime import Budget
 from ..models import AgentResult
-from ..process import run_process
+from ..process import UNBOUNDED_OPERATION, run_process
 from ..research.codex_retry import timeout_evidence
 from ..research.literature import public_transport
 from ..research.writer_models import codex_effort, codex_model
 from ..store import IntegrityError, canonical, digest
+from . import open_budget, progress
 from .dispatch import DiscardedProgram, confirmed_interruption, confirmed_limit, high_start, discard_action
 from .extension import ArchiveTransition
 
@@ -89,10 +89,10 @@ class _CancelledTurn(BackendError):
         super().__init__(f"Verified cancellation of empty local Codex turn (group {pgid})")
 
 
-def _empty_turn(raw, reaped, output):
+def _empty_turn(raw, reaped, output, *, deadline=False):
     """Accept only an empty, response-only turn killed and reaped by our local runner."""
     if (len(reaped) != 1 or type(reaped[0]) is not int or reaped[0] <= 0
-            or raw.stderr not in ("", "Reading prompt from stdin...\n")):
+            or not progress.clean_startup(raw.stderr)):
         return False
     try:
         output.lstat()  # Includes symlinks and partial or empty response files.
@@ -103,6 +103,14 @@ def _empty_turn(raw, reaped, output):
     else:
         return False
     try:
+        if raw.stderr:
+            # An advisory alone cannot establish a disconnect. At a real deadline,
+            # the kill/reap callback and complete empty stream establish cancellation.
+            if (not deadline and raw.stderr != "Reading prompt from stdin...\n"
+                    and progress.notices(raw.stdout.encode()) < 2):
+                return False
+            raw = copy(raw)
+            raw.stderr = ""
         marker = timeout_evidence(raw, reaped, failure_diagnostic(raw.stdout, raw.stderr),
                                   tools=False, response_only=True)
         if not marker or marker["observed_tokens"] is not None:
@@ -123,8 +131,14 @@ def _empty_turn(raw, reaped, output):
 
 def _local_execution(argv, timeout, *, stdin):
     reaped = []
-    raw = run_process(argv, timeout, stdin=stdin, on_timeout_reaped=reaped.append)
-    if raw.timed_out and _empty_turn(raw, reaped, Path(argv[argv.index("--output-last-message") + 1])):
+    watch = progress.ACTIVE.get()
+    options = {}
+    if watch and "--output-last-message" in argv:
+        options["stall_check"] = progress.Watch(*watch, Path(argv[argv.index("--output-last-message") + 1]))
+    raw = run_process(argv, timeout, stdin=stdin, on_timeout_reaped=reaped.append, **options)
+    if (raw.timed_out and "--output-last-message" in argv
+            and _empty_turn(raw, reaped, Path(argv[argv.index("--output-last-message") + 1]),
+                            deadline=timeout is not UNBOUNDED_OPERATION and raw.seconds >= timeout)):
         raise _CancelledTurn(reaped[0])
     return raw
 
@@ -225,7 +239,7 @@ def confirm_timeout(store, operation):
     store.cache("revision/confirmed-timeout/" + operation, rows[-1], {"local_termination_confirmed": True})
 
 
-def verify_operations(store):
+def verify_operations(store, *, pending_replay=None):
     """Inspect completed reservations without creating a budget, deadline or operation."""
     try:
         present = store.db.execute(
@@ -238,7 +252,14 @@ def verify_operations(store):
             "SELECT key FROM metadata WHERE key GLOB 'request/*'")}
         if requests - {row["key"] for row in rows}:
             raise IntegrityError("Unknown completion for a request without a reservation")
+        if pending_replay is not None:
+            if (not rows or rows[-1] != pending_replay or pending_replay["kind"] != "experiment"
+                    or pending_replay["status"] != "running" or pending_replay["result_ref"]
+                    or not pending_replay["key"].startswith("experiment/coe/replay/")):
+                raise IntegrityError("Unexpected pending replay")
+            rows = rows[:-1]
         boundary = high_start(store, rows)
+        open_budget.verify(store, rows)
         if not rows:
             return []
         deadline = store.get("live_deadline")
@@ -289,7 +310,7 @@ class Ledger:
         self.replay = False
         self.extension = None
         self.historical = None
-        self.budget = Budget(store, config)
+        self.budget = open_budget.RevisionBudget(store, config)
         from .supervision import boundary, direct_prefix
         self.supervised = boundary(store, rows)
         before = direct_prefix(store, rows) or (self.supervised["operations"] if self.supervised else 0)
@@ -344,6 +365,7 @@ class Ledger:
                       observed_tokens=sum(o["tokens"] or 0 for o in ops),
                       unknown_usage=sum(o["status"] == "failed" and o["kind"] == "model" for o in ops),
                       **fields)
+        open_budget.report(self.store, ops, report)
         write(Path(self.store.root) / "status.json", report)
         print(json.dumps(report), flush=True)
 
@@ -351,6 +373,9 @@ class Ledger:
         if self.supervised:
             from .supervision import guide
             inputs = guide(self, key, role, inputs)
+        if role in ("rebuttal_coder", "full_set_engineer"):
+            inputs = open_budget.coding_inputs(self.store, key, inputs, open_budget.live(self.budget),
+                                               getattr(self.config, "experiment_seconds", None))
         model = codex_model(self.config.model, role, inputs)
         default = codex_effort(self.config.model, role, inputs)
         original = dict(role=role, inputs=inputs, schema=schema.model_json_schema(),
@@ -371,7 +396,8 @@ class Ledger:
                 seconds = self.config.model_seconds
                 if self.supervised and role in ("rebuttal_coder", "full_set_engineer"):
                     seconds = self.supervised["coding_seconds"] or seconds
-                self.backend.timeout = min(seconds, self.budget.remaining())
+                self.backend.timeout = (UNBOUNDED_OPERATION if open_budget.live(self.budget)
+                                        else min(seconds, self.budget.remaining()))
                 started = time.monotonic()
                 try:
                     if (role == "rebuttal_coder" and inputs.get("workload_repair") is True
@@ -379,7 +405,8 @@ class Ledger:
                         from .workload_tools import invoke
                         result = invoke(self.backend, role, inputs, schema)
                     else:
-                        result = self.backend.invoke(role, inputs, schema)
+                        with progress.watching(self.store.root, operation):
+                            result = self.backend.invoke(role, inputs, schema)
                 except BackendError as exc:
                     message = str(exc)
                     # Only explicit, terminated process failures. Never retry a lost claim.
@@ -426,12 +453,17 @@ class Ledger:
         if self.extension and hasattr(getattr(worker, "inputs", None), "supplement"):
             request["materials"] = self.extension["materials"]
         operation = "experiment/" + key
+        if operation.startswith("experiment/coe/replay/"):
+            from .replay_recovery import next_attempt
+            operation = next_attempt(self.store, operation, request)
         previous = self._claim(operation, "experiment", request)
         if previous:
             return previous[1]
         self.status("experiment", operation=operation, source=digest(code.encode()))
         started = time.monotonic()
-        result = worker.experiment(code, min(self.config.experiment_seconds, self.budget.remaining()))
+        seconds = (UNBOUNDED_OPERATION if open_budget.live(self.budget)
+                   else min(self.config.experiment_seconds, self.budget.remaining()))
+        result = worker.experiment(code, seconds)
         status = "success" if result["ok"] else "failed"
         _check_experiment(request, dict(status=status, tokens=0), result, vars(self.config))
         self.budget.finish(operation, status, result, time.monotonic() - started)

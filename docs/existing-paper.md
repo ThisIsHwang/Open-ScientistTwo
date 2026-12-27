@@ -185,6 +185,47 @@ change search providers, rating thresholds, scientific criteria or the
 number of rebuttal rounds in the original discovery workflow. A completed
 threshold check and a meta-review decision remain separate observations.
 
+### Keep an approved revision open across controller changes
+
+A new project uses its finite launch configuration. With explicit approval
+to remove local spending and time limits for an existing revision, use
+the same manifest and output directory.
+
+```sh
+scientisttwo harness run PROJECT OUTPUT --resume --resume-with-fix --open-budget \
+  --allow-live --allow-experiments --allow-literature-network
+```
+
+Use the original literature permission and effort settings. For an active
+controller, add `--wait --takeover` to request release between operations.
+The harness checks the frozen project, original clock and settled operations
+under the campaign lock. A verified release, including a legacy v1 receipt,
+follows that campaign when another controller resumes it. Subsequent resumes
+can omit `--open-budget`. The original launch configuration stays in the
+ledger. Status reports the previous deadline separately and shows null for
+the active deadline, model and experiment timeouts, call and token ceilings.
+This supersedes a saved coding timeout such as 5,400 seconds. It leaves
+provider limits, access permissions, resource isolation, output safeguards,
+review decisions and scientific stopping rules in force.
+
+The response-only runner watches for repeated reconnect notices followed by
+three minutes without new output. Silence alone cannot cancel a turn. Before
+retrying, it checks that the whole process group exited, the response file
+is absent and the final event streams contain no work or refusal. A known
+startup advisory is harmless when a real deadline expires or a disconnect
+is verified. The initial call and at most three retries share the same
+request and remain individually accounted. A partial or ambiguous response
+still blocks automatic dispatch.
+
+If a local Docker integrity replay loses its receipt, an approved open
+revision can recover after the earlier owner releases its lock. The
+harness checks that the local worker has stopped, Docker is healthy and
+the exact code, task, image and read-only materials match an admitted
+experiment. It records the lost reservation as failed and runs the same
+verification in a new reservation, with at most three retries. A measured
+failure, an outstanding model call or an ambiguous worker cannot take
+this route. Provider access and Docker Desktop must still be available.
+
 ### Recover a terminated local Codex timeout
 
 If status reports `confirm_local_termination`, inspect the original timeout

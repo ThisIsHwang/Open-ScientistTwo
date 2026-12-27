@@ -76,6 +76,25 @@ class Budget:
             )
         return min(remaining, self.shared.remaining()) if self.shared else remaining
 
+    def _check_limits(self, kind):
+        count = self.store.db.execute(
+            "SELECT count(*) FROM live_operations WHERE kind=?", (kind,)
+        ).fetchone()[0]
+        limit = self.config.max_calls if kind == "model" else self.config.max_experiments
+        if kind != "probe" and count >= limit:
+            raise LiveBudgetExhausted(
+                f"{kind} operation limit exhausted; failed attempts consume budget"
+            )
+        tokens = self.store.db.execute(
+            "SELECT coalesce(sum(tokens),0) FROM live_operations"
+        ).fetchone()[0]
+        if (
+            kind == "model"
+            and self.config.token_stop_threshold
+            and tokens >= self.config.token_stop_threshold
+        ):
+            raise LiveBudgetExhausted("Observed token stop threshold reached")
+
     def reserve(self, key, kind, request):
         if kind not in {"model", "experiment", "probe"}:
             raise ValueError("Unknown campaign operation kind")
@@ -94,23 +113,7 @@ class Budget:
                 )
             return row
         self.remaining()
-        count = self.store.db.execute(
-            "SELECT count(*) FROM live_operations WHERE kind=?", (kind,)
-        ).fetchone()[0]
-        limit = self.config.max_calls if kind == "model" else self.config.max_experiments
-        if kind != "probe" and count >= limit:
-            raise LiveBudgetExhausted(
-                f"{kind} operation limit exhausted; failed attempts consume budget"
-            )
-        tokens = self.store.db.execute(
-            "SELECT coalesce(sum(tokens),0) FROM live_operations"
-        ).fetchone()[0]
-        if (
-            kind == "model"
-            and self.config.token_stop_threshold
-            and tokens >= self.config.token_stop_threshold
-        ):
-            raise LiveBudgetExhausted("Observed token stop threshold reached")
+        self._check_limits(kind)
         if self.shared:
             reserved = self.shared.reserve(key, kind, request)
             if reserved:

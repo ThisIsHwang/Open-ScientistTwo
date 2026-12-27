@@ -149,6 +149,9 @@ def resources(ledger):
             req = ledger.store.get("request/" + r["key"])
             if req and r["tokens"]:
                 costs.setdefault(ledger.store.json(req)["role"], r["tokens"])
+    from .open_budget import live
+    if live(ledger.budget):
+        return dict(calls=None, experiments=None, tokens=None, recent=costs)
     return dict(calls=cfg.max_calls - sum(r["kind"] == "model" for r in rows),
                 experiments=cfg.max_experiments - sum(r["kind"] == "experiment" for r in rows),
                 tokens=cfg.token_stop_threshold - spent if cfg.token_stop_threshold else None,
@@ -157,7 +160,8 @@ def resources(ledger):
 
 def affordable(room, roles, experiments=0):
     estimate = sum(room["recent"].get(r, 0) for r in roles)
-    return (room["calls"] >= len(roles) and room["experiments"] >= experiments
+    return ((room["calls"] is None or room["calls"] >= len(roles))
+            and (room["experiments"] is None or room["experiments"] >= experiments)
             and (room["tokens"] is None or 0 < room["tokens"] >= estimate))
 
 
@@ -271,6 +275,11 @@ def planning_capacity(ledger, stage, payload, *, repeats=1):
         room = capacity["available"]
     # One planner, one draft, then a coder, a specification review, a critic
     # and the actual executions for each task. Each new request is charged normally.
+    if room["experiments"] is None and room["calls"] is None and room["tokens"] is None:
+        from .open_budget import live
+        if not live(ledger.budget) or capacity is not None and capacity["slots"] is not None:
+            raise IntegrityError("Missing approval for open planning")
+        return capacity or ledger.store.cache(key, binding, dict(slots=None, available=room))
     slots = min(room["experiments"] // repeats, (room["calls"] - 2) // 3)
     cost = sum(room["recent"].get(role, 0) for role in ("rebuttal_coder", "paper_rules", "experiment_critic"))
     if cost and room["tokens"] is not None:
@@ -291,6 +300,13 @@ def grouped_plan(ledger, stage, payload, schema):
     capacity = planning_capacity(ledger, stage, payload)
     if not capacity:
         return ledger.ask(stage, "rebuttal_planner", payload, schema)
+
+    if capacity["slots"] is None:
+        text = payload["instruction"].replace("one to three", "as many as necessary")
+        request = dict(payload, resource_limits=capacity, instruction=text + (
+            " Group related concerns. Cover each actionable concern using the smallest sufficient plan. "
+            "Flag infeasible measurements in limitations."))
+        return ledger.ask(stage, "rebuttal_planner", request, AdaptivePlan)
 
     def validate(plan):
         if len(plan.tasks) > capacity["slots"]:

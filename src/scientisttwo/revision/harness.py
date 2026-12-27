@@ -21,7 +21,7 @@ from ..live.models import LiveSpec
 from ..research.live_pilot_cli import locked_store
 from ..research.policy import PAPER_PROFILE
 from ..store import IntegrityError, canonical
-from . import reaudit, strengthen, workflow
+from . import open_budget, reaudit, strengthen, workflow
 from .coe import audit_key
 from .control import Control, YieldCampaign, control_dir, locked, read, snapshot
 from .dispatch import enable_high
@@ -53,6 +53,7 @@ class Job:
     coding_seconds: int | None = None
     corrections: bool = False
     strengthen_evidence: bool = False
+    open_budget: bool = False
 
     def inputs(self):
         if self.mode == Mode.research:
@@ -74,6 +75,8 @@ class Job:
 
     def validate(self, inputs):
         root = self.output
+        if self.open_budget and (self.mode == Mode.research or not self.resume or not self.upgrade):
+            raise IntegrityError("Opening a revision requires a reviewed resume")
         if (self.manifest.is_symlink() or root.is_symlink() or root.resolve().is_relative_to(self.manifest.resolve().parent)
                 and self.mode != Mode.research or (root / "campaign.sqlite").is_symlink()):
             raise IntegrityError("Invalid campaign directory")
@@ -115,7 +118,7 @@ def disposition(info, job, state):
         if not (job.strengthen_evidence and info["phase"].endswith("/reconcile")
                 and not info.get("strengthening_bound")):
             return "evidence_exhausted"
-    if (state["calls"] >= state["max_calls"] or
+    if ((state["max_calls"] is not None and state["calls"] >= state["max_calls"]) or
             state["token_stop_threshold"] and state["observed_tokens"] >= state["token_stop_threshold"]):
         return "budget_reached"
     # Exhausting experiments does not prohibit reviewing already executed work.
@@ -177,6 +180,15 @@ def execute(job, control):
         return research(job, inputs, control)
     info = {}
     if job.resume:
+        if job.open_budget:
+            with locked_store(job.output) as store:
+                if store.verify() or store.json(store.get("revision/input")) != job.identity(inputs):
+                    raise IntegrityError("Campaign changed during approval")
+                rows = verify_operations(store)
+                before = control.inspect()
+                if before["unfinished"]:
+                    return control.emit("unknown_completion", **before)
+                open_budget.authorize(store, rows)
         info = inspect_run(inputs, job.output)
         if info["state"] == "busy":
             raise BlockingIOError("Campaign acquired by another controller")
@@ -243,17 +255,22 @@ def supervise(job, *, wait=False, takeover=False, interval=15, version=None):
         except BlockingIOError:
             if not takeover or job.mode == Mode.research:
                 raise
-            control.request_yield(interval)
+            control.request_yield(interval, opening=job.open_budget)
             time.sleep(interval)
     try:
         attempts = 0
         while True:
             if job.resume:
-                state = control.wait(interval) if wait else control.inspect()
+                state = control.wait(interval, opening=job.open_budget) if wait else control.inspect()
                 if locked(job.output):
                     return control.emit("busy", **state)
                 if state["unfinished"]:
-                    return control.emit("unknown_completion", **state)
+                    from .replay_recovery import recover
+                    try:
+                        if not recover(job, control):
+                            return control.emit("unknown_completion", **state)
+                    except (IntegrityError, OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                        return control.emit("unknown_completion", reason=type(exc).__name__, **state)
             control.emit("preflight")
             try:
                 return execute(job, control)
@@ -267,6 +284,17 @@ def supervise(job, *, wait=False, takeover=False, interval=15, version=None):
                     sqlite3.Error, TypeError, KeyError) as exc:
                 if isinstance(exc, BlockingIOError) and wait and locked(job.output):
                     continue
+                # A lost local replay can be checked under the same lease. Only the
+                # next loop's frozen-request and Docker checks may settle it.
+                if (job.resume and job.mode == Mode.revision and attempts < 3
+                        and (type(exc) is RuntimeError or isinstance(exc, (OSError, sqlite3.OperationalError)))):
+                    state = control.inspect()
+                    if (state["unfinished"] == 1 and (state.get("open_approval") or job.open_budget)
+                            and (state["last"] or "").startswith("experiment/coe/replay/")):
+                        control.emit("checking_replay", **state)
+                        time.sleep(2**attempts)
+                        attempts += 1
+                        continue
                 # Never guess whether an external call ended. Let the native ledger
                 # decide which settled provider failures can be retried.
                 retry = interruption_code(exc)
@@ -302,15 +330,18 @@ def launch(manifest: Path, output: Path, mode: Mode = Mode.revision, resume: boo
            cached_literature_only: bool = False, wait: bool = False, takeover: bool = False,
            resume_with_fix: bool = False, all_high: bool = False, native_volumes: bool = False,
            strengthen_evidence: bool = False, continue_corrections: bool = False,
+           open_budget: bool = typer.Option(False, "--open-budget", help=(
+               "Persist removal of local time, call and token limits for this revision only. "
+               "External allowances and review rules remain in effect.")),
            coding_seconds: int | None = typer.Option(None, min=30, max=7200),
            poll_seconds: int = typer.Option(15, min=2, max=300)):
     """Run one campaign. Use --resume --wait to adopt work after its current owner releases it."""
     if not (allow_live and allow_experiments and allow_literature_network != cached_literature_only):
         raise typer.BadParameter("Specify live, experiment and exactly one literature permission")
-    if (takeover or continue_corrections) and not (resume and resume_with_fix):
+    if (takeover or continue_corrections or open_budget) and not (resume and resume_with_fix):
         raise typer.BadParameter("Reviewed handoff requires --resume --resume-with-fix")
     job = Job(manifest.absolute(), output.absolute(), mode, resume, allow_literature_network, resume_with_fix,
-              all_high, native_volumes, coding_seconds, continue_corrections, strengthen_evidence)
+              all_high, native_volumes, coding_seconds, continue_corrections, strengthen_evidence, open_budget)
     try:
         result = supervise(job, wait=wait or takeover, takeover=takeover, interval=poll_seconds)
     except (OSError, ValueError, IntegrityError, sqlite3.Error, KeyError, TypeError) as exc:

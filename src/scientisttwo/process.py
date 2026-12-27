@@ -119,6 +119,8 @@ class BoundedOutputCapture:
         self.head_limit = (limit + 1) // 2
         self.tail_limit = limit - self.head_limit
         self.head_size = self.tail_size = self.tail_cursor = self.total = 0
+        self.observe_prefix = False
+        self.prefix = b""
         self.stream = tempfile.TemporaryFile(mode="w+b")
         self.error = None
 
@@ -127,6 +129,8 @@ class BoundedOutputCapture:
         return self.total
 
     def append(self, block):
+        if self.observe_prefix and self.prefix is not None:
+            self.prefix = self.prefix + block if self.total + len(block) <= min(self.limit, 65536) else None
         self.total += len(block)
         head = min(len(block), self.head_limit - self.head_size)
         if head:
@@ -246,9 +250,16 @@ class ExperimentWait:
             return (self._end if self._end is not None else time.monotonic()) - self._start
 
 
+class _UnboundedOperation:
+    """An explicit opt-in. Numeric timeouts still require positive finite values."""
+
+
+UNBOUNDED_OPERATION = _UnboundedOperation()
+
+
 def run_process(
     argv: list[str],
-    timeout: float,
+    timeout: float | _UnboundedOperation,
     *,
     cwd=None,
     stdin=None,
@@ -257,6 +268,7 @@ def run_process(
     output_limits: OutputLimits | None = None,
     monitor: Callable[[], str | None] | None = None,
     poll_interval: float = 0.1,
+    stall_check: Callable[[tuple[int, int], bytes | None, bytes | None], bool] | None = None,
     on_timeout_reaped: Callable[[int], None] | None = None,
     experiment_wait: ExperimentWait | None = None,
     stdout_capture: Callable[[int], BoundedOutputCapture] = BoundedOutputCapture,
@@ -270,7 +282,7 @@ def run_process(
     truncation. Quota/monitor checks run at most every 0.5 seconds and at completion.
     Quota violation is distinct from timeout, even when a fast process exits first.
     """
-    if not math.isfinite(timeout) or timeout <= 0:
+    if timeout is not UNBOUNDED_OPERATION and (not math.isfinite(timeout) or timeout <= 0):
         raise ValueError("Process timeout must be positive and finite")
     if (
         not isinstance(max_output_bytes, int)
@@ -300,6 +312,9 @@ def run_process(
     if initial:
         return ProcessResult(-1, "", "", time.monotonic() - started, limit_exceeded=initial)
     captures = [stdout_capture(max_output_bytes), BoundedOutputCapture(max_output_bytes)]
+    if stall_check is not None:
+        for capture in captures:
+            capture.observe_prefix = True
     proc, threads = None, []
     timed_out, limit_exceeded, killed = False, None, False
     try:
@@ -339,10 +354,19 @@ def run_process(
                 if limit_exceeded:
                     _kill_group(proc)
                 break
-            left = timeout - (now - started)
+            left = math.inf if timeout is UNBOUNDED_OPERATION else timeout - (now - started)
             if experiment_wait is not None:
                 left = min(left + experiment_wait.seconds(), experiment_wait.expires_at - time.time())
-            if left <= 0:
+            # A caller may detect a stalled transport from bounded prefixes.
+            # It must independently verify the final streams and reaping before retrying.
+            stalled = False
+            if stall_check is not None:
+                counts = (captures[0].total, captures[1].total)
+                try:
+                    stalled = stall_check(counts, captures[0].prefix, captures[1].prefix) is True
+                except Exception:
+                    stall_check = None  # Telemetry failure never cancels the worker.
+            if left <= 0 or stalled:
                 timed_out = True
                 killed = _kill_group(proc)
                 break

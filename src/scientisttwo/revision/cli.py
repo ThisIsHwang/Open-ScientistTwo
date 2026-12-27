@@ -137,12 +137,12 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
     if not (allow_live and allow_experiments and allow_literature_network != cached_literature_only):
         raise typer.BadParameter("Requires --allow-live --allow-experiments and exactly one of "
                                  "--allow-literature-network or --cached-literature-only")
-    inputs = Inputs(manifest, campaign=output)
+    continuing = (output / "campaign.sqlite").is_file()
+    inputs = Inputs(manifest, historical=continuing, campaign=output)
     if output.is_symlink() or output.resolve().is_relative_to(inputs.root):
         raise typer.BadParameter("Place output outside the input directory")
     if output.exists() and any(output.iterdir()) and not (output / "campaign.sqlite").is_file():
         raise typer.BadParameter("Use an empty or previously initialized output directory")
-    continuing = (output / "campaign.sqlite").exists()
     resume_layout = False
     if separate_appendix and (not inputs.config.pages or not (source_linked or continuing and resume_with_fix)):
         raise typer.BadParameter("A separate appendix needs page-bounded source-linked writing or explicit resume-with-fix")
@@ -156,7 +156,8 @@ def _start(manifest, output, allow_live, allow_experiments, allow_literature_net
             if report.get("result_stands") is not False or not report.get("legacy_correction"):
                 raise typer.BadParameter("Expected a reviewed single correction with unresolved findings")
             if correction_threshold is not None and (
-                    correction_threshold < inputs.config.token_stop_threshold
+                    inputs.config.token_stop_threshold is None
+                    or correction_threshold < inputs.config.token_stop_threshold
                     or report.get("correction_threshold", correction_threshold) != correction_threshold):
                 raise typer.BadParameter("Invalid or conflicting correction threshold")
         if resolve_annotated_paths and (not resume_with_fix or report["state"] != "retained_incumbent"):

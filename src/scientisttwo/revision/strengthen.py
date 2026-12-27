@@ -96,14 +96,15 @@ def _agenda(ledger, prefix, request, issues, sources, files):
     from .supervision import planning_capacity
     capacity = planning_capacity(ledger, prefix + "/plan", request, repeats=2)
     if capacity:
+        size = "the smallest sufficient set of" if capacity["slots"] is None else "at most resource_limits.slots"
         request = dict(request, resource_limits=capacity, instruction=request["instruction"].replace(
-            "up to ten", "at most resource_limits.slots"))
+            "up to ten", size))
     last = None
 
     def validate(plan):
         nonlocal last
         last = None
-        if capacity and len(plan.checks) > capacity["slots"]:
+        if capacity and capacity["slots"] is not None and len(plan.checks) > capacity["slots"]:
             raise AgentOutputError("Plan exceeds capacity for independent reruns")
         last = plan
         validate_agenda(plan, issues, sources, files)

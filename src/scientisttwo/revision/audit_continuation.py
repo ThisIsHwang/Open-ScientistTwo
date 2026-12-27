@@ -95,6 +95,9 @@ def enough_for_review(ledger, key, index):
     prefixes = tuple("model/" + p + "/" for p in (edit + "/writer", previous + "/references",
                                                   previous + "/alignment"))
     charges = [r["tokens"] for r in rows if r["key"].startswith(prefixes)]
+    from .open_budget import live
+    if live(ledger.budget):
+        return True
     policy = ledger.budget.config
     calls = sum(r["kind"] == "model" for r in rows)
     return (calls + 3 <= policy.max_calls

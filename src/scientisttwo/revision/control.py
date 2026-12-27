@@ -11,6 +11,7 @@ from ..integrations.paperorchestra.cli import readonly_campaign
 from ..research.harness import latest
 from ..store import IntegrityError, canonical, digest
 from .ledger import write
+from . import open_budget
 from .recovery import existing
 from .workflow import sources
 
@@ -82,6 +83,7 @@ def snapshot(root, anchor=None):
                           calls=sum(r["kind"] == "model" for r in rows),
                           experiments=sum(r["kind"] == "experiment" for r in rows),
                           model=cfg["model"])
+            open_budget.report(store, rows, values)
         return anchor, values
 
 
@@ -126,12 +128,12 @@ class Control:
         self.anchor, data = snapshot(self.root, self.anchor)
         return data
 
-    def wait(self, interval):
+    def wait(self, interval, *, opening=False):
         while True:
             state = self.inspect()
             if not locked(self.root):
                 return state
-            if state["deadline"] and time.time() >= state["deadline"]:
+            if not opening and state["deadline"] and time.time() >= state["deadline"]:
                 return state
             self.emit("waiting_for_release" if state["completed_original"] else "waiting_for_operation", **state)
             time.sleep(interval)
@@ -143,7 +145,7 @@ class Control:
             raise YieldCampaign("A verified replacement requested the next safe checkpoint")
         self.emit("executing", next_operation=operation, **self.inspect())
 
-    def request_yield(self, interval):
+    def request_yield(self, interval, *, opening=False):
         """A second approved version may request a cooperative handoff, never a process signal."""
         if self.folder.is_symlink():
             raise IntegrityError("Unsafe supervisor directory")
@@ -153,7 +155,7 @@ class Control:
         if active["implementation"] == self.engine:
             raise BlockingIOError("An identical supervisor is already active")
         anchor, state = snapshot(self.root)
-        if state["deadline"] and state["deadline"] <= time.time():
+        if not opening and state["deadline"] and state["deadline"] <= time.time():
             raise IntegrityError("Expired handoff request")
         write(self.folder / "handoff.json", dict(owner=active["owner"], input=anchor["input"],
               replacement=self.engine, until=time.time() + max(60, interval*4)))
