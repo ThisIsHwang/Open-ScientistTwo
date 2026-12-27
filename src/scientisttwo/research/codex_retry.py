@@ -643,6 +643,124 @@ def physical_attempts(store, key):
     return total
 
 
+RECONNECT_AUTH = "codex/archived-response-reconnect-v1"
+
+
+def completed_reconnect(raw, diagnostic, output, schema):
+    """Check a new, fully delivered response-only turn before any answer is discarded."""
+    if (raw.code or raw.timed_out or raw.limit_exceeded or raw.stderr_truncated or raw.stdout_truncated
+            or not output or not known_startup_warning(raw.stderr)
+            or raw.stderr_bytes != len(raw.stderr.encode())):
+        return None
+    detail = strict_json_loads(diagnostic)
+    if (detail["diagnostic_categories"] not in (["unknown"], ["network"])
+            or detail["event_error_codes"] or detail["stderr_sha256"] != digest(raw.stderr.encode())
+            or detail["stdout_sha256"] != digest(raw.stdout.encode())):
+        return None
+    try:
+        events = list(map(strict_json_loads, jsonl_lines(raw.stdout)))
+        if (len(events) != 5 or [e["type"] for e in events] !=
+                ["thread.started", "turn.started", "error", "item.completed", "turn.completed"]
+                or any(not _unambiguous_metadata(e, e.get("item")) for e in events)):
+            return None
+        notice, agent = events[2], events[3]["item"]
+        message = notice["message"]
+        if (set(notice) - {"type", "message", "item"} or notice.get("item") is not None
+                or not isinstance(message, str) or _DENIED.search(_transport_stderr(message))
+                or not (_NOTICE.fullmatch(message) or _NETWORK_NOTICE.fullmatch(message)
+                        or _RECONNECT_STATUS.fullmatch(message))
+                or agent["type"] != "agent_message" or agent.get("phase") not in (None, "final_answer")
+                or agent.get("status") not in (None, "completed") or agent["text"] != output.strip()
+                or not 0 < len(output.encode()) <= relay.OUTPUT_LIMIT):
+            return None
+        StructuredOutputCodec(schema).decode_json(output)
+        lines = list(jsonl_lines(raw.stdout))
+        clean, error = relay.safe_events("\n".join(lines[:2] + lines[3:]))
+        if error or not relay.usage_tokens(clean):
+            return None
+        return clean, dict(version=1, notice_sha256=digest(message.encode()),
+                           response_sha256=digest(output.encode()), startup="approval_policy_advisory")
+    except (KeyError, AttributeError, ValueError, TypeError, RecursionError):
+        return None
+
+
+_RECONNECT_STATUS = re.compile(
+    r"reconnecting(?:\.\.\.|…)?\s+[1-9]\d*/[1-9]\d*"
+    r"(?: \((?:connection (?:reset|closed)(?: by peer)?|request timed out|"
+    r"timed out|temporary network failure|unexpected status 50[0234](?: [A-Za-z ]{1,40})?)\))?"
+    r"(?: in [0-9.]+ ?(?:ms|s))?[. …]*", re.I,
+)
+
+
+def _archived_attempt(store, name, proof):
+    """Recheck an immutable rejected receipt. Never restore its discarded content."""
+    _require(isinstance(name, str) and re.fullmatch("[a-zA-Z0-9_-]{1,96}", name)
+             and name != "model-ledger" and re.fullmatch("[a-f0-9]{32}", proof["request_id"]),
+             "invalid archived ledger")
+    root = store.root / name
+    folder = root / "claims" / proof["request_id"]
+    _require(not any(p.is_symlink() for p in (root, folder.parent, folder)), "linked prior ledger")
+    parts = {}
+    for kind, limit in (("claim", relay.REQUEST_LIMIT + 4096), ("dispatch", 16384), ("response", relay.RESPONSE_LIMIT)):
+        path = folder / (kind + ".json")
+        _require(path.is_file() and not path.is_symlink() and file_digest(path) == proof[kind + "_sha256"],
+                 "changed archived attempt")
+        parts[kind] = relay.read_json(path, limit)
+    return parts
+
+
+def _check_reconnect_evidence(proof, dispatch, response):
+    info = dispatch["cli_diagnostics"]
+    process = response["process"]
+    details = strict_json_loads(process["stderr"])
+    raw, log = info["original_process"], info["jsonl"]
+    agent, discarded = info["agent_messages"], info["discarded_response"]
+    record = agent["records"][0] if len(agent["records"]) == 1 else {}
+    _require(not (proof["cli_success"] or proof["timeout"] or proof["retryable"])
+             and proof["output_sha256"] is None and response["response"] is None
+             and dispatch["usage_status"] == "known" and dispatch["observed_tokens"] == proof["observed_tokens"] > 0
+             and raw["code"] == 0 and process["code"] == 125 and not process["stdout"]
+             and not raw["limit_exceeded"] and process["limit_exceeded"] == relay.FAILED_EVENT
+             and not any(raw[k] or process[k] for k in ("stderr_truncated", "stdout_truncated", "timed_out"))
+             and details.get("diagnostic_categories") == ["unknown"] and details.get("event_error_codes") == []
+             and any(details["stderr_sha256"] == digest(t.encode()) and len(t.encode()) == raw["stderr_bytes"]
+                     for t in _STARTUP_WARNINGS)
+             and details["transient_blocked"] == info["transient_blocked"] == "stderr_denial"
+             and info["stderr_filter_matches"] == ["approval_policy_advisory"]
+             and info["transport_notice_counts"] == {"recognized": 0, "unrecognized": 1, "unexpected_metadata": 0}
+             and info["failed_event_counts"] == dict(relay.timeout_error_counts(""), reconnect=1)
+             and log["event_counts"] == {"thread.started": 1, "turn.started": 1, "error": 1,
+                                         "item.completed": 1, "turn.completed": 1}
+             and log["item_counts"] == {"agent_message": 1} and log["record_count"] == log["parsed_count"] == 5
+             and log["completed_count"] == 1 and not log["malformed_count"] and log["usage_error"] is None
+             and agent["count"] == 1 and record.get("status") == "valid_json" and record.get("object_root") is True
+             and discarded["present"] and discarded["matches_message"] and 0 < discarded["bytes"] <= relay.OUTPUT_LIMIT
+             and discarded["sha256"] == record["sha256"] and re.fullmatch("[a-f0-9]{64}", record["sha256"])
+             and not {"paper_execution", "paper_diagram", "paper_harness", "paper_timeout",
+                      "paper_transient", "tool_capture"}.intersection(info),
+             "not a settled discarded response with a single reconnect hint")
+
+
+def authorize_archived_reconnect(store, policy, archive, operation):
+    """Opt in to one new physical attempt after an archived advisory collision."""
+    from ..integrations.paperorchestra.mixed import routes
+    key = operation.removeprefix("model/").rsplit("/", 1)[0]
+    rows = _attempt_rows(store, key)
+    request = store.json(store.get("request/" + key))
+    _require(not store.get(RECONNECT_AUTH) and not store.get("live_frozen") and not store.get("live_final")
+             and routes(request["role"], request["inputs"]) and request["model"] == policy.orchestra_model
+             and rows and rows[-1]["key"] == operation and rows[-1]["status"] == "failed"
+             and not store.cached("live-agent/" + key, request) and physical_attempts(store, key) <= MAX_RETRIES,
+             "ineligible archived response retry")
+    proof = _check_rows(store, request, rows)
+    parts = _archived_attempt(store, archive, proof)
+    _require(proof == _proof(policy, operation, request, **parts), "unbound archived response")
+    _check_reconnect_evidence(proof, parts["dispatch"], parts["response"])
+    record = dict(operation=operation, archive=archive, proof=digest(canonical(proof)),
+                  receipt=rows[-1]["result_ref"], request=rows[-1]["request_hash"])
+    store.set(RECONNECT_AUTH, store.put_json(record, "archived-reconnect"))
+
+
 def _check_rows(store, request, rows, *, output_ref=None):
     if store.get("mixed_writer_codex_media_v1"):
         from ..integrations.paperorchestra.mixed import cli_rows
@@ -685,6 +803,15 @@ def _check_rows(store, request, rows, *, output_ref=None):
                      and result.get("timeout") is proof["timeout"]
                      and result.get("retryable") is proof["retryable"], "inconsistent failure accounting")
         previous = proof
+        if ref := store.get(RECONNECT_AUTH):
+            grant = store.json(ref)
+            if grant["operation"] == operation:
+                _require(grant["proof"] == digest(canonical(proof)) and grant["receipt"] == row["result_ref"]
+                         and grant["request"] == row["request_hash"] and row["status"] == "failed",
+                         "archived reconnect authorization changed")
+                archived = _archived_attempt(store, grant["archive"], proof)
+                _check_reconnect_evidence(proof, archived["dispatch"], archived["response"])
+                previous = dict(proof, retryable=True, archived_ledger=grant["archive"])
     if output_ref is not None:
         _require(rows and rows[-1]["status"] == "success", "no successful receipt for cached output")
     return previous
@@ -802,6 +929,11 @@ class LocalPaperAttempts:
         return proof["timeout"] or proof["retryable"]
 
     def _verify_retry(self, proof):
+        if "archived_ledger" in proof:
+            claim = _archived_attempt(self.store, proof["archived_ledger"], proof)["claim"]
+            _require(claim["local_executable_sha256"] == self.service.executable_sha256,
+                     "changed executable after archived attempt")
+            return
         folder = self.service.claims / proof["request_id"]
         _require(not folder.is_symlink() and folder.is_dir(), "missing prior attempt")
         for name in ("claim", "dispatch", "response"):

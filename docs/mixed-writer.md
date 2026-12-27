@@ -144,3 +144,25 @@ image digests. Subsequent new image-bearing writer requests use this route
 automatically. Successful API calls remain on their original receipts.
 Text requests continue through Responses. Account and usage limits for
 each service remain in force.
+
+## Reconnection during signed-in image evaluation
+
+A prior CLI may have discarded its only completed answer because an
+unclassified reconnect notice appeared with the exact noninteractive
+startup advisory. A reconnect count alone cannot establish the cause.
+After authenticating and archiving the prior local ledger, the operator
+can authorize another attempt with
+`codex_retry.authorize_archived_reconnect(store, prior_policy, archive_name, operation)`.
+This verifies the claim, dispatch, response digests, diagnostic category,
+startup warning digest, known usage, matching discarded file and message
+hashes, and the remaining attempt count. It preserves the failed receipt
+and never recovers text from a digest. A new attempt must use the same CLI
+executable, input, schema, model and images.
+
+On this opt-in path a new image response can survive a single recognized
+transport notice in a completed response-only CLI turn. The original
+exit status must be zero. The unique final message and file must agree,
+structured decoding must succeed, and normal controller validation still
+runs. Unrecognized or denied events, extra activity, partial responses
+and unknown usage remain blocked. The CLI ledger retains the diagnostic
+and notice hashes. No review decision or research result is synthesized.

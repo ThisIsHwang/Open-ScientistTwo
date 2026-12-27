@@ -733,3 +733,46 @@ def test_realistic_metadata_does_not_confuse_research_text_with_a_denial(campaig
     c.cli.events[4] = {**COMPLETED, "usage": {**COMPLETED["usage"], "cached_input_tokens": 2}}
     assert c.run().answer == "paid-once" and len(c.cli.calls) == 2
     live_pilot.paper_dispatches(c.store, c.config, completed=True)
+
+
+@pytest.mark.parametrize("bad", [None, "missing", "denial", "quota", "output", "metadata", "phase", "unknown",
+                                  "extra", "schema", "zero", "stderr"])
+def test_new_reconnected_response_is_independently_bound(campaign, bad):
+    from scientisttwo.backends import failure_diagnostic
+    cli = campaign.cli
+    response_turn(campaign, codex_retry._STARTUP_WARNINGS[1],
+                  error={"type": "error", "message": "Reconnecting... 1/5 (connection reset by peer)"})
+    output = cli.failed_output
+    if bad == "missing":
+        output = None
+    if bad == "denial":
+        cli.events[2]["message"] += " access denied"
+    if bad == "quota":
+        cli.events[2]["message"] = "Reconnecting... 1/5 (quota)"
+    if bad == "output":
+        output = '{"answer":"different"}'
+    if bad == "metadata":
+        cli.events[2]["code"] = "unknown"
+    if bad == "phase":
+        cli.events[3]["item"]["phase"] = "commentary"
+    if bad == "unknown":
+        cli.events[2]["message"] = "Reconnecting... 1/5 (other)"
+    if bad == "extra":
+        cli.events.insert(2, {"type": "turn.failed"})
+    if bad == "schema":
+        output = cli.events[3]["item"]["text"] = "x"
+    if bad == "zero":
+        cli.events[-1] = {"type": "turn.completed", "usage": {"input_tokens": 0, "output_tokens": 0}}
+    if bad == "stderr":
+        cli.stderr += "additional message"
+    stdout = "\n".join(map(json.dumps, cli.events))
+    raw = ProcessResult(0, stdout, cli.stderr, 1, stderr_bytes=len(cli.stderr.encode()))
+    result = codex_retry.completed_reconnect(raw, failure_diagnostic(stdout, cli.stderr), output,
+                                             Answer.model_json_schema())
+    if bad:
+        assert result is None
+    else:
+        clean, marker = result
+        assert marker["response_sha256"] == digest(output.encode())
+        assert "Reconnecting" not in clean and "discarded" not in clean
+        assert codex_retry.relay.usage_tokens(clean) == 12
