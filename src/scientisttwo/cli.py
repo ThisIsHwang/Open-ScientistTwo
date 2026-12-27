@@ -21,7 +21,7 @@ from .store import IntegrityError, Store
 from .tasks import load_task_adapter
 from .benchmarks.cli import app as benchmark_app
 from .live.cli import app as live_app
-from .paper_url.cli import from_url, url_setup
+from .paper_url.cli import from_url, url_papers, url_setup
 from .research.cli import app as workflow_app
 from .research.scholarpeer.cli import app as scholarpeer_app
 from .revision.cli import app as revision_app
@@ -38,6 +38,7 @@ app = typer.Typer(
 
 app.command("from-url")(from_url)
 app.command("url-setup")(url_setup)
+app.command("url-papers")(url_papers)
 app.add_typer(benchmark_app, name="benchmark")
 app.add_typer(live_app, name="live")
 app.add_typer(workflow_app, name="workflow")

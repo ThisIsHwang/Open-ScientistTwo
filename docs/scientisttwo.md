@@ -17,8 +17,8 @@ from a campaign describe that campaign only.
 
 ## Prepare a run
 
-For public supervised benchmarks, [start from one paper URL](from-url.md)
-to automate data and protocol preparation. The manual path below also
+For public experiments, [start from one paper URL](from-url.md) to automate
+data and protocol preparation. See the [107 original papers](appendix-papers.md). The manual path below also
 supports trusted adapters and privately prepared data.
 
 1. Prepare an isolated [workspace](benchmark-grid.md#prepare-the-task)

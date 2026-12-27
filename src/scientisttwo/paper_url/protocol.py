@@ -2,6 +2,7 @@
 
 import csv
 from decimal import Decimal
+import math
 import re
 from typing import Literal
 
@@ -15,6 +16,7 @@ from ..live.workspace_task import freeze_workspace
 from ..models import Record
 from ..research.policy import PaperProblem
 from ..store import canonical, digest
+from .appendix import title_key
 from .source import normalize
 
 
@@ -47,39 +49,40 @@ class Cell(Record):
     test_count: int = Field(gt=0, le=500000)
 
 
-class Design(Record):
+class Publication(Record):
     title: str = Field(min_length=4, max_length=1000)
     method: str = Field(min_length=20, max_length=12000)
     evidence: Quote
     protocol: Quote
     table: str = Field(min_length=4, max_length=1000)
-    printed_number: str = Field(pattern=r"^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$", max_length=40)
+    printed_number: str = Field(
+        pattern=r"^[+−-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+−-]?[0-9]{1,3})?$", max_length=40
+    )
     units: Literal["native", "percent"]
     metric: str
-    other_metrics: list[str] = Field(default_factory=list, max_length=10)
-    target: str
-    numeric: list[str]
-    categorical: list[str]
-    text: list[str]
-    ids: list[str]
-    classes: list[str] = Field(default_factory=list)
     seeds: list[int] = Field(min_length=1, max_length=100)
     seed_source: str = Field(min_length=4, max_length=500)
     aggregation: Literal["mean", "weighted_mean"]
-    cells: list[Cell] = Field(min_length=1, max_length=32)
     provenance: str = Field(min_length=12, max_length=2000)
 
-    def validate_source(self, paper):
+    def result_passage(self, paper, inventory):
+        return self.evidence.find(paper["pages"]), paper["pages"][self.evidence.page - 1]
+
+    def validate_source(self, paper, inventory=None):
         pages = paper["pages"]
-        if (
+        if original := paper.get("appendix"):
+            if title_key(self.title) not in {
+                title_key(t) for t in [original["title"], *original.get("title_variants", [])]
+            }:
+                raise ValueError("Title must identify this Appendix A.1 study")
+        elif (
             len(normalize(self.title)) < 4
             or normalize(self.title).casefold() not in normalize(" ".join(pages[:2])).casefold()
         ):
             raise ValueError("Title must match the beginning of the PDF")
-        row = self.evidence.find(pages)
+        row, page = self.result_passage(paper, inventory)
         self.protocol.find(pages)
         number = re.escape(self.printed_number)
-        page = pages[self.evidence.page - 1]
         # A cropped quote ending in "83" must not support a source value of 83.5.
         token = re.compile(r"(?<![\w.+−-])" + number + r"(?!\w|\.\d)")
         if not any(
@@ -88,6 +91,32 @@ class Design(Record):
             for number_in_row in token.finditer(row)
         ):
             raise ValueError("Printed value is not a complete number in the cited row")
+        if (
+            min(self.seeds) < 0
+            or max(self.seeds) >= 2**32
+            or len(set(self.seeds)) != len(self.seeds)
+        ):
+            raise ValueError("Use distinct seeds in the supported range")
+        value = Decimal(self.printed_number.replace("−", "-")) / (
+            100 if self.units == "percent" else 1
+        )
+        if not math.isfinite(float(value)) or (value and not float(value)):
+            raise ValueError("The published measurement is outside the representable range")
+        return float(value)
+
+
+class Design(Publication):
+    other_metrics: list[str] = Field(default_factory=list, max_length=10)
+    target: str
+    numeric: list[str]
+    categorical: list[str]
+    text: list[str]
+    ids: list[str]
+    classes: list[str] = Field(default_factory=list)
+    cells: list[Cell] = Field(min_length=1, max_length=32)
+
+    def validate_source(self, paper):
+        value = super().validate_source(paper)
         allowed = REGRESSION if self.metric in REGRESSION else CLASSIFICATION
         metrics = [self.metric, *self.other_metrics]
         if len(set(metrics)) != len(metrics) or not set(metrics) <= allowed:
@@ -104,7 +133,6 @@ class Design(Record):
             raise ValueError("Prediction columns cannot replace identifiers")
         if self.units == "percent" and self.metric not in FRACTIONS:
             raise ValueError("Do not rescale metrics already expressed in scorer units")
-        value = Decimal(self.printed_number) / (100 if self.units == "percent" else 1)
         if self.metric != "r2" and value < 0 or self.metric in FRACTIONS and value > 1:
             raise ValueError("Reported score outside metric units")
         if self.metric == "smape" and value > 200:
@@ -116,12 +144,6 @@ class Design(Record):
             or any(not item.strip() or len(item) > 256 or not item.isprintable() for item in fields)
         ):
             raise ValueError("Use nonempty, disjoint feature, identifier and target columns")
-        if (
-            min(self.seeds) < 0
-            or max(self.seeds) >= 2**32
-            or len(set(self.seeds)) != len(self.seeds)
-        ):
-            raise ValueError("Use distinct seeds in the supported range")
         return float(value)
 
     def development(self):
@@ -276,12 +298,18 @@ def prepare_grid(root, design, paper, inventory):
             rows = sorted(
                 first + [r for r in rows if r not in required][: max(0, len(rows) - len(first))]
             )
+    return finish_grid(
+        root, design, paper, dev, cells, rows, value, inventory.catalog[design.cells[0].test]["url"]
+    )
+
+
+def finish_grid(root, design, paper, dev, cells, rows, value, source, adapter=None):
     grid = BenchmarkGrid(
         schema_version=1,
         paper_url=paper["url"],
         table=design.table,
         reported_value=value,
-        data_source=inventory.catalog[design.cells[0].test]["url"],
+        data_source=source,
         protocol_reference=design.protocol.text,
         metric=dev.metric,
         direction=dev.direction,
@@ -298,7 +326,8 @@ def prepare_grid(root, design, paper, inventory):
     # Exercise the production scorer contract now, while the planner can still repair
     # schema mistakes. Never return raw labels or parser diagnostics to a model.
     try:
-        adapter = CSVDevelopment(None, dev, benchmark_public=root / cells[0].id / "public")
+        if adapter is None:
+            adapter = CSVDevelopment(None, dev, benchmark_public=root / cells[0].id / "public")
         GridAdapter(adapter, None, dev, grid, root)
     except (ValueError, KeyError, TypeError, IndexError, OverflowError) as error:
         raise ValueError("Scorer rejected the split, columns, types or class coverage") from error
@@ -314,9 +343,14 @@ def freeze(root, design, paper, dev, grid, profile, receipt):
     candidate.mkdir()
     (public / "provenance.json").write_bytes(canonical(receipt))
     # This is an I/O scaffold. The paper profile reconstructs the scientific baseline.
-    scaffold = CSVDevelopment(
-        None, dev, benchmark_public=root / "original/cell-1/public"
-    ).baseline()
+    if dev.adapter == "paper_program":
+        from .program import scaffold_for
+
+        scaffold = scaffold_for(design)
+    else:
+        scaffold = CSVDevelopment(
+            None, dev, benchmark_public=root / "original/cell-1/public"
+        ).baseline()
     (candidate / "train.py").write_text(scaffold.files[0].content, encoding="utf-8")
     name = "paper-" + paper["sha256"][:16]
     native = freeze_workspace(
@@ -338,8 +372,16 @@ def freeze(root, design, paper, dev, grid, profile, receipt):
         f"Seeds: {design.seed_source}\nPublication units: {design.printed_number} "
         f"({design.units}).\nOriginal PDF text follows.\n"
     )
+    if result := getattr(design, "result_source", None):
+        entry = receipt["sources"][result.source]
+        details = (
+            f"Published result data ({entry['url']}, SHA-256 {entry['sha256']})\n"
+            f"{result.excerpt}\n" + details
+        )
+    original = paper.get("appendix", {})
     problem = PaperProblem(
-        title=design.title,
+        title=original.get("title", design.title),
+        benchmark_id=original.get("benchmark_id"),
         url=paper["url"],
         table=grid.table,
         metric=dev.metric,

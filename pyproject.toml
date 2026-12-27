@@ -10,7 +10,16 @@ readme = "README.md"
 license = "MIT AND Apache-2.0 AND LPPL-1.3c AND CC-BY-4.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/*.txt", "src/scientisttwo/research/templates/iclr2025/LICENSE"]
 requires-python = ">=3.12,<3.13"
-dependencies = ["pydantic>=2.10,<3", "typer>=0.15,<1", "numpy>=2,<3", "scikit-learn>=1.6,<2", "pandas>=2.2,<3", "PyYAML>=6,<7", "pypdf>=6.10,<7"]
+dependencies = [
+    "pydantic>=2.10,<3",
+    "typer>=0.15,<1",
+    "numpy>=2,<3",
+    "scikit-learn>=1.6,<2",
+    "pandas>=2.2,<3",
+    "PyYAML>=6,<7",
+    "pypdf>=6.10,<7",
+    "pypdfium2>=4.30,<6",
+]
 
 [project.urls]
 Repository = "https://github.com/ThisIsHwang/Open-ScientistTwo"
@@ -24,6 +33,7 @@ preparation = ["tokenizers==0.20.3", "Pillow>=11,<13"]
 
 [project.entry-points."scientisttwo.native_development"]
 testbed = "scientisttwo.testbed.adapter:PreparedDevelopment"
+paper_program = "scientisttwo.paper_url.program:ProgramDevelopment"
 cifar_recipe = "scientisttwo.studies.cifar_adapter:CifarRecipeDevelopment"
 
 [dependency-groups]

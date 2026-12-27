@@ -123,6 +123,10 @@ def verify_package(args):
                if entry.group == "scientisttwo.native_development"}
     require(entries.get("testbed") == "scientisttwo.testbed.adapter:PreparedDevelopment",
             "Installed native adapter entry point is missing")
+    require(entries.get("paper_program") == "scientisttwo.paper_url.program:ProgramDevelopment",
+            "Installed paper program adapter is missing")
+    from scientisttwo.paper_url.appendix import catalog
+    require(len(catalog()[0]) == 107, "Installed Appendix A.1 paper catalog is incomplete")
     with tempfile.TemporaryDirectory(prefix="scientisttwo-wheel-check-") as temporary:
         check = subprocess.run(
             [sys.executable, "-I", "-m", "scientisttwo.cli", "--help"],

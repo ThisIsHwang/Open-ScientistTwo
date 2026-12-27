@@ -1,6 +1,7 @@
 """Bounded text extraction child. Never open links, attachments or PDF actions."""
 
 import json
+from pathlib import Path
 import resource
 import sys
 
@@ -16,8 +17,22 @@ def main():
         raise ValueError("Encrypted or oversized paper")
     pages, links = [], []
     size = 0
-    for page in reader.pages:
-        text = page.extract_text() or ""
+    # Vector-heavy conference plots can exhaust the Python content-stream parser.
+    # Keep URI annotation handling and the page/text bounds on both paths.
+    fast = None
+    if Path(sys.argv[1]).stat().st_size > 16 * 1024**2:
+        import pypdfium2
+
+        fast = pypdfium2.PdfDocument(sys.argv[1])
+        if len(fast) != len(reader.pages):
+            raise ValueError("PDF page trees disagree")
+    for i, page in enumerate(reader.pages):
+        if fast is None:
+            text = page.extract_text() or ""
+        else:
+            item = fast[i]
+            text = item.get_textpage().get_text_bounded()
+            item.close()
         size += len(text)
         if size > 800_000:
             raise ValueError("Oversized paper text")

@@ -1,31 +1,37 @@
-"""Public source discovery. Only bounded, declarative projections may reach scoring."""
+"""Public source discovery, bounded tabular projection and opaque offline assets."""
 
 import csv
 import gzip
 import io
 import json
 import re
+import shutil
+import time
 import tarfile
 import zipfile
 import zlib
-from http.client import HTTPException
+from http.client import HTTPException, HTTPSConnection
 from typing import Literal
 from urllib.parse import urlsplit, urljoin
 
 from pydantic import Field
 
+from ..benchmarks.files import file_hash
 from ..live import public_data
 from ..live.download_sets import _records
 from ..models import Record
 from ..store import digest
+from .appendix import publication
 from .source import Landing, links_in, normalize, safe_url
 
 
 class Request(Record):
     url: str = Field(max_length=2048)
     kind: Literal[
+        "asset",
         "documentation",
         "github_tree",
+        "huggingface_tree",
         "zip_index",
         "tar_index",
         "csv",
@@ -44,11 +50,13 @@ class Request(Record):
 class Downloads:
     """One bounded transport for paper, reference documents and data."""
 
-    def __init__(self, remaining):
+    def __init__(self, remaining, *, asset_mb=256):
         self.remaining = remaining
         self.requests = 0
         self.bytes = 0
         self.cache = {}
+        self.asset_requests = 0
+        self.asset_bytes = asset_mb * 1024**2
 
     def __call__(self, url):
         url = safe_url(url)
@@ -58,7 +66,18 @@ class Downloads:
             raise ValueError("Public download budget exhausted")
         self.requests += 1
         try:
-            data = public_data.download(url, seconds=self.remaining())
+            if publication(url):
+                # Some official proceedings hosts take over 20s to begin a large PDF.
+                with io.BytesIO() as output:
+                    self._stream(
+                        url,
+                        time.monotonic() + min(self.remaining(), 240),
+                        output,
+                        limit=min(128 * 1024**2, 256 * 1024**2 - self.bytes),
+                    )
+                    data = output.getvalue()
+            else:
+                data = public_data.download(url, seconds=self.remaining())
         except (OSError, HTTPException, ValueError) as error:
             raise ValueError(
                 "Public HTTPS resource unavailable or outside download policy"
@@ -68,6 +87,85 @@ class Downloads:
             raise ValueError("Public byte limit exceeded")
         self.cache[url] = data
         return data
+
+    def asset(self, url, path):
+        """Stream raw data directly to a private file. Never expose redirected URLs."""
+        if self.asset_requests >= 128 or self.asset_bytes < 1:
+            raise ValueError("Source asset budget exhausted")
+        self.asset_requests += 1
+        deadline = time.monotonic() + self.remaining()
+        stream = path.open("xb")
+        try:
+            with stream as output:
+                self._stream(safe_url(url), deadline, output)
+            path.chmod(0o644)
+        except (OSError, HTTPException, ValueError) as error:
+            path.unlink(missing_ok=True)
+            raise ValueError(
+                "Public asset unavailable, incomplete or larger than the disk or asset budget"
+            ) from error
+
+    def _stream(self, url, deadline, output, *, limit=None):
+        def read_timeout():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("Download deadline reached")
+            return min(120, left)
+
+        for _ in range(public_data.MAX_REDIRECTS + 1):
+            parsed = public_data.endpoint(url)
+            conn = HTTPSConnection(parsed.hostname, timeout=public_data.remaining(deadline))
+            try:
+                sock = conn.sock = public_data.connect(parsed.hostname, deadline)
+                sock.settimeout(read_timeout())
+                target = (parsed.path or "/") + (("?" + parsed.query) if parsed.query else "")
+                conn.request(
+                    "GET",
+                    target,
+                    headers={
+                        "Accept-Encoding": "identity",
+                        "User-Agent": "ScientistTwo-datasets/1",
+                    },
+                )
+                with conn.getresponse() as response:
+                    if response.status in {301, 302, 303, 307, 308} and response.getheader(
+                        "Location"
+                    ):
+                        url = urljoin(url, response.getheader("Location"))
+                        continue
+                    available = (
+                        limit
+                        if limit is not None
+                        else min(
+                            self.asset_bytes, shutil.disk_usage(output.name).free - 256 * 1024**2
+                        )
+                    )
+                    if (
+                        response.status != 200
+                        or response.getheader("Content-Encoding", "identity") != "identity"
+                        or available <= 0
+                        or (response.length or 0) > available
+                    ):
+                        raise ValueError("Unsupported asset response")
+                    while True:
+                        timeout = read_timeout()
+                        if sock.fileno() >= 0:
+                            sock.settimeout(timeout)
+                        chunk = response.read1(min(1 << 20, available + 1))
+                        if not chunk:
+                            break
+                        if limit is None:
+                            self.asset_bytes -= len(chunk)
+                        available -= len(chunk)
+                        if available < 0:
+                            raise ValueError("Oversized asset")
+                        output.write(chunk)
+                    if response.length or not output.tell():
+                        raise ValueError("Missing asset bytes")
+                    return
+            finally:
+                conn.close()
+        raise ValueError("Too many asset redirects")
 
 
 def _unpack(data, req):
@@ -143,7 +241,9 @@ def rows(data, req):
 
 
 class Inventory:
-    def __init__(self, paper, fetch):
+    def __init__(self, paper, fetch, asset_dir=None):
+        self.asset_dir = asset_dir
+        self.assets = {}
         self.fetch = fetch
         self.urls = set(paper["links"])
         self.catalog = {}
@@ -177,6 +277,19 @@ class Inventory:
                 + parsed.path.rstrip("/")
                 + "/git/trees/HEAD?recursive=1"
             )
+        if req.kind == "huggingface_tree":
+            match = re.fullmatch(r"/(datasets/)?([\w.-]+/[\w.-]+)/?", parsed.path)
+            if (
+                host != "huggingface.co"
+                or not match
+                or parsed.query
+                or any(part in {".", ".."} for part in parsed.path.split("/"))
+            ):
+                raise ValueError("Use a Hugging Face model or dataset repository root")
+            section = "datasets" if match[1] else "models"
+            return f"https://huggingface.co/api/{section}/{match[2]}"
+        if host == "huggingface.co" and "/blob/" in parsed.path:
+            return parsed._replace(path=parsed.path.replace("/blob/", "/resolve/", 1)).geturl()
         if host == "github.com" and "/blob/" in parsed.path:
             return "https://raw.githubusercontent.com" + parsed.path.replace("/blob/", "/", 1)
         return url
@@ -184,6 +297,21 @@ class Inventory:
     def inspect(self, req):
         url = self.location(req)
         key = "s" + str(len(self.catalog) + 1)
+        if req.kind == "asset":
+            if self.asset_dir is None or req.member or req.header or req.json_key:
+                raise ValueError("An asset must be a complete file")
+            if any(self.catalog[item]["url"] == url for item in self.assets):
+                raise ValueError("Already downloaded this asset. Reuse its s-number")
+            path = self.asset_dir / key
+            self.fetch.asset(url, path)
+            self.catalog[key] = {
+                "request": req.model_dump(),
+                "url": url,
+                "sha256": file_hash(path),
+                "bytes": path.stat().st_size,
+            }
+            self.assets[key] = path
+            return
         raw = self.fetch(url)
         entry = {"request": req.model_dump(), "url": url, "sha256": digest(raw)}
         try:
@@ -219,6 +347,18 @@ class Inventory:
                     entry["text"] = normalize(text)[:12000]
                     entry["links"] = links_in(text, more)[:60]
                     self.urls.update(entry["links"])
+                elif req.kind == "huggingface_tree":
+                    listing = json.loads(data)
+                    if (
+                        listing.get("private") is not False
+                        or listing.get("gated")
+                        or listing.get("disabled")
+                        or not re.fullmatch(r"[0-9a-f]{40}", listing["sha"])
+                    ):
+                        raise ValueError("Expected a public revision")
+                    entry["commit"] = listing["sha"]
+                    entry["paths"] = [item["rfilename"] for item in listing["siblings"][:1500]]
+                    entry["resolve"] = req.url.rstrip("/") + "/resolve/" + entry["commit"] + "/"
                 elif req.kind == "github_tree":
                     listing = json.loads(data)
                     entry["commit"] = listing["sha"]

@@ -16,13 +16,17 @@ start a new study with a public paper URL.
 uv run --frozen scientisttwo from-url "$PAPER_URL"
 ```
 
-The controller reads the PDF, locates the experiment and public data,
-checks the original splits and reported score, freezes a study and runs the
-paper workflow. Automatic preparation supports [supervised row-based
-benchmarks](docs/from-url.md#supported-inputs-and-limits), including text.
-Unsupported or unverifiable tasks stop with a reason. Use `--inspect-only`
-to read a paper without model calls or `--prepare-only` for budgeted setup
-without starting experiments.
+The controller reads the original publication, locates the data and reported
+comparison, prepares the evaluation and runs the paper workflow. It supports
+tabular scoring and [paper-specific experiments](docs/from-url.md#supported-inputs-and-limits)
+such as optimization, sequence generation and simulation. Unavailable data,
+inadequate hardware or unverifiable measurements can block a study.
+
+[Browse all 107 source papers](docs/appendix-papers.md) or list their URLs
+with `scientisttwo url-papers`. Add `--inspect-only` to check one URL
+without model calls or `--prepare-only` for budgeted setup. The
+[optional report batch](docs/from-url.md#run-the-appendix) has a separate
+budget for each paper.
 
 ## Revise an existing manuscript
 

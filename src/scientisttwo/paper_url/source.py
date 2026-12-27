@@ -12,6 +12,7 @@ from urllib.parse import urljoin, urlsplit, urldefrag
 
 from ..live import public_data
 from ..store import digest
+from .appendix import identify, publication
 
 
 def normalize(text):
@@ -30,6 +31,8 @@ def safe_url(url):
 
 def paper_link(url):
     url = safe_url(url)
+    if original := publication(url):
+        return original["pdf"]
     parts = urlsplit(url)
     if parts.hostname in {"doi.org", "dx.doi.org"}:
         arxiv = re.fullmatch(r"/10\.48550/arxiv\.(.+)", parts.path, re.I)
@@ -148,7 +151,9 @@ def read_paper(root, url, fetch):
     text = "\n".join(pages)
     if len(text.strip()) < 300:
         raise ValueError("Insufficient extractable full text. Scanned documents require OCR.")
+    original = identify(url, pages)
     return {
+        **({"appendix": original} if original else {}),
         "url": safe_url(url),
         "pdf_url": source,
         "sha256": digest(data),

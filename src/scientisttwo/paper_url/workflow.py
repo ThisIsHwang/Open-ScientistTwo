@@ -22,10 +22,11 @@ from ..providers.config import ModelProvider
 from ..research.literature import search_readiness
 from ..research.policy import LOCAL_PAPER_MAX_TOKENS
 from ..store import IntegrityError, Store, canonical
+from .appendix import catalog
 from .planning import Preparation, save
 from .protocol import freeze
 from .resources import Downloads
-from .source import read_paper, safe_url
+from .source import paper_link, read_paper, safe_url
 
 
 class Profile(Record):
@@ -42,6 +43,7 @@ class Profile(Record):
     token_stop_threshold: int = Field(gt=0, le=LOCAL_PAPER_MAX_TOKENS)
     resources: NativeResources = Field(default_factory=NativeResources)
     libraries: list[str]
+    asset_mb: int = Field(default=256, ge=1)
 
 
 def profile_path():
@@ -118,9 +120,11 @@ def probe_workers(execution, compiler):
         probe(
             execution,
             (
-                "import json,importlib.util,numpy,pandas,scipy,sklearn; "
+                "import json,importlib.util; "
                 "print(json.dumps([m for m in ('numpy','pandas','scipy','sklearn','torch','transformers',"
-                "'xgboost','catboost','lightgbm','tensorflow','fasttext','datasets','tokenizers') "
+                "'xgboost','catboost','lightgbm','tensorflow','fasttext','datasets','tokenizers','torchvision',"
+                "'torchaudio','jax','gymnasium','mujoco','networkx','cvxpy','ot','faiss','PIL','cv2','pyarrow',"
+                "'torch_geometric','timm','safetensors','diffusers','triton','accelerate','soundfile','h5py') "
                 "if importlib.util.find_spec(m)]))"
             ),
             "experiment worker",
@@ -212,9 +216,11 @@ def launch(study, run):
     return state["outcome"]
 
 
-def start(url, output, *, inspect_only, prepare_only):
+def start(url, output, *, inspect_only, prepare_only, batch_profile=None):
     url = safe_url(url)
     profile = None if inspect_only else load_profile()
+    if batch_profile is not None and profile != batch_profile:
+        raise ValueError("URL settings changed during the batch. Stopping before another study.")
     if profile:
         preflight(profile)
     root = (output or Path("runs") / ("paper-" + uuid4().hex[:12])).absolute()
@@ -229,10 +235,19 @@ def start(url, output, *, inspect_only, prepare_only):
     try:
         save(root / "status.json", status)
         prep = Preparation(root, profile) if profile else None
-        fetch = Downloads(prep.remaining if prep else lambda: 90)
+        fetch = Downloads(
+            prep.remaining if prep else lambda: 240, asset_mb=profile.asset_mb if profile else 256
+        )
         paper = read_paper(root, url, fetch)
         save(root / "paper.json", paper)
         status.update(paper_url=url, pdf_sha256=paper["sha256"], pages=len(paper["pages"]))
+        if original := paper.get("appendix"):
+            status.update(
+                benchmark_id=original["benchmark_id"],
+                family=original["family"],
+                title=original["title"],
+                catalog_pdf_match=paper["sha256"] == original["pdf_sha256"],
+            )
         if inspect_only:
             status.update(status="inspected", model_calls=0)
         else:
@@ -243,6 +258,7 @@ def start(url, output, *, inspect_only, prepare_only):
             study = make_study(root, prep)
             status.update(
                 status="checking",
+                adapter=dev.adapter,
                 manifest=str(study),
                 preparation_calls=len(prep.receipts),
                 preparation_tokens=prep.tokens,
@@ -275,3 +291,68 @@ def start(url, output, *, inspect_only, prepare_only):
     finally:
         save(root / "status.json", status)
     live.emit(status)
+    return status
+
+
+def start_appendix(url, output, *, inspect_only, prepare_only):
+    """Opt-in fan-out. A failed paper never becomes a successful benchmark observation."""
+    if paper_link(url) not in {
+        "https://arxiv.org/pdf/2609.19644v1",
+        "https://arxiv.org/pdf/2609.19644",
+    }:
+        raise ValueError("--appendix requires the ScientistTwo v1 report URL")
+    papers, _ = catalog()
+    root = (output or Path("runs") / ("appendix-" + uuid4().hex[:12])).absolute()
+    if root.exists() or root.is_symlink():
+        raise ValueError("Use a fresh directory for the Appendix A.1 batch")
+    mode = "inspect" if inspect_only else "prepare" if prepare_only else "run"
+    batch = {
+        "report": "https://arxiv.org/abs/2609.19644v1",
+        "directory": str(root),
+        "mode": mode,
+        "papers": len(papers),
+        "results": {},
+        "finished": False,
+    }
+    profile = None
+    if not inspect_only:
+        profile = load_profile()
+        preflight(profile)
+        batch["per_paper"] = profile.model_dump()
+        typer.echo(
+            f"Each of {len(papers)} papers has a separate budget. Up to "
+            f"{profile.max_calls * len(papers)} model calls in total.",
+            err=True,
+        )
+    root.mkdir(mode=0o700, parents=True)
+    summary = root / "appendix.json"
+    save(summary, batch)
+    blocked = []
+    for paper in papers:
+        key = paper["benchmark_id"]
+        directory = root / key
+        try:
+            result = start(
+                paper["abstract"],
+                directory,
+                inspect_only=inspect_only,
+                prepare_only=prepare_only,
+                batch_profile=profile,
+            )
+        except (ValueError, typer.Exit):
+            # A shared preflight failure (credentials, worker, etc.) stops the batch.
+            # Preserve per-study errors and continue past unavailable experiments.
+            status = directory / "status.json"
+            if not status.is_file():
+                raise
+            result = json.loads(status.read_bytes())
+            if result.get("status") not in {"blocked", "stopped"}:
+                raise
+            blocked.append(key)
+        batch["results"][key] = result
+        save(summary, batch)
+    batch.update(finished=True, blocked=blocked)
+    save(summary, batch)
+    live.emit({"summary": str(summary), "attempted": len(batch["results"]), "blocked": blocked})
+    if blocked:
+        raise typer.Exit(code=1)
