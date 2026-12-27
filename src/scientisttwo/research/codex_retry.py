@@ -558,6 +558,11 @@ def _wire_binding(request, wire, *, before_dispatch=False):
     identity = digest(canonical({"version": STRUCTURED_CODEC_VERSION,
                                  "domain_schema": request["schema"], "wire_schema": wire["schema"]}))
     inputs = strict_json_loads(wire["prompt"])["inputs"]
+    if request["role"] == "paperorchestra_model" and inputs.get("media"):
+        images = [(m["mime_type"], m["sha256"]) for m in inputs["media"]
+                  if m["mime_type"] in ("image/png", "image/jpeg")]
+        _require(images == [(m["mime_type"], m["sha256"]) for m in wire["media"]],
+                 "paper image attachment changed")
     contract = inputs.pop(STRUCTURED_WIRE_CONTRACT_KEY)
     _require(wire["role"] == request["role"] and contract["version"] == STRUCTURED_CODEC_VERSION
              and contract["codec_identity"] == identity and canonical(inputs) == canonical(request["inputs"]),
@@ -639,6 +644,9 @@ def physical_attempts(store, key):
 
 
 def _check_rows(store, request, rows, *, output_ref=None):
+    if store.get("mixed_writer_codex_media_v1"):
+        from ..integrations.paperorchestra.mixed import cli_rows
+        rows = cli_rows(store, request, rows)
     previous = None
     for row in rows:
         operation = row["key"]
@@ -711,7 +719,7 @@ def reconcile(store, policy, *, completed):
                  getattr(policy, "orchestra_model", None), "wrong mixed writer model")
         api = verified_operations(store, completed=completed)
         operations -= api
-        logical -= {op.removeprefix("model/").rsplit("/", 1)[0] for op in api}
+        logical = {op.removeprefix("model/").rsplit("/", 1)[0] for op in operations}
     for key in logical:
         base, number = split_key(key)
         if number:
@@ -729,7 +737,8 @@ def reconcile(store, policy, *, completed):
             _require(call, "unresolved model invocation")
         for row in rows:
             op = row["key"]
-            expected[_identifier(policy, op)] = op
+            if op in operations:
+                expected[_identifier(policy, op)] = op
     links = {row[0].removeprefix("paper-dispatch/") for row in store.db.execute(
         "SELECT key FROM calls WHERE key LIKE 'paper-dispatch/%'")}
     _require(links == set(expected.values()) == operations, "dispatch inventory changed")

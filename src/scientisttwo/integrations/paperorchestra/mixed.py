@@ -236,8 +236,74 @@ def _retryable(store, row, wire, recovery):
     return _retry_event(detail, recovery, int(row['key'].rsplit('/', 1)[-1]))
 
 
-def _history(store, key, request, wire, recovery):
+MEDIA_ROUTE = "mixed_writer_codex_media_v1"
+
+
+def _has_images(request):
+    return any(m["mime_type"] in {"image/png", "image/jpeg"} for m in request["inputs"].get("media", []))
+
+
+def _media_record(store, key, count):
+    """Only a settled, classified access failure can precede the handoff."""
+    request = store.json(store.get("request/" + key))
+    policy = WriterPolicy(**store.json(store.get(POLICY)))
+    if (type(count) is not int or not 1 <= count <= _recovery(store)["retries"]
+            or not _has_images(request) or store.cached(PREFIX + key, request)):
+        raise IntegrityError("Invalid media handoff scope")
+    wire = digest(canonical(build_body(store, policy, request)))
+    rows, _ = _history(store, key, request, wire, _recovery(store), length=count)
+    if len(rows) != count or any(row["status"] != "failed" for row in rows):
+        raise IntegrityError("Expected settled failed image requests")
+    failure = store.json(rows[-1]["result_ref"])
+    detail = failure.get("diagnostic", {})
+    if (detail.get("kind") != "error" or detail.get("status") != 200 or detail.get("category") != "auth"
+            or detail.get("code") not in (None, "other", "permission_denied") or detail.get("usage") is not None):
+        raise IntegrityError("Expected a terminal, unmetered media permission error")
+    return dict(key=key, count=count, policy=store.get(POLICY), recovery=store.get(RECOVERY),
+                continuation=store.get(CONTINUATION), wire=wire,
+                attempts=digest(canonical([dict(r) for r in rows])))
+
+
+def authorize_codex_media(store, operation):
+    """Opt in under lock to the existing signed-in, same-model CLI for visual requests."""
+    if (store.get("live_frozen") or store.get("live_final") or not operation.startswith("model/")):
+        raise IntegrityError("Expected an active mixed campaign")
+    key = operation[6:].rsplit("/", 1)[0]
     rows = _attempts(store, key)
+    if (not rows or rows[-1]["key"] != operation or store.get(MEDIA_ROUTE)
+            or store.cached("live-agent/" + key, store.json(store.get("request/" + key)))):
+        raise IntegrityError("Expected the last failed attempt at the media boundary")
+    _inventory(store)
+    ref = store.put_json(_media_record(store, key, len(rows)), "mixed-media-route")
+    store.set(MEDIA_ROUTE, ref)
+    return ref
+
+
+def _media_policy(store):
+    if not (ref := store.get(MEDIA_ROUTE)):
+        return {}
+    record = store.json(ref)
+    if record != _media_record(store, record["key"], record["count"]):
+        raise IntegrityError("Changed media handoff")
+    return record
+
+
+def cli_rows(store, request, rows):
+    """Strip only an independently authenticated prefix before CLI receipt checks."""
+    if not rows or not store.get(MEDIA_ROUTE):
+        return rows
+    key = rows[0]["key"][6:].rsplit("/", 1)[0]
+    if store.json(store.get(MEDIA_ROUTE))["key"] != key:
+        return rows
+    route = _media_policy(store)
+    if (rows[0]["request_hash"] != digest(canonical(request))
+            or digest(canonical([dict(r) for r in rows[:route["count"]]])) != route["attempts"]):
+        raise IntegrityError("Different media request or failure history")
+    return rows[route["count"]:]
+
+
+def _history(store, key, request, wire, recovery, *, length=None):
+    rows = _attempts(store, key)[:length]
     if len(rows) > 1 + recovery["retries"]:
         raise IntegrityError("Writer retry count exceeded")
     retry = True
@@ -265,14 +331,23 @@ def _inventory(store, *, completed=False):
             keys.add(row["key"][6:].rsplit("/", 1)[0])
     if recovery["legacy"]:
         keys.add(recovery["legacy"]["operation"][6:-2])
+    route = _media_policy(store)
     operations, ids = set(), set()
     for key in keys:
         request = store.json(store.get("request/" + key))
         wire = digest(canonical(build_body(store, policy, request)))
-        rows, _ = _history(store, key, request, wire, recovery)
+        switched = key == route.get("key")
+        rows, _ = _history(store, key, request, wire, recovery, length=route["count"] if switched else None)
         if not rows:
             raise IntegrityError("Missing writer reservation")
-        if rows[-1]["status"] == "success":
+        if switched:
+            from ...research.codex_retry import _attempt_rows, _check_rows
+            all_rows = _attempt_rows(store, key)
+            call = store.db.execute("SELECT output_ref FROM calls WHERE key=?", ("live-agent/" + key,)).fetchone()
+            _check_rows(store, request, all_rows, output_ref=call["output_ref"] if call else None)
+            if completed and not call:
+                raise IntegrityError("Unresolved media handoff")
+        elif rows[-1]["status"] == "success":
             _verify(store, policy, key, request, rows[-1])
             identity = store.cached(PREFIX + key, request)["response"]["id"]
             if identity in ids:
@@ -324,6 +399,14 @@ class MixedWriter:
         store, budget = controller.store, controller.budget
         policy = self.policy
         recovery = _recovery(store)
+        if (store.get(MEDIA_ROUTE) and _has_images(request)
+                and not store.cached(PREFIX + key, request)):
+            _media_policy(store)
+            if (not routes(request["role"], request["inputs"]) or request["model"] != policy.model
+                    or controller.backend.model_for_request(request["role"], request["inputs"]) != policy.model
+                    or controller.backend.effort_for_request(request["role"], request["inputs"]) != "max"):
+                raise IntegrityError("Dedicated media model or effort changed")
+            return controller.paper_attempts.invoke(controller, key, request, schema)
         body = build_body(store, policy, request)
         wire = digest(canonical(body))
         rows, retry = _history(store, key, request, wire, recovery)

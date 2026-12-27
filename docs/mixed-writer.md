@@ -126,3 +126,21 @@ and call `mixed.restore_diagrams(store, archived_ledger)` after archiving
 that ledger in a sibling folder of `model-ledger` under the child root.
 The helper reloads the PNGs by the original completion hashes. It neither
 renders new diagrams nor copies old dispatch claims to the new service.
+
+## Same-model image requests on an authorized Codex session
+
+After a terminal media permission error, an operator with a separately
+authorized signed-in Codex session can call
+`mixed.authorize_codex_media(store, failed_operation)` under the campaign
+lock. No API permissions change. This is a separate opt-in from transport
+retries. It requires a dedicated model, a verified failed image request
+without reported usage and room left in the shared attempt count. It
+cannot apply to a rate, quota, moderation, pending or text-only failure.
+
+The original API attempts keep their numbers and usage. The next physical
+attempt for that slot uses the ordinary direct Codex ledger. The controller
+checks the same request, model, max effort, structured schema and ordered
+image digests. Subsequent new image-bearing writer requests use this route
+automatically. Successful API calls remain on their original receipts.
+Text requests continue through Responses. Account and usage limits for
+each service remain in force.

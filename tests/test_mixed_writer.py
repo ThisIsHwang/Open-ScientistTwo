@@ -287,3 +287,54 @@ def test_only_dedicated_relay_supports_explicit_open_tokens():
         RuntimeConfig(max_tokens=None)
     campaign = NS(max_calls=30, token_stop_threshold=None, campaign_seconds=500)
     assert RuntimeConfig(max_tokens=None, campaign=campaign, timeout_seconds=100).max_tokens is None
+
+
+def test_opt_in_same_model_media_handoff_replays_both_receipts(tmp_path, monkeypatch):
+    import sys
+    from test_gpt_diagram import png
+    from test_local_codex_retries import MockCLI
+    from test_native_live_execution import paper_config
+    from scientisttwo.integrations.paperorchestra.controller_writer import _image_attachments
+    from scientisttwo.research import live_pilot
+    from scientisttwo.research.controller import ResearchController
+    config = paper_config(tmp_path)
+    config.workflow.paperorchestra_codex_model = config.model
+    config = type(config).model_validate({**config.model_dump(), "token_stop_threshold": None})
+    cli = MockCLI()
+    cli.failures = 0
+    cli.output = {"output": "full"}
+    store = Store(tmp_path / "campaign")
+    runner = NS(budget=Budget(store, config))
+    raw = png()
+    path = tmp_path / "test.png"
+    path.write_bytes(raw)
+    image = {"mime_type": "image/png", "artifact_ref": store.put(raw), "sha256": digest(raw)}
+    policy = mixed.WriterPolicy(config.model, 4, None, time.time()+400)
+    writer = mixed.MixedWriter(policy, lambda: "unused")
+    def one_role(self):
+        self.store.set("live_spec_ref", self.store.put_json(self.config))
+        mixed.enable_recovery(store, retries=3, unknown_reserve=65536)
+        with _image_attachments(self.backend, [dict(image, path=path)]):
+            return self.ask("a", "paperorchestra_model", {"upstream_role": "figure_critic", "media": [image]},
+                            PaperOrchestraResponse)
+    monkeypatch.setattr(ResearchController, "run", one_role)
+    calls = []
+    def rejected(*args):
+        calls.append(True)
+        event = {"type": "error", "code": "unrecognized", "message": "permission denied"}
+        completed_event(io.BytesIO(b"data: " + canonical(event) + b"\n"), time.monotonic()+2)
+    monkeypatch.setattr(mixed.responses_stream, "send", rejected)
+    def run():
+        return live_pilot.run_prepared_live(store, config, NS(context=dict), runner, allow_live=True,
+                    executable=sys.executable, process_executor=cli, mixed_writer=writer)
+    try:
+        with pytest.raises(BackendError):
+            run()
+        assert not cli.calls
+        mixed.authorize_codex_media(store, "model/a/0")
+        assert run().output == run().output == "full"
+        assert len(cli.calls) == len(calls) == 1
+        assert mixed.verified_operations(store, completed=True) == {"model/a/0"}
+        live_pilot.paper_dispatches(store, config, completed=True)
+    finally:
+        store.close()
