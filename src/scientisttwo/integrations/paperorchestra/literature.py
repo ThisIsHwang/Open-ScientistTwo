@@ -462,7 +462,8 @@ def _parallel_discovery(controller, tasks, cutoff, render, runtime, idea):
         if response.done():
             if len(runtime.calls) + upcoming + 1 > runtime.config.max_model_calls:
                 raise _Abort("PaperOrchestra model-call budget exhausted")
-            if runtime.observed_tokens + response.result().observed_tokens >= runtime.config.max_tokens:
+            if (runtime.config.max_tokens is not None
+                    and runtime.observed_tokens + response.result().observed_tokens >= runtime.config.max_tokens):
                 raise _Abort("PaperOrchestra observed-token budget exhausted")
 
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="paperorchestra-literature") as pool:

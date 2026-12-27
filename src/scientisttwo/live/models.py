@@ -300,10 +300,12 @@ class LiveSpec(Record):
                 raise ValueError("A frozen paper problem and reported SOTA are required")
             expected = profile_updates(PAPER_PROFILE, problem=problem)
             workflow = expected.pop("workflow")
+            explicit_open = ("token_stop_threshold" in self.model_fields_set and self.workflow.version == 2
+                             and self.workflow.paperorchestra_codex_model is not None)
             if (self.provider.kind != "codex" or self.mode != "research" or self.model_retries
-                    or self.token_stop_threshold is None):
+                    or (self.token_stop_threshold is None and not explicit_open)):
                 raise ValueError("ScientistTwo requires budgeted Codex max research with model_retries=0")
-            if self.token_stop_threshold > LOCAL_PAPER_MAX_TOKENS:
+            if self.token_stop_threshold is not None and self.token_stop_threshold > LOCAL_PAPER_MAX_TOKENS:
                 raise ValueError(f"Local ScientistTwo token_stop_threshold cannot exceed {LOCAL_PAPER_MAX_TOKENS}")
             if (any(getattr(self, k) != v for k, v in expected.items())
                     or any(getattr(self.workflow, k) != getattr(workflow, k)

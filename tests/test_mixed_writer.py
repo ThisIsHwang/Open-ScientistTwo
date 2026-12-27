@@ -214,3 +214,76 @@ def test_failure_metadata_excludes_free_text():
     assert mixed.responses_stream.transient(details)
     assert "PRIVATE" not in str(details)
     assert details["usage"]["output_tokens"] == 10
+
+
+def test_only_authorized_terminal_unknown_permits_one_probe(controller, monkeypatch):
+    store = recovering(controller, monkeypatch, limit=20)
+    attempts = []
+    def fail(body, *_):
+        attempts.append(digest(canonical(body)))
+        raise mixed.responses_stream.StreamFailure("error", status=200)
+    monkeypatch.setattr(mixed.responses_stream, "send", fail)
+    with pytest.raises(BackendError):
+        ask(controller, "a", req())
+    with pytest.raises(AmbiguousCall):
+        ask(controller, "a", req())
+    ref = mixed.authorize_continuation(store, open_tokens=True, retry_uncoded=True)
+    with pytest.raises(BackendError):
+        ask(controller, "a", req())
+    assert mixed.authorize_continuation(store, open_tokens=True, retry_uncoded=True) == ref
+    with pytest.raises(AmbiguousCall):
+        ask(controller, "a", req())
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    with pytest.raises(IntegrityError):
+        mixed.authorize_continuation(store, open_tokens=True)
+    store.db.execute("UPDATE live_operations SET seconds=9 WHERE key='model/a/0'")
+    with pytest.raises(IntegrityError):
+        mixed.verified_operations(store)
+
+
+def test_open_tokens_preserves_usage_and_call_limit(controller, monkeypatch):
+    store = recovering(controller, monkeypatch, limit=None, calls=2)
+    mixed.authorize_continuation(store, retry_uncoded=True)
+    events = iter([{"type": "error", "message": "Internal server error in PRIVATE"}, None])
+    def send(*_):
+        event = next(events)
+        if event:
+            completed_event(io.BytesIO(b"data: " + canonical(event) + b"\n"), time.monotonic()+1)
+        return answer()
+    monkeypatch.setattr(mixed.responses_stream, "send", send)
+    ask(controller, "a", req())
+    assert mixed._inventory(store, completed=True)[1] == 65536 + 17
+    with pytest.raises(LiveBudgetExhausted):
+        ask(controller, "b", req())
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "error", "message": "PRIVATE billing problem"},
+    {"type": "error", "error": {"code": "invalid_image", "message": "PRIVATE"}},
+    {"type": "error", "code": "PRIVATE"},
+    {"type": "error", "error": {"type": "authentication_error"}},
+    {"type": "error", "message": "rate limit exceeded"},
+    {"type": "error", "message": "an unknown error"},
+    {"type": "error", "code": "server_error", "message": "insufficient quota"},
+    {"type": "response.failed", "response": {}},
+])
+def test_opaque_retry_does_not_grant_arbitrary_errors(event):
+    with pytest.raises(mixed.responses_stream.StreamFailure) as caught:
+        completed_event(io.BytesIO(b"data: " + canonical(event) + b"\n"), time.monotonic()+1)
+    detail = caught.value.details
+    assert "PRIVATE" not in str(detail)
+    assert not mixed._retry_event(detail, {"retry_uncoded": True}, 0)
+
+
+def test_only_dedicated_relay_supports_explicit_open_tokens():
+    from scientisttwo.research.live_pilot import DedicatedPaperPolicy, LocalPaperPolicy, relay, writer_models
+    from scientisttwo.integrations.paperorchestra.runtime import RuntimeConfig
+    values = dict(run_id="pilot-a", expires_at=time.time()+100, model="m", allowed_models=writer_models("m"),
+                  source_sha256="a"*64, relay_sha256="b"*64, token_stop_threshold=None)
+    with pytest.raises(relay.RelayError):
+        LocalPaperPolicy(**values)
+    assert DedicatedPaperPolicy(**values, orchestra_model="m").token_stop_threshold is None
+    with pytest.raises(ValueError):
+        RuntimeConfig(max_tokens=None)
+    campaign = NS(max_calls=30, token_stop_threshold=None, campaign_seconds=500)
+    assert RuntimeConfig(max_tokens=None, campaign=campaign, timeout_seconds=100).max_tokens is None

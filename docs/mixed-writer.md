@@ -85,3 +85,44 @@ reconstructed streaming body. It does not classify the original failure as
 transient. On subsequent attempts the normal rules apply. A changed input,
 missing receipt or discontinuity fails verification. Use a separately
 verified runtime handoff for source changes and preserve the parent store.
+
+## Continuing without a cumulative token stop
+
+For a new dedicated v2 direct Codex paper run, explicitly supply
+`token_stop_threshold=None` in the LiveSpec and `token_stop=None` in
+WriterPolicy. Omitting a required campaign threshold does not opt in.
+A queue, seed continuation, inherited allowance, standalone writer or
+ordinary API campaign cannot acquire this permission from the writer.
+
+For a stopped campaign, retain the original ledger and writer policy.
+On a separately verified child store freeze the new implementation and
+explicit campaign threshold, retain the original experimental declaration,
+and archive the previous local dispatch ledger. Under the child lock,
+before dispatch, call
+
+```python
+mixed.authorize_continuation(store, open_tokens=True, retry_uncoded=True)
+```
+
+These options are independent and default to false. The approval binds
+the exact settled operation prefix and recovery policy. Earlier receipts
+still use the original writer threshold. Later operations retain usage
+accounting, including unknowns. Call counts, per-response limits, deadlines
+and provider billing still apply. Set a separate spending guard if needed.
+This flag does not establish eligibility for free API use.
+
+With recovery enabled, retry_uncoded permits a single probe for a first
+terminal HTTP 200 SSE error with no usage and no code, including legacy
+receipts where the previous classifier discarded a code. The operator
+accepts possible duplicate usage. Newly observed unrecognized codes are
+marked as other. Unrecognized messages, authentication, quota, invalid
+input and incomplete responses are ineligible. Only bounded diagnostic
+categories survive. No prompt or raw error text is included in diagnostics.
+The probe uses the same request and original parser and consumes a retry.
+It cannot supply a missing review, alter evidence or advance a research round.
+
+If the prior CLI epoch contains generated diagrams, verify the dispatches
+and call `mixed.restore_diagrams(store, archived_ledger)` after archiving
+that ledger in a sibling folder of `model-ledger` under the child root.
+The helper reloads the PNGs by the original completion hashes. It neither
+renders new diagrams nor copies old dispatch claims to the new service.

@@ -558,7 +558,7 @@ def prepare_plots(runtime, materials, writeup, outline):
     # The writer still needs the literature and section calls under this same ceiling.
     if len(runtime.calls) + 2 > runtime.config.max_model_calls:
         raise _Abort("PaperOrchestra model-call budget cannot cover literature and sections")
-    if runtime.observed_tokens >= runtime.config.max_tokens:
+    if runtime.config.max_tokens is not None and runtime.observed_tokens >= runtime.config.max_tokens:
         raise _Abort("PaperOrchestra observed-token budget exhausted")
     runtime.remaining()
     return ref
@@ -623,7 +623,7 @@ def _restore_plots(runtime, materials, writeup, outline, ref):
         if len(runtime.calls) >= runtime.config.max_model_calls:
             raise _Abort("PaperOrchestra model-call budget exhausted")
         runtime.observed_tokens += record["observed_tokens"]
-        if runtime.observed_tokens > runtime.config.max_tokens:
+        if runtime.config.max_tokens is not None and runtime.observed_tokens > runtime.config.max_tokens:
             raise _Abort("PaperOrchestra observed-token budget exhausted")
         runtime.calls.append(record)
         transport.index = index

@@ -61,6 +61,7 @@ class LocalPaperPolicy(LocalPilotPolicy):
 @dataclass(frozen=True, kw_only=True)
 class DedicatedPaperPolicy(LocalPaperPolicy):
     """Bind a dedicated upstream model to the ledger, including when it equals the base."""
+    ALLOW_OPEN_TOKENS = True
     orchestra_model: str
 
     def __post_init__(self):
@@ -195,7 +196,7 @@ def _validated_dispatches(items, policy, *, paper_harness=False, tool_bindings=N
             raise IntegrityError("Concurrent figure dispatches do not reconcile")
         observed = tokens - sum(r["observed_tokens"] or 0 for r in active.values())
         unknown = sorted(set(missing) - active.keys())
-        if observed >= policy.token_stop_threshold:
+        if policy.token_stop_threshold is not None and observed >= policy.token_stop_threshold:
             raise IntegrityError("A model call started after its source epoch token threshold")
         if receipt.get("prior_observed_tokens", observed) != observed:
             raise IntegrityError("Model dispatch prior usage does not reconcile")
@@ -450,8 +451,14 @@ class DirectPilotExecutor:
                           if accounting_store is not None else
                           {"manifest_ref": None, "calls": 0, "tokens": 0, "request_ids": [], "artifact_hashes": {}})
         calls = config.max_calls - self.inherited["calls"]
-        tokens = config.token_stop_threshold - self.inherited["tokens"]
-        if calls <= 0 or tokens <= 0:
+        tokens = config.token_stop_threshold
+        if tokens is None:
+            if (not orchestra_options(config) or self.inherited["manifest_ref"]
+                    or (accounting_store is not None and accounting_store.get("seed_prefix_ref"))):
+                raise IntegrityError("Open tokens require a direct dedicated paper execution without inherited limits")
+        else:
+            tokens -= self.inherited["tokens"]
+        if calls <= 0 or (tokens is not None and tokens <= 0):
             raise relay.RelayError("Inherited dispatches exhausted the unchanged global model budget")
         self.seed_history = None
         if accounting_store is not None and (ref := accounting_store.get("seed_prefix_ref")):
@@ -593,7 +600,7 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
         raise ValueError("Timeout retries are restricted to new direct local ScientistTwo paper runs")
     if config.engine_version != "research-v2":
         raise ValueError("Durable prepared execution requires research-v2")
-    if config.token_stop_threshold is None or config.model_retries != 0:
+    if config.model_retries != 0 or (config.token_stop_threshold is None and not orchestra_options(config)):
         raise ValueError("Live research requires an explicit positive token_stop_threshold and model_retries=0")
     if config.model.startswith(("scripted", "fixture")):
         raise ValueError("Live research requires an explicit non-fixture model identifier")

@@ -31,7 +31,7 @@ def routes(role, inputs):
 class WriterPolicy:
     model: str
     max_calls: int
-    token_stop: int
+    token_stop: int | None
     expires_at: float
     max_output_tokens: int = 65536
     outline_sha256: str | None = None
@@ -39,7 +39,8 @@ class WriterPolicy:
     def __post_init__(self):
         if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", self.model)
                 or any(type(n) is not int or n <= 0 for n in
-                       (self.max_calls, self.token_stop, self.max_output_tokens))
+                       (self.max_calls, self.max_output_tokens))
+                or (self.token_stop is not None and (type(self.token_stop) is not int or self.token_stop <= 0))
                 or self.max_output_tokens > 128000 or not 0 < self.expires_at < float("inf")
                 or (self.outline_sha256 is not None and not re.fullmatch("[0-9a-f]{64}", self.outline_sha256))):
             raise ValueError("Invalid mixed writer policy")
@@ -145,14 +146,59 @@ def enable_recovery(store, *, retries, unknown_reserve, legacy_operation=None):
     store.set(RECOVERY, ref)
 
 
+CONTINUATION = "mixed_writer_continuation_v1"
+
+
+def _checkpoint(store, count):
+    rows = [dict(row) for row in store.db.execute("SELECT * FROM live_operations ORDER BY rowid LIMIT ?", (count,))]
+    if (len(rows) != count or any(row["status"] not in ("success", "failed") or not row["result_ref"]
+                                  for row in rows)):
+        raise IntegrityError("Expected a settled mixed writer checkpoint")
+    return dict(count=count, prefix=digest(canonical(rows)), policy=store.get(POLICY),
+                recovery=store.get(RECOVERY), expires_at=store.json(store.get(POLICY))["expires_at"])
+
+
+def authorize_continuation(store, *, open_tokens=False, retry_uncoded=False):
+    """Operator opt-in under lock. Bind execution changes to the exact settled prefix."""
+    if (type(open_tokens) is not bool or type(retry_uncoded) is not bool or not (open_tokens or retry_uncoded)
+            or not store.get(POLICY) or (retry_uncoded and not store.get(RECOVERY))
+            or store.get("live_final") or store.get("live_frozen")):
+        raise ValueError("Expected an active writer and an explicit continuation policy")
+    _inventory(store)
+    if store.get(CONTINUATION):
+        previous = store.json(store.get(CONTINUATION))
+        if (previous["open_tokens"], previous["retry_uncoded"]) != (open_tokens, retry_uncoded):
+            raise IntegrityError("Cannot replace mixed continuation policy")
+        return store.get(CONTINUATION)
+    count = store.db.execute("SELECT COUNT(*) FROM live_operations").fetchone()[0]
+    record = dict(_checkpoint(store, count), open_tokens=open_tokens, retry_uncoded=retry_uncoded)
+    ref = store.put_json(record, "mixed-writer-continuation")
+    store.set(CONTINUATION, ref)
+    return ref
+
+
+def _continuation(store):
+    ref = store.get(CONTINUATION)
+    if not ref:
+        return {}
+    record = store.json(ref)
+    if (type(record["count"]) is not int or record["count"] < 0
+            or type(record["open_tokens"]) is not bool or type(record["retry_uncoded"]) is not bool
+            or record != dict(_checkpoint(store, record["count"]), open_tokens=record["open_tokens"],
+                              retry_uncoded=record["retry_uncoded"])):
+        raise IntegrityError("Writer continuation prefix or policy changed")
+    return record
+
+
 def _recovery(store):
+    continuation = _continuation(store)
     if not store.get(RECOVERY):
-        return {"retries": 0, "unknown_reserve": 0, "legacy": None}
+        return {"retries": 0, "unknown_reserve": 0, "legacy": None, **continuation}
     recovery = store.json(store.get(RECOVERY))
     if (recovery["policy"] != store.get(POLICY) or not 1 <= recovery["retries"] <= 3
             or recovery["unknown_reserve"] < store.json(store.get(POLICY))["max_output_tokens"]):
         raise IntegrityError("Invalid frozen mixed recovery policy")
-    return recovery
+    return {**recovery, **continuation}
 
 
 def _attempts(store, key):
@@ -160,6 +206,15 @@ def _attempts(store, key):
     return [r for r in store.db.execute(
         "SELECT * FROM live_operations WHERE kind='model' AND substr(key,1,?)=? ORDER BY rowid",
         (len(prefix), prefix)) if "/" not in r["key"][len(prefix):]]
+
+
+def _retry_event(detail, recovery, ordinal):
+    # Only a first, terminal, unmetered SSE error may receive an unclassified probe.
+    # Missing category identifies receipts made before safe event categorization.
+    return responses_stream.transient(detail) or (
+        recovery.get("retry_uncoded", False) and ordinal == 0 and detail["kind"] == "error"
+        and detail["status"] == 200 and detail["usage"] is None and detail["code"] is None
+        and detail.get("category") in (None, "server", "empty"))
 
 
 def _retryable(store, row, wire, recovery):
@@ -178,7 +233,7 @@ def _retryable(store, row, wire, recovery):
     if (failure["wire_sha256"] != wire or failure["operation"] != row["key"]
             or failure["policy"] != store.get(POLICY) or row["tokens"] != tokens):
         raise IntegrityError("Writer failure differs from its original operation")
-    return responses_stream.transient(detail)
+    return _retry_event(detail, recovery, int(row['key'].rsplit('/', 1)[-1]))
 
 
 def _history(store, key, request, wire, recovery):
@@ -227,9 +282,10 @@ def _inventory(store, *, completed=False):
             raise IntegrityError("Unresolved or conflicting mixed writer operation")
         operations.update(row["key"] for row in rows)
     count = total = 0
-    for op, tokens in store.db.execute("SELECT key,tokens FROM live_operations ORDER BY rowid"):
+    for index, (op, tokens) in enumerate(store.db.execute("SELECT key,tokens FROM live_operations ORDER BY rowid")):
         if op in operations:
-            if count >= policy.max_calls or total >= policy.token_stop:
+            released = recovery.get("open_tokens") and index >= recovery["count"]
+            if count >= policy.max_calls or (not released and policy.token_stop is not None and total >= policy.token_stop):
                 raise IntegrityError("Writer budget exceeded")
             total += recovery["unknown_reserve"] if tokens is None else tokens
             count += 1
@@ -282,7 +338,8 @@ class MixedWriter:
         if imported and (request["inputs"]["upstream_role"] != "outline" or self.outline["wire_sha256"] != wire):
             raise IntegrityError("Recovered outline must match the entire first wire request")
         for ordinal in range(len(rows), recovery["retries"] + 1):
-            if (len(operations) >= policy.max_calls or tokens >= policy.token_stop
+            if (len(operations) >= policy.max_calls
+                    or (not recovery.get("open_tokens") and policy.token_stop is not None and tokens >= policy.token_stop)
                     or time.time() >= policy.expires_at):
                 raise LiveBudgetExhausted("Mixed writer allowance exhausted")
             operation = f"model/{key}/{ordinal}"
@@ -314,7 +371,7 @@ class MixedWriter:
                 failure = {"error": "mixed_stream", "operation": operation, "wire_sha256": wire,
                            "policy": store.get(POLICY), "diagnostic": detail}
                 budget.finish(operation, "failed", failure, time.monotonic() - started, known)
-                if imported or ordinal >= recovery["retries"] or not responses_stream.transient(detail):
+                if imported or ordinal >= recovery["retries"] or not _retry_event(detail, recovery, ordinal):
                     raise BackendError("Mixed writer stopped: " + detail["kind"]) from None
                 operations.add(operation)
                 tokens += recovery["unknown_reserve"] if known is None else known
@@ -325,3 +382,37 @@ class MixedWriter:
             if store.cache("live-agent/" + key, request, result) != result.model_dump(mode="json"):
                 raise IntegrityError("Conflicting mixed writer response")
             return parsed
+
+
+def restore_diagrams(store, archived_ledger):
+    """Rehydrate only receipt-bound PNGs from an authenticated local epoch under lock."""
+    current = store.root / "model-ledger"
+    if archived_ledger.parent != store.root or archived_ledger.is_symlink() or current.is_symlink():
+        raise IntegrityError("Expected a local archived model ledger")
+    restored = set()
+    for row in store.db.execute("SELECT key,output_ref FROM calls WHERE key GLOB 'paper-dispatch/*'"):
+        proof = store.json(row["output_ref"])
+        if not proof["cli_success"]:
+            continue
+        key = row["key"][len("paper-dispatch/model/"):].rsplit("/", 1)[0]
+        req = store.json(store.get("request/" + key))
+        if not diagram.enabled(req["role"], req["inputs"]):
+            continue
+        result = store.cached("live-agent/" + key, req)
+        if not result or proof["operation"] != row["key"][len("paper-dispatch/"):]:
+            raise IntegrityError("Missing diagram completion")
+        sha = result["payload"]["output"]
+        raw = diagram.load(archived_ledger, sha)
+        current.mkdir(mode=0o700, exist_ok=True)
+        directory = current / "figures"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if directory.is_symlink():
+            raise IntegrityError("Unexpected figure link")
+        dest = directory / (sha + ".png")
+        if not dest.exists():
+            with dest.open("xb") as stream:
+                stream.write(raw)
+        if diagram.load(current, sha) != raw:
+            raise IntegrityError("Changed restored diagram")
+        restored.add(sha)
+    return restored

@@ -111,7 +111,7 @@ def admit(store, config, summary, code, *, verify, allow_timeout_retries):
             or store.get("live_deadline") != deadline
             or deadline <= time.time() + delay
             or summary["claimed_calls"] >= config.max_calls
-            or summary["known_observed_tokens"] >= config.token_stop_threshold
+            or (config.token_stop_threshold is not None and summary["known_observed_tokens"] >= config.token_stop_threshold)
             or not settled(store, summary=summary, allow_timeout_retries=allow_timeout_retries)):
         return False
     time.sleep(delay)

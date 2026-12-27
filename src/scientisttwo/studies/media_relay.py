@@ -214,6 +214,7 @@ def _stage_request_media(paths, directory):
 
 @dataclass(frozen=True)
 class RelayPolicy:
+    ALLOW_OPEN_TOKENS: ClassVar[bool] = False
     MAX_TOKEN_THRESHOLD: ClassVar[int] = 10_000_000
     run_id: str
     expires_at: float
@@ -222,7 +223,7 @@ class RelayPolicy:
     source_sha256: str
     relay_sha256: str
     max_calls: int = 120
-    token_stop_threshold: int = 1_500_000
+    token_stop_threshold: int | None = 1_500_000
     call_seconds: float = 300.0
 
     def __post_init__(self):
@@ -236,9 +237,9 @@ class RelayPolicy:
                 or not re.fullmatch(r"[a-f0-9]{64}", self.relay_sha256)
                 or not isinstance(self.max_calls, int) or isinstance(self.max_calls, bool)
                 or not 1 <= self.max_calls <= 1000
-                or not isinstance(self.token_stop_threshold, int)
-                or isinstance(self.token_stop_threshold, bool)
-                or not 1 <= self.token_stop_threshold <= self.MAX_TOKEN_THRESHOLD
+                or not ((self.ALLOW_OPEN_TOKENS and self.token_stop_threshold is None)
+                        or (type(self.token_stop_threshold) is int
+                            and 1 <= self.token_stop_threshold <= self.MAX_TOKEN_THRESHOLD))
                 or not _finite(self.call_seconds) or not 0 < self.call_seconds <= 1800):
             raise RelayError("Invalid explicitly bounded live relay policy")
 
@@ -611,7 +612,8 @@ class LocalService:
             tokens += receipt["observed_tokens"]
         if timeouts is not None and set(unknown) != timeouts.unknown.keys():
             raise UnknownDispatch("An earlier timeout receipt changed or disappeared")
-        if len(previous) >= self.policy.max_calls or tokens >= self.policy.token_stop_threshold:
+        if (len(previous) >= self.policy.max_calls or
+                (self.policy.token_stop_threshold is not None and tokens >= self.policy.token_stop_threshold)):
             raise RelayError("Local model-call or observed-token stop threshold reached")
         if time.time() >= min(request["deadline"], self.policy.expires_at):
             return response_envelope(request, _result(124, timed_out=True, stderr="Request deadline expired"))
@@ -877,7 +879,8 @@ class LocalService:
             "relay_sha256": self.policy.relay_sha256,
             "media": [{key: item[key] for key in ("filename", "mime_type", "sha256", "bytes")}
                       for item in request["media"]],
-            "token_stop_threshold_kind": "observed_after_call_not_hard_cap",
+            "token_stop_threshold_kind": ("unlimited" if self.policy.token_stop_threshold is None
+                                          else "observed_after_call_not_hard_cap"),
             "returncode": result["code"], "timed_out": result["timed_out"],
             "status": "completed", "synthetic": self.synthetic, "model": request["model"],
             "reasoning_effort": effort,

@@ -329,3 +329,24 @@ def test_backend_through_local_relay_and_frozen_receipts(tmp_path, origin, case)
             (folder / "dispatch.json").write_text(json.dumps(dispatch))
         with pytest.raises(IntegrityError):
             paper_dispatches(store, config, completed=True)
+
+
+def test_restore_checkpoint_diagram(tmp_path):
+    from scientisttwo.integrations.paperorchestra.mixed import restore_diagrams
+    archive = tmp_path / "archive"
+    (archive / "figures").mkdir(parents=True)
+    sha = digest(png())
+    original = archive / "figures" / (sha + ".png")
+    original.write_bytes(png())
+    with closing(Store(tmp_path)) as store:
+        req = {"role": ROLE, "inputs": INPUTS}
+        store.set("request/diagram", store.put_json(req))
+        op = "model/diagram/0"
+        store.cache("paper-dispatch/" + op, req, {"operation": op, "cli_success": True})
+        store.cache("live-agent/diagram", req, {"payload": {"output": sha}})
+        assert restore_diagrams(store, archive) == {sha}
+        assert restore_diagrams(store, archive) == {sha}
+        assert diagram.load(tmp_path / "model-ledger", sha) == png()
+        original.write_bytes(png(2))
+        with pytest.raises(ValueError):
+            restore_diagrams(store, archive)

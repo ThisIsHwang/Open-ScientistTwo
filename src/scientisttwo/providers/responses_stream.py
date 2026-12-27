@@ -15,14 +15,52 @@ ENDPOINT = "https://api.openai.com/v1/responses"
 TRANSIENT_HTTP = {500, 502, 503, 504}
 TRANSIENT_CODES = {"server_error", "internal_server_error", "service_unavailable"}
 CODES = TRANSIENT_CODES | {"insufficient_quota", "rate_limit_exceeded", "content_filter",
-                           "context_length_exceeded", "max_output_tokens", "invalid_request_error"}
+                           "context_length_exceeded", "max_output_tokens", "invalid_request_error",
+                           "invalid_api_key", "permission_denied", "billing_hard_limit_reached",
+                           "model_not_found", "unsupported_parameter", "invalid_value",
+                           "image_too_large", "invalid_image", "invalid_image_format",
+                           "invalid_image_url", "invalid_base64_image", "invalid_image_mode",
+                           "image_parse_error", "invalid_prompt", "request_too_large",
+                           "invalid_json_schema", "unsupported_value", "invalid_request",
+                           "authentication_error", "quota_exceeded", "other"}
+
+
+def _event_failure(event, response):
+    """Reduce API errors to safe categories. Never save messages, request IDs or input."""
+    kind = event["type"]
+    error = response.get("error") or event.get("error") or event
+    if not isinstance(error, dict):
+        return StreamFailure("malformed_event", status=200)
+    code = ((response.get("incomplete_details") or {}).get("reason")
+            if kind == "response.incomplete" else error.get("code") or event.get("code"))
+    subtype = error.get("type")
+    if not code and subtype and subtype != kind:
+        code = subtype
+    failure = StreamFailure(kind, status=200, code=code, usage=normalize_usage("openai", response.get("usage")))
+    if kind == "error" or kind == "response.failed":
+        message = str(error.get("message") or event.get("message") or "").lower()
+        categories = (
+            ("quota", ("quota", "billing", "credit balance", "payment required")),
+            ("auth", ("api key", "authentication", "permission", "access denied", "not authorized")),
+            ("rate", ("rate limit", "tokens per min", "requests per min")),
+            ("safety", ("policy violation", "content filter", "safety system", "safety policy")),
+            ("context", ("context length", "context window", "too many tokens")),
+            ("image", ("image", "vision", "base64")),
+            ("size", ("too large", "maximum size", "payload size")),
+            ("schema", ("json schema", "response_format", "text.format")),
+            ("server", ("internal server error", "server had an error", "temporarily unavailable")),
+        )
+        failure.details["category"] = next((label for label, words in categories
+                                              if any(w in message for w in words)), "other" if message else "empty")
+    return failure
 
 
 class StreamFailure(BackendError):
     def __init__(self, kind, *, status=None, code=None, usage=None):
         super().__init__("Responses writer: " + kind)
         self.details = {"kind": kind, "status": status,
-                        "code": code if isinstance(code, str) and code in CODES else None,
+                        "code": (code if isinstance(code, str) and code in CODES else
+                                 "other" if code is not None else None),
                         "usage": usage}
 
 
@@ -31,7 +69,8 @@ def transient(details):
     if kind == "http":
         return details["status"] in TRANSIENT_HTTP
     if kind in {"response.failed", "error"}:
-        return details["code"] in TRANSIENT_CODES
+        return (details["code"] in TRANSIENT_CODES
+                and details.get("category") not in {"quota", "auth", "rate", "safety"})
     return kind in {"connection_lost", "stream_eof"}
 
 
@@ -55,11 +94,7 @@ def completed_event(stream, deadline):
             return event["response"]
         if kind in ("error", "response.failed", "response.incomplete"):
             response = event.get("response") or {}
-            error = response.get("error") or event.get("error") or event
-            code = ((response.get("incomplete_details") or {}).get("reason")
-                    if kind == "response.incomplete" else error.get("code"))
-            raise StreamFailure(kind, status=200, code=code,
-                                usage=normalize_usage("openai", response.get("usage")))
+            raise _event_failure(event, response)
     raise StreamFailure("deadline", status=200)
 
 

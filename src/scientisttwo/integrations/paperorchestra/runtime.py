@@ -82,7 +82,7 @@ class RuntimeConfig:
     max_reflections: int = 3
     review_ensemble: int = 3
     max_model_calls: int = 24
-    max_tokens: int = 200_000
+    max_tokens: int | None = 200_000
     timeout_seconds: float = STANDALONE_MAX_SECONDS
     allow_live: bool = False
     allow_synthetic_pdf: bool = False
@@ -102,12 +102,12 @@ class RuntimeConfig:
                               {"upstream_role": "peer_review"})
         limit = cfg.workflow.paperorchestra_max_calls
         options.setdefault("max_reflections", getattr(cfg.workflow, "paperorchestra_reflections", cls.max_reflections))
-        tokens = cfg.token_stop_threshold or 2_000_000
+        tokens = cfg.token_stop_threshold
         seconds = controller.budget.remaining()
         return cls(
             model_name=model,
             max_model_calls=cfg.max_calls if limit is None else limit,
-            max_tokens=tokens if limit is None else min(tokens, 2_000_000),
+            max_tokens=tokens if limit is None else min(tokens or 2_000_000, 2_000_000),
             timeout_seconds=seconds if limit is None else min(seconds, STANDALONE_MAX_SECONDS),
             campaign=cfg if limit is None else None,
             allow_live=not controller.backend.synthetic,
@@ -120,7 +120,9 @@ class RuntimeConfig:
         if (not self.model_name or not 0 <= self.max_reflections <= 3
                 or not 1 <= self.review_ensemble <= 3
                 or not 1 <= self.max_model_calls <= calls
-                or not 1 <= self.max_tokens <= tokens
+                or not ((self.max_tokens is None and tokens is None and campaign is not None)
+                        or (type(self.max_tokens) is int and self.max_tokens >= 1
+                            and (tokens is None or self.max_tokens <= tokens)))
                 or not 1 <= self.timeout_seconds <= seconds):
             raise ValueError("Invalid bounded PaperOrchestra runtime configuration")
 
@@ -387,7 +389,7 @@ class _Runtime:
         self.remaining()
         if self.call_offset + len(self.calls) >= self.config.max_model_calls:
             raise _Abort("PaperOrchestra model-call budget exhausted")
-        if self.observed_tokens >= self.config.max_tokens:
+        if self.config.max_tokens is not None and self.observed_tokens >= self.config.max_tokens:
             raise _Abort("PaperOrchestra observed-token budget exhausted")
         system = (generation_configs or {}).get("system_instruction", "")
         texts, media = [system, prompt], []
@@ -476,7 +478,7 @@ class _Runtime:
             record.update(observed_tokens=response.observed_tokens,
                           response_model_name=response.model_name, raw_response=response.raw_text)
             self.remaining()
-            if self.observed_tokens > self.config.max_tokens:
+            if self.config.max_tokens is not None and self.observed_tokens > self.config.max_tokens:
                 raise _Abort("PaperOrchestra observed-token threshold crossed; no further calls allowed")
             try:
                 parsed = parser(response.raw_text)

@@ -78,7 +78,7 @@ def dispatch_figures(plotter, messages):
         return []
     if count > 5:
         raise IntegrityError("PlottingAgent allows at most five active figures")
-    if runtime.observed_tokens >= runtime.config.max_tokens:
+    if runtime.config.max_tokens is not None and runtime.observed_tokens >= runtime.config.max_tokens:
         raise _Abort("PaperOrchestra observed-token budget exhausted")
     if (not _can_overlap(transport, count)
             or len(runtime.calls) + count > runtime.config.max_model_calls):
@@ -145,7 +145,7 @@ def dispatch_figures(plotter, messages):
         if accounted:
             transport.error = cause
         raise error
-    if runtime.observed_tokens > runtime.config.max_tokens:
+    if runtime.config.max_tokens is not None and runtime.observed_tokens > runtime.config.max_tokens:
         raise _Abort("PaperOrchestra observed-token threshold crossed; no further calls allowed")
     runtime.remaining()
     return [(future.result(), branch.call_offset + 1) for branch, future in branches]
