@@ -19,7 +19,7 @@ from ..studies import media_relay as relay
 from ..tasks import load_task_adapter
 from .pilot_bridge import _aggregate
 from .policy import PAPER_PROFILE
-from .writer_models import codex_model, routed_config, routed_effort_config
+from .writer_models import ORCHESTRA_ROLES, codex_model, routed_config, routed_effort_config
 
 
 MANDATORY_ROLES = frozenset({
@@ -159,6 +159,8 @@ def _roles(store, config):
         response = AgentResult.model_validate(store.json(row["output_ref"]))
         model = (codex_model(config.model, request["role"], request["inputs"],
                              legacy=not routed_effort_config(config)) if routed else config.model)
+        if routed and request["role"] in ORCHESTRA_ROLES and config.workflow.paperorchestra_codex_model:
+            model = config.workflow.paperorchestra_codex_model
         if (response.synthetic or response.backend != _backend_name(config) or response.model != model
                 or routed and request.get("model") != model
                 or row["input_hash"] != digest(canonical(request))):

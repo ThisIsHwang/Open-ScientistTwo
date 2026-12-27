@@ -433,6 +433,7 @@ def _verify_model_logs(store, frozen, original, read):
     from ...research.writer_models import codex_effort, codex_model, routed_config, routed_effort_config
 
     base = frozen["model"]
+    dedicated = None
     # Astra may also be the base model. In that case only the effort distinguishes
     # a current writer from a historical, fixed-model campaign.
     with_effort = "writer_effort" in frozen
@@ -445,8 +446,13 @@ def _verify_model_logs(store, frozen, original, read):
         # Paired study arms use the fixed-model queue, even on a current checkout.
         routed = routed_config(config) and not store.get("study_plan_ref")
         with_effort = routed and routed_effort_config(config)
+        dedicated = config.workflow.paperorchestra_codex_model
+        if dedicated is not None and not with_effort:
+            raise IntegrityError("Dedicated runtime requires the direct PaperOrchestra model policy")
 
     def expected(role):
+        if dedicated is not None:
+            return dedicated, "max"
         if not routed:
             return base, None
         inputs = {"upstream_role": role}
@@ -455,9 +461,14 @@ def _verify_model_logs(store, frozen, original, read):
         return model, effort
 
     writer, effort = expected("section_writing")
-    for identity in (frozen, original):
-        if (("writer_model" in identity) != (writer != base)
-                or identity.get("writer_model", base) != writer
+    runtime_model, _ = expected("peer_review")
+    if "config" in original and original["config"]["model_name"] != runtime_model:
+        raise IntegrityError("PaperOrchestra runtime model differs from its frozen policy")
+    # Controller metadata names a writer relative to the study base. The
+    # upstream report names it relative to the PaperOrchestra runtime.
+    for identity, default in ((frozen, base), (original, runtime_model)):
+        if (("writer_model" in identity) != (writer != default)
+                or identity.get("writer_model", default) != writer
                 or ("writer_effort" in identity) != with_effort
                 or identity.get("writer_effort") != effort):
             raise IntegrityError("PaperOrchestra writer model or effort differs from its frozen policy")
@@ -500,7 +511,7 @@ def verify_runtime_attempt(store, report, *, identity=None):
                 or original["runtime_sha256"] != frozen["runtime_sha256"]
                 or original["upstream"]["revision"] != frozen["upstream_revision"]
                 or original["upstream"]["files"] != frozen["upstream_sources"]
-                or original["config"]["model_name"] != frozen["model"]
+                or "model_name" not in original["config"]
                 or original["config"]["max_reflections"] != frozen["max_reflections"]
                 or original["config"]["review_ensemble"] != frozen["review_ensemble"]
                 or original["synthetic_agents"] is not frozen["synthetic_agents"]

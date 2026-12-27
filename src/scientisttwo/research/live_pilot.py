@@ -5,7 +5,7 @@ entrypoint authorizes live agents. Its direct local executor reuses the durable
 model ledger without a filesystem queue, SSH, or a shared-filesystem handoff.
 """
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 import json
 import shutil
@@ -25,7 +25,7 @@ from ..store import IntegrityError, canonical, digest, file_digest
 from ..studies import media_relay as relay
 from .literature import LiteratureConfig, SourceRecord
 from .policy import LOCAL_PAPER_MAX_TOKENS, PAPER_PROFILE, ResearchPolicy
-from .writer_models import codex_effort, codex_model, routed_config, routed_effort_config, writer_models
+from .writer_models import ORCHESTRA_ROLES, codex_effort, codex_model, routed_config, routed_effort_config, writer_models
 from . import codex_retry, controller_resume, paper_tools
 from ..providers.config import ModelProvider
 
@@ -58,6 +58,32 @@ class LocalPaperPolicy(LocalPilotPolicy):
     MAX_TOKEN_THRESHOLD = LOCAL_PAPER_MAX_TOKENS
 
 
+@dataclass(frozen=True, kw_only=True)
+class DedicatedPaperPolicy(LocalPaperPolicy):
+    """Bind a dedicated upstream model to the ledger, including when it equals the base."""
+    orchestra_model: str
+
+    def __post_init__(self):
+        relay.RelayPolicy.__post_init__(self)
+        if self.allowed_models != tuple(dict.fromkeys((*writer_models(self.model), self.orchestra_model))):
+            raise relay.RelayError("Invalid dedicated PaperOrchestra model policy")
+
+    def model_for_request(self, role, inputs):
+        return self.orchestra_model if role in ORCHESTRA_ROLES else codex_model(self.model, role, inputs)
+
+    def effort_for_request(self, role, inputs):
+        return "max" if role in ORCHESTRA_ROLES else codex_effort(self.model, role, inputs)
+
+
+def orchestra_options(config):
+    model = getattr(config.workflow, "paperorchestra_codex_model", None)
+    if model is None:
+        return {}
+    if not routed_effort_config(config) or config.workflow.profile != PAPER_PROFILE or config.workflow.version != 2:
+        raise IntegrityError("Dedicated PaperOrchestra model requires a routed direct paper study")
+    return {"orchestra_model": model}
+
+
 class _LegacyPilotPolicy(LocalPilotPolicy):
     legacy_writer = True
 
@@ -67,6 +93,8 @@ class _LegacyPaperPolicy(LocalPaperPolicy):
 
 
 def direct_policy_type(config):
+    if orchestra_options(config):
+        return DedicatedPaperPolicy
     # The base and writer can coincide. Their allowlist alone cannot identify the epoch.
     if config.workflow.profile == PAPER_PROFILE:
         return LocalPaperPolicy if routed_effort_config(config) else _LegacyPaperPolicy
@@ -76,6 +104,8 @@ def direct_policy_type(config):
 
 
 def direct_models(config):
+    if options := orchestra_options(config):
+        return tuple(dict.fromkeys((*writer_models(config.model), options["orchestra_model"])))
     if routed_config(config):
         return writer_models(config.model, legacy=not routed_effort_config(config))
     return (config.model,)
@@ -85,6 +115,7 @@ def direct_policy_from_mapping(config, value):
     """Recover the policy under the source epoch that authorized these calls."""
     policy = direct_policy_type(config).from_mapping(value)
     if (policy.model != config.model or policy.allowed_models != direct_models(config)
+            or getattr(policy, "orchestra_model", None) != orchestra_options(config).get("orchestra_model")
             or policy.source_sha256 != digest(canonical(config.implementation))):
         raise IntegrityError("Direct pilot models differ from the frozen implementation")
     return policy
@@ -439,7 +470,7 @@ class DirectPilotExecutor:
             expires_at=deadline, model=config.model, allowed_models=direct_models(config),
             source_sha256=digest(canonical(config.implementation)),
             relay_sha256=file_digest(Path(relay.__file__)), max_calls=calls,
-            token_stop_threshold=tokens, call_seconds=config.call_seconds)
+            token_stop_threshold=tokens, call_seconds=config.call_seconds, **orchestra_options(config))
         self.paper_harness = config.workflow.profile == PAPER_PROFILE
         self.service = relay.LocalService(Path(root), self.policy, executable=command,
                                           executor=executor, allow_live=True,
@@ -618,7 +649,7 @@ def run_prepared_live(store, config, adapter, runner, *, allow_live=False, execu
             raise IntegrityError("Local Codex executable changed during controller recovery")
         backend = CodexBackend(store.root / "agent", config.model, allow_live=True,
                                timeout=config.call_seconds, executor=executor,
-                               route_writing=routed_config(config),
+                               route_writing=routed_config(config), **orchestra_options(config),
                                legacy_writer=routed_config(config) and not routed_effort_config(config),
                                paper_harness=config.workflow.profile == PAPER_PROFILE)
         controller = ResearchController(store, config, adapter, backend, runner, budget=runner.budget,

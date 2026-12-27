@@ -110,6 +110,11 @@ class ResearchPolicy(Record):
     paperorchestra_reference_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     paperorchestra_reflections: int = Field(default=1, ge=1, le=3)
     paperorchestra_ensemble: int = Field(default=3, ge=1, le=3)
+    # Optional dedicated direct Codex runtime. All upstream roles use this
+    # model at max, independently of research and external peer review.
+    paperorchestra_codex_model: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,99}$"
+    )
     # Standalone/pilot limits remain frozen. New studies share the campaign limit.
     paperorchestra_max_calls: int | None = Field(default=24, ge=1, le=120)
     # Optional adapter mitigation, not a model token cap. None retains the
@@ -125,6 +130,10 @@ class ResearchPolicy(Record):
 
     @model_validator(mode="after")
     def pdf_contract(self):
+        if self.paperorchestra_codex_model is not None and (
+            self.version != 2 or self.profile != PAPER_PROFILE or self.writer_backend != "paperorchestra"
+        ):
+            raise ValueError("Dedicated PaperOrchestra model requires a direct ScientistTwo v2 study")
         if self.version == 2 and self.profile != PAPER_PROFILE:
             raise ValueError("The revised research manifest requires ScientistTwo")
         if (self.paperorchestra_max_calls is None) != (self.version == 2):

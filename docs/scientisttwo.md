@@ -583,3 +583,15 @@ uv run --frozen pytest -q tests/test_scientisttwo_v1.py tests/test_paper_*.py \
 These tests use synthetic model responses, search results, training and PDF
 operations to exercise the controller and bundled writer. Their passing status
 provides no measured benchmark result or review acceptance rate.
+
+### Dedicated PaperOrchestra model
+
+For a new direct local ScientistTwo v2 Codex study, set
+`workflow.paperorchestra_codex_model` in the study specification before
+preparation. For example, `"gpt-6.2-sol"` routes all PaperOrchestra calls
+including outline, plot planning, internal review and revision to that model
+at `max` effort. Research, external reviews and meta-review retain the study
+policy. Omitting the setting preserves the original role routing.
+The local policy, run specification, runtime report, per-call logs and
+dispatch receipts must agree. An already frozen run cannot switch models
+through ordinary resume.

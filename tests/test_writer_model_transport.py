@@ -151,3 +151,34 @@ def test_fixed_queue_preserves_single_model_with_new_sources(tmp_path):
             _verify_model_logs(store, frozen, {"model_calls": 1}, read)
         store.set("study_plan_ref", store.put_json({"arm": "scientist"}))
         _verify_model_logs(store, frozen, {"model_calls": 1}, read)
+
+
+def test_dedicated_orchestra_runtime_preserves_study_base_and_sealed_policy(context, monkeypatch):
+    from scientisttwo.research import writer_models
+
+    controller, _, _ = context
+    base = controller.config.model
+    dedicated = "dedicated-orchestra"
+
+    def select(role, inputs):
+        assert role == "paperorchestra_model"
+        return dedicated
+
+    monkeypatch.setattr(controller.backend, "model_for_request", select, raising=False)
+    config = RuntimeConfig.from_controller(controller)
+    assert config.model_name == dedicated and controller.config.model == base
+    monkeypatch.setattr(writer_models, "codex_model", lambda *a, **kw: dedicated)
+    monkeypatch.setattr(writer_models, "codex_effort", lambda *a, **kw: "max")
+    frozen = dict(model=base, writer_model=dedicated, writer_effort="max", backend="codex", synthetic_agents=False)
+    report = dict(config={"model_name": dedicated}, model_calls=2, writer_effort="max")
+
+    def read(path):
+        role = "peer_review" if path.endswith("001.json") else "section_writing"
+        return json.dumps(dict(role=role, model_name=dedicated, response_model_name=dedicated,
+                               reasoning_effort="max", synthetic=False))
+
+    _verify_model_logs({}, frozen, report, read)
+    with pytest.raises(IntegrityError, match="runtime model"):
+        _verify_model_logs({}, frozen, dict(report, config={"model_name": base}), read)
+    with pytest.raises(IntegrityError, match="writer model"):
+        _verify_model_logs({}, frozen, dict(report, writer_model=dedicated), read)

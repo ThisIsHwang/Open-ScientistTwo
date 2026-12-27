@@ -11,7 +11,7 @@ from typing import Protocol
 from .models import AgentResult
 from .process import run_process
 from .providers.config import CODEX_REASONING_CONFIG as CODEX_REASONING_CONFIG, REASONING_EFFORT
-from .research.writer_models import codex_effort, codex_model
+from .research.writer_models import ORCHESTRA_ROLES, codex_effort, codex_model
 from .store import canonical
 
 
@@ -517,7 +517,11 @@ class CodexBackend:
         paper_harness=False,
         route_writing=False,
         legacy_writer=False,
+        orchestra_model=None,
     ):
+        if orchestra_model is not None and (not route_writing or legacy_writer or not paper_harness):
+            raise ValueError("Dedicated orchestra model requires a current routed paper backend")
+        self.orchestra_model = orchestra_model
         self.route_writing = route_writing
         self.legacy_writer = legacy_writer
         self.paper_harness = paper_harness
@@ -528,11 +532,15 @@ class CodexBackend:
 
     def model_for_request(self, role, inputs):
         # Keep the configured model immutable across concurrent writer and figure calls.
+        if self.orchestra_model is not None and role in ORCHESTRA_ROLES:
+            return self.orchestra_model
         if self.route_writing:
             return codex_model(self.model, role, inputs, legacy=self.legacy_writer)
         return self.model
 
     def effort_for_request(self, role, inputs):
+        if self.orchestra_model is not None and role in ORCHESTRA_ROLES:
+            return "max"
         if self.route_writing:
             return codex_effort(self.model, role, inputs, legacy=self.legacy_writer)
         return REASONING_EFFORT

@@ -158,3 +158,35 @@ def test_queue_stays_pinned_even_when_both_models_are_listed():
     relay.validate_request({**wire, "model": base}, queue)
     with pytest.raises(relay.RelayError):
         live.LocalPilotPolicy.from_mapping({**asdict(queue), "allowed_models": (base, "other-model")})
+
+
+@pytest.mark.parametrize("dedicated", ["gpt-6.2-sol", "gpt-6.3-astra"])
+def test_dedicated_orchestra_is_frozen_across_roles_and_resume(tmp_path, monkeypatch, dedicated):
+    config = paper_config(tmp_path)
+    config.model = "gpt-6.3-astra"
+    config.workflow.paperorchestra_codex_model = dedicated
+    config.max_calls = 6
+    roles = [("paperorchestra_model", {"upstream_role": role})
+             for role in ("outline", "format_review", "peer_review", "section_writing")]
+    roles.extend([("paperorchestra_bindings", {}), ("paper_meta", {})])
+    log = []
+
+    def run(self):
+        self.store.set("live_spec_ref", self.store.put_json(self.config))
+        for index, (role, inputs) in enumerate(roles):
+            assert self.ask(f"local/{index}", role, inputs, Answer).answer == "fixture"
+
+    monkeypatch.setattr(ResearchController, "run", run)
+    with closing(Store(tmp_path / "campaign")) as store:
+        runner = SimpleNamespace(budget=Budget(store, config))
+        for _ in range(2):
+            live.run_prepared_live(store, config, SimpleNamespace(context=dict), runner, allow_live=True,
+                                   executable=sys.executable, process_executor=fake_cli(log))
+        assert log == [(dedicated, 'model_reasoning_effort="max"')] * 5 + [
+            (config.model, 'model_reasoning_effort="max"')]
+        live.paper_dispatches(store, config, completed=True)
+        assert sum(_roles(store, config).values()) == 6
+        assert _model_accounting(store, config)["observed_tokens"] == 72
+        config.workflow.paperorchestra_codex_model = "new-model"
+        with pytest.raises(IntegrityError):
+            live.paper_dispatches(store, config, completed=True)

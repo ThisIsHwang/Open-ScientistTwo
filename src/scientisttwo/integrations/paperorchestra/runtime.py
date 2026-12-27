@@ -93,13 +93,19 @@ class RuntimeConfig:
 
     @classmethod
     def from_controller(cls, controller, **options):
+        from ...research.writer_models import backend_model
+
         cfg = controller.config
+        # The upstream driver passes one shared name to its agents. Its review
+        # role anchors that name even when research uses a different model.
+        model = backend_model(controller.backend, cfg.model, "paperorchestra_model",
+                              {"upstream_role": "peer_review"})
         limit = cfg.workflow.paperorchestra_max_calls
         options.setdefault("max_reflections", getattr(cfg.workflow, "paperorchestra_reflections", cls.max_reflections))
         tokens = cfg.token_stop_threshold or 2_000_000
         seconds = controller.budget.remaining()
         return cls(
-            model_name=cfg.model,
+            model_name=model,
             max_model_calls=cfg.max_calls if limit is None else limit,
             max_tokens=tokens if limit is None else min(tokens, 2_000_000),
             timeout_seconds=seconds if limit is None else min(seconds, STANDALONE_MAX_SECONDS),

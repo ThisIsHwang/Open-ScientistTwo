@@ -8,6 +8,7 @@ from ..store import IntegrityError
 from .writer_effort import CODEX_WRITER_EFFORT, writing_role
 
 
+ORCHESTRA_ROLES: Final = frozenset({"paperorchestra_model", "paperorchestra_bindings"})
 CODEX_WRITER_MODEL: Final = "gpt-6.3-astra"
 LEGACY_WRITER_MODEL: Final = "gpt-6.2-sol"
 
