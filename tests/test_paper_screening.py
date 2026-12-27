@@ -197,11 +197,13 @@ def test_nonpositive_removal_can_trigger_one_refinement_but_never_supports_it(pa
 
     controller.backend.responder = respond
     state = controller.run()
-    assert state["outcome"] == "unsupported_contribution", state
+    assert state["outcome"] == "development_improvement", state
+    assert store.get("paper/descriptive/method/0")["reason"] == "refinement_limit"
+    assert verify_paper(store, controller.config)[0]["attribution_scope"] == "descriptive_only"
     assert roles.count("full_set_engineer") == roles.count("result_comparison") == 1
     assert "refine" not in roles
     assert roles.count("ablation_planner") == roles.count("paper_attribution") == 2
-    assert not store.get("research_manuscript") and not store.get("live_frozen")
+    assert store.get("research_manuscript") and not store.get("live_frozen")
 
 
 def test_diagnostic_control_can_motivate_refinement_but_only_clean_recheck_supports_it(paper):
@@ -433,6 +435,17 @@ def test_isolation_repair_after_failed_refinement(paper, case, monkeypatch):
         return value
 
     controller.backend.responder = respond
+    # Reproduce an earlier checkpoint whose optional repair was already planned.
+    refine = controller.refine
+
+    def with_legacy_batch(*args):
+        best, improved = refine(*args)
+        if not store.get("request/" + stage + "/isolation/plans"):
+            prior = store.json(store.get("paper/current_attribution"))
+            controller.research_ablations(stage + "/isolation", best, isolation=prior["diagnostic_controls"])
+        return best, improved
+
+    monkeypatch.setattr(controller, "refine", with_legacy_batch)
     if case == "isolated":
         ask = controller.ask
 
@@ -448,7 +461,7 @@ def test_isolation_repair_after_failed_refinement(paper, case, monkeypatch):
         assert store.get("live_state")["status"] == "interrupted"
         assert roles.count("ablation_coder") == 2
     state = controller.run()
-    assert state["outcome"] == ("development_improvement" if case == "isolated" else "unsupported_contribution"), state
+    assert state["outcome"] == ("unsupported_contribution" if case == "rejected" else "development_improvement"), state
     assert roles.count("full_set_engineer") == 1 and roles.count("ablation_planner") == 2
     assert roles.count("ablation_coder") == roles.count("paper_attribution") == (1 if case == "none" else 2)
     assert verify_paper(store, controller.config)
@@ -458,3 +471,42 @@ def test_isolation_repair_after_failed_refinement(paper, case, monkeypatch):
         store.set("paper/attribution/" + stage + "/isolation", store.put_json(dict(record, diagnostic_controls={})))
         with pytest.raises(IntegrityError, match="diagnostic controls"):
             verify_paper(store, controller.config)
+
+
+def test_retained_incumbent_goes_directly_to_descriptive_review(paper):
+    controller, store, roles = paper
+    scripted = controller.backend.responder
+
+    def respond(role, inputs):
+        value = scripted(role, inputs)
+        if role == "selection_review":
+            value["selected_id"] = inputs["eligible_ids"][0]
+        if role == "ablation_planner":
+            value["plans"][0]["known_confounds"] = ["Alternative implementation"]
+        if role == "paper_attribution":
+            value.update(decision="Refine", reason="Confounded", supporting_control_ids=[])
+        if role == "full_set_engineer":
+            edit = value["patch"]["edits"][0]
+            edit["after"] = edit["after"].replace("OFFSET = 0.25", "OFFSET = -0.5")
+        if role == "result_comparison":
+            assert inputs["comparison"]["delta"] == pytest.approx(0)
+            assert not inputs["comparison"]["improved"]
+            # Even a favorable model verdict cannot promote a tie.
+            value["decision"] = "Good"
+        if role == "paperorchestra_model" and "paper_contract" in inputs:
+            assert "no approved mechanism attribution" in inputs["instruction"]
+        return value
+
+    controller.backend.responder = respond
+    state = controller.run()
+    assert state["outcome"] == "development_improvement", state
+    assert roles.count("ablation_planner") == roles.count("paper_attribution") == 1
+    assert roles.count("result_comparison") == roles.count("paper_meta") == 1
+    route = store.get("paper/descriptive/method/0")
+    assert route["candidate_id"] == store.get("paper/result")["best"]["id"]
+    assert route["reason"] == "revision_not_promoted"
+    assert store.json(route["attribution_ref"])["judgment"]["supporting_control_ids"] == []
+    assert verify_paper(store, controller.config)[0]["attribution_scope"] == "descriptive_only"
+    store.set("paper/descriptive/method/0", dict(route, control_ids=[]))
+    with pytest.raises(IntegrityError, match="descriptive draft handoff"):
+        verify_paper(store, controller.config)

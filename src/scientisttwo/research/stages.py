@@ -1075,6 +1075,11 @@ class ResearchStages(PaperStages, DiagnosticStages):
                   "supplementary_actions": self.supplementary_context(),
                   "synthetic_agents": self.backend.synthetic,
                   "deferred_research_work": self.research_deferrals}
+        if self.paper_mode and self.store.get("paper/current_attribution"):
+            from .draft_handoff import claim_scope
+            scope = claim_scope(self.store.json(self.store.get("paper/current_attribution")))
+            if scope:
+                inputs["claim_scope"] = scope
         if literature_ref:
             inputs["paperorchestra_literature_ref"] = literature_ref
         if previous is not None:

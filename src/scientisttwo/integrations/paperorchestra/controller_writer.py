@@ -506,6 +506,10 @@ class ControllerTransport:
                     "attribution": store.json(store.get("paper/current_attribution")),
                     "format": "ICLR 2025",
                 }
+                from ...research.draft_handoff import claim_scope
+                scope = claim_scope(inputs["paper_contract"]["attribution"])
+                if scope:
+                    inputs["instruction"] += " " + scope
                 if request.role == "outline":
                     contract = inputs["paper_contract"]
                     inputs["method_protocol_context"], contract["attribution"] = outline_inputs(

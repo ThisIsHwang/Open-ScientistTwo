@@ -1450,21 +1450,30 @@ class ResearchController(ResearchStages):
                 critique = self.paper_ablation(f"{prefix}/ablation/{cycle}", best, controls)
                 if critique.decision == "Good":
                     break
-                if cycle == self.config.ablation_refinements:
-                    if critique.supporting_control_ids:
-                        break
-                    raise UnsupportedContribution("Ablation review did not establish attribution")
-                best, improved = self.refine(f"{prefix}/ablation/{cycle}/revision", best,
-                    {"critique": critique.model_dump(), "evidence": [e.model_dump() for e in controls]})
-                if not improved:
-                    if not critique.supporting_control_ids:
+                # Figure 7: a failed comparison retains the selected method and
+                # goes to drafting. Only a promoted revision starts a new cycle.
+                stage = f"{prefix}/ablation/{cycle}"
+                reason = "refinement_limit"
+                if cycle < self.config.ablation_refinements:
+                    best, improved = self.refine(stage + "/revision", best,
+                        {"critique": critique.model_dump(), "evidence": [e.model_dump() for e in controls]})
+                    if improved:
+                        continue
+                    reason = "revision_not_promoted"
+                    # Older studies may already have a committed isolation batch.
+                    # Preserve every observation on replay without starting one.
+                    if self.store.get("request/" + stage + "/isolation/plans"):
                         from .isolation import recover
-                        extra = recover(self, f"{prefix}/ablation/{cycle}", best, controls)
-                        if not extra:
-                            raise UnsupportedContribution("Unattributed incumbent after failed refinement")
+                        extra = recover(self, stage, best, controls)
                         evidence.extend(extra)
-                    break
-                continue
+                        controls = [*controls, *extra]
+                current = self.store.json(self.store.get("paper/current_attribution"))
+                if not current["judgment"]["supporting_control_ids"]:
+                    if self.config.workflow.version != 2:
+                        raise UnsupportedContribution("Ablation review did not establish attribution")
+                    from .draft_handoff import record
+                    record(self.store, prefix, best, reason, controls)
+                break
             critique = self.ask(
                 f"{prefix}/ablation/{cycle}/critique",
                 "ablation_critic",

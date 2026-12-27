@@ -102,5 +102,5 @@ def recover(controller, stage, best, controls):
     extra = controller.research_ablations(key, best, isolation=diagnostics)
     if not extra:
         return []
-    verdict = controller.paper_ablation(key, best, [*controls, *extra])
-    return extra if verdict.decision == "Good" and verdict.supporting_control_ids else []
+    controller.paper_ablation(key, best, [*controls, *extra])
+    return extra

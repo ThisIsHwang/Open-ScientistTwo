@@ -230,3 +230,21 @@ def test_malformed_inner_json_or_refusal_aborts_without_repair_call(context, tex
     assert sum(row["kind"] == "model" for row in controller.budget.summary()) == 1
     assert controller.store.get("paperorchestra-attempt/malformed/0001")
     assert not controller.store.db.execute("SELECT 1 FROM calls WHERE key='paperorchestra/controller/malformed'").fetchone()
+
+
+@pytest.mark.parametrize(("role", "kind"), [("outline", "json"), ("section_writing", "latex"),
+                                           ("content_refinement", "json_latex")])
+def test_unresolved_attribution_reaches_writer_without_promoting_controls(context, role, kind):
+    from scientisttwo.research.draft_handoff import CLAIM_SCOPE
+
+    controller, _, _ = context
+    controller.config.workflow.profile = PAPER_PROFILE
+    controller.config.workflow.paper = SimpleNamespace(model_dump=dict)
+    judgment = {"decision": "Refine", "supporting_control_ids": [], "reason": "Unresolved"}
+    attribution = {"candidate_id": "C", "judgment": judgment}
+    controller.store.set("paper/current_attribution", controller.store.put_json(attribution))
+    controller.backend.synthetic = False
+    calls = scripted_output(controller, '{"detail":"fixture"}')
+    transport(context)(request(controller, role, kind))
+    assert calls[0]["inputs"]["paper_contract"]["attribution"] == attribution
+    assert CLAIM_SCOPE in calls[0]["inputs"]["instruction"]

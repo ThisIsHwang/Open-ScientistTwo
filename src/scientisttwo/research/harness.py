@@ -85,7 +85,7 @@ class StudyHarness:
         elif critique.decision == "Refine" and cycle < limit:
             action = "refine_method"
         else:
-            action = "draft" if supported else "reject"
+            action = "draft" if supported or critique.decision == "Refine" else "reject"
         return self.choose(key, "ablation", action, [critique.model_dump(), incumbent,
                            [c.model_dump() for c in controls]], supported=supported, cycle=cycle, limit=limit)
 

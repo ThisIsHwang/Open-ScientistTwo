@@ -1164,10 +1164,12 @@ def _verify_full_set_refinements(store, config, outcome):
     previous = None
     changes = set()
     repairs = set()
+    descriptive = set()
     protocol = store.json(store.get("paper/protocol"))
     reuse = protocol.get("ablation_reference") == "selected_full_observation"
     for method in range(config.meta_refinements + 1):
         prefix = f"method/{method}"
+        reason = "refinement_limit"
         for cycle in range(config.ablation_refinements + 1):
             stage = f"{prefix}/ablation/{cycle}"
             controls, diagnostics = [], {}
@@ -1192,21 +1194,35 @@ def _verify_full_set_refinements(store, config, outcome):
                 "critique": critique, "evidence": request["inputs"]["observations"],
             })
             if incumbent != key:
+                reason = "revision_not_promoted"
                 repair = stage + "/isolation"
                 if (not supported and diagnostics and not request["inputs"]["measured_controls"]
                         and protocol.get("control_review") == "ablation_critic"
-                        and ("research/isolation.py" in config.implementation or store.get("request/" + repair + "/plans"))):
+                        and store.get("request/" + repair + "/plans")):
                     repairs.add(repair)
                     extra, findings = _verify_ablation_reference(
                         store, config, repair, incumbent, prior=(controls, diagnostics))
                     if extra:
-                        _, reviewed = _verify_critique(store, config, repair, incumbent,
-                            [*controls, *extra], {**diagnostics, **findings}, protocol, reuse)
-                        supported = reviewed["decision"] == "Good" and bool(reviewed["supporting_control_ids"])
+                        controls = [*controls, *extra]
+                        ref = store.get("paper/attribution/" + repair)
+                        request, critique = _verify_critique(store, config, repair, incumbent,
+                            controls, {**diagnostics, **findings}, protocol, reuse)
+                        supported = critique["decision"] != "Reject" and bool(critique["supporting_control_ids"])
                     else:
                         require(not store.get("paper/attribution/" + repair), "empty isolation review")
                 break
-        if not supported:
+        route_key = "paper/descriptive/" + prefix
+        route = store.get(route_key)
+        if route is not None:
+            from .draft_handoff import handoff
+            require(ref and config.workflow.version == 2 and reuse
+                    and protocol.get("control_review") == "ablation_critic"
+                    and critique["decision"] == "Refine" and not critique["supporting_control_ids"]
+                    and (request["inputs"]["measured_controls"] or request["inputs"].get("diagnostic_controls"))
+                    and route == handoff(incumbent, ref, reason, (c["id"] for c in controls)),
+                    "invalid descriptive draft handoff")
+            descriptive.add(route_key)
+        if not supported and route is None:
             require(outcome == "unsupported_contribution" or (
                 previous and store.get("paper/meta_rollback", {}).get("cycle") == method
             ), "missing full-set attribution or rollback")
@@ -1226,6 +1242,10 @@ def _verify_full_set_refinements(store, config, outcome):
                     and reviewed["latex_ref"] == sent["authoritative_manuscript"]["latex_ref"]
                     and reviewed["pdf_ref"] == sent["authoritative_manuscript"]["pdf_ref"],
                     "meta-review does not identify the reviewed implementation")
+            if route is not None:
+                require(reviewed.get("attribution") == ref
+                        and set(route["control_ids"]) <= set(reviewed["evidence_ids"]),
+                        "descriptive review lost the critique or controls")
             if post_meta:
                 from .audit import _observation
                 ledger = store.json(reviewed["ledger_ref"])
@@ -1260,6 +1280,9 @@ def _verify_full_set_refinements(store, config, outcome):
         "SELECT key FROM metadata WHERE key GLOB 'request/method/*/isolation/plans'"
     )}
     require(recorded == repairs, "unexpected isolation repair")
+    require({row[0] for row in store.db.execute(
+        "SELECT key FROM metadata WHERE key GLOB 'paper/descriptive/*'"
+    )} == descriptive, "unexpected descriptive handoff")
     if outcome == "development_improvement":
         require((store.get("paper/result") or store.get("live_frozen"))["best"]["id"] == incumbent, "wrong full-set incumbent")
     return len(changes)
@@ -1418,10 +1441,20 @@ def verify_paper(store, config):
             "attribution differs from the committed reviewer",
         )
     controls = attribution["judgment"]["supporting_control_ids"]
-    require(
-        controls and set(controls) <= attribution["eligible_controls"].keys(),
-        "no supported mechanism",
-    )
+    if not controls:
+        stage = attribution["critic_key"].removesuffix("/critique")
+        prefix = stage.partition("/ablation/")[0]
+        route = store.get("paper/descriptive/" + prefix) or {}
+        require(protocol.get("full_set_refinement") == "single_engineer_result_comparison"
+                and route.get("attribution_ref") == integrity["attribution"]
+                and route.get("candidate_id") == selected_id
+                and attribution["judgment"]["decision"] == "Refine"
+                and set(route["control_ids"]) <= ledger["observations"].keys()
+                and not any(c["attribution_restriction"]["isolated_component"] == "eligible_for_review"
+                            for c in ledger["control_context"] if c["control_id"] in route["control_ids"]),
+                "missing verified descriptive handoff or unsupported mechanism")
+        report["attribution_scope"] = "descriptive_only"
+    require(set(controls) <= attribution["eligible_controls"].keys(), "no supported mechanism")
     for identifier in controls:
         group, _, _ = identifier.rsplit("/", 2)
         matched = (selected if protocol.get("ablation_reference") == "selected_full_observation"

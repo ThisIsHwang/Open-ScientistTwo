@@ -384,32 +384,28 @@ and patch together. The agent invokes the execution tool, which supplies the
 incumbent and revised measurements to a separate comparison agent. Keeping
 the revision requires strict improvement and a favorable comparison.
 
-### When all component tests are confounded
+### Drafting after an unsuccessful refinement
 
-The current paper workflow adds one bounded follow-up to
-[§3.4](https://arxiv.org/html/2609.19644v1#S3.SS4). It applies only when
-the critic requested `Refine`, the revision failed promotion, and every
-successful, task-compliant contrast for the retained incumbent was diagnostic.
-At least one such contrast must exist. A clean zero or negative result,
-an explicit rejection, or a failed execution alone cannot trigger this step.
+Follow the Result Compare branch in [Figure 7, page 9](https://arxiv.org/pdf/2609.19644#page=9)
+and [§3.4](https://arxiv.org/html/2609.19644v1#S3.SS4).
+When a revision ties, loses, or fails promotion, keep the incumbent and send
+its observations to the initial drafter. A promoted revision goes through
+ablation again. When the refinement allowance runs out, draft the retained
+method. The ordinary peer review, rebuttal, meta-review and integrity checks
+still apply.
 
-The planner sees the unchanged method, the problem, the earlier designs and
-bounded patch excerpts. It receives no control scores or critic verdict.
-It may decline or specify up to three new contrasts in one batch. Each names
-the diagnostic it addresses and explains how to hold an alternative cause
-fixed. Limitations on generalization are recorded separately from remaining
-confounds. The normal budget, editable paths, coding, execution, seeds and
-task checks apply. The controller never promotes a revised method here.
+A `Refine` judgment without supporting control IDs permits descriptive
+reporting only. The writer must disclose the unresolved attribution, adverse
+results and limits of the comparisons. The audit binds the handoff to the
+retained candidate, critique and observed controls. `development_improvement`
+describes the development comparison. It does not certify the proposed
+mechanism. Explicit rejection, missing usable measurements, and invalid
+evidence retain their existing stop conditions.
 
-The critic receives both sets of observations and the executed edits.
-Repeated source bundles and confounded comparisons remain diagnostic.
-Only a fresh, compliant contrast with positive directional removal loss
-can support a new `Good` decision. Otherwise attribution remains unsupported.
-Report this adaptive follow-up and its negative results as development
-evidence. It does not provide independent replication. The audit replays
-the trigger, admissions, plans, measurements and judgment. Semantic
-isolation remains a scientific judgment. Completed historical runs stay
-pinned to their original implementation under ordinary resume.
+Fresh studies go straight from a failed comparison to drafting. If a
+checkpoint already contains an additional isolation batch, replay its
+committed design and include the new and earlier observations together,
+including null results. Archived studies remain pinned under ordinary resume.
 
 ### What the audit establishes
 

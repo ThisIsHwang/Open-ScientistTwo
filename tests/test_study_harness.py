@@ -292,3 +292,17 @@ def test_checkpoints_do_not_import_unscheduled_draft_strategies(tmp_path, projec
 def test_editorial_diagnosis_preserves_validation_categories(observation, expected):
     assert supervision.classify("draft_enhancer", observation)[0] == expected
     assert supervision.classify("paper_meta", observation) == (None, [])
+
+
+def test_attribution_limit_is_a_draft_route_without_support(tmp_path):
+    from scientisttwo.research.paper import Attribution
+
+    with closing(Store(tmp_path)) as store:
+        study = StudyHarness(store)
+        def choose(decision, cycle):
+            verdict = Attribution(decision=decision, reason="Fixture", supporting_control_ids=[])
+            return study.attribution(f"{decision}/{cycle}", verdict, cycle, 1, {}, [])
+        assert choose("Refine", 0) == "refine_method"
+        assert choose("Refine", 1) == "draft"
+        assert not latest(store)["facts"]["supported"]
+        assert choose("Reject", 1) == "reject"
