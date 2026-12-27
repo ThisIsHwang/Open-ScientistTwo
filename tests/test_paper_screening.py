@@ -389,3 +389,72 @@ def test_matching_critic_and_record_cannot_forge_ablation_losses(paper, monkeypa
         store.set(record_key, store.put_json(record))
         with pytest.raises(IntegrityError, match="ablation critique"):
             paper_audit._verify_full_set_refinements(store, controller.config, state["outcome"])
+
+
+@pytest.mark.parametrize("case", ["isolated", "duplicate", "confounded", "none", "rejected", "flat"])
+def test_isolation_repair_after_failed_refinement(paper, case, monkeypatch):
+    controller, store, roles = paper
+    scripted = controller.backend.responder
+    stage = "method/0/ablation/0"
+    original = stage + "/0/control"
+    extra = stage + "/isolation/0/control"
+
+    def respond(role, inputs):
+        value = scripted(role, inputs)
+        if role == "selection_review":
+            value["selected_id"] = inputs["eligible_ids"][0]
+        if role == "ablation_planner":
+            plan, = value["plans"]
+            if "diagnostic_plans" not in inputs:
+                plan["known_confounds"] = ["Extra training"]
+            else:
+                assert "observations" not in inputs and "eligible_controls" not in inputs
+                prior, = inputs["diagnostic_plans"]
+                plan.update(id="matched", addresses=prior["id"], isolation="Freeze training",
+                            design_review=None, limitations=["Development only"])
+                if case == "confounded":
+                    plan["known_confounds"] = ["Unmatched cost"]
+                return {"reason": "Test a single factor", "plans": [] if case == "none" else [plan]}
+        if role == "ablation_coder" and roles.count(role) == 2 and case != "duplicate":
+            edit = value["edits"][0]
+            offset = "-0.5" if case == "flat" else "0.8"
+            edit["after"] = edit["after"].replace("OFFSET = 0.9", "OFFSET = " + offset)
+        if role == "result_comparison":
+            value["decision"] = "Bad"
+        if role == "paper_attribution":
+            assert original in inputs["diagnostic_controls"]
+            if roles.count(role) == 2:
+                assert [row["id"] for row in inputs["observations"]] == [original, extra]
+                assert set(inputs["eligible_controls"]) == ({extra} if case in {"isolated", "rejected"} else set())
+            if not inputs["eligible_controls"]:
+                value.update(decision="Refine", reason="Cannot isolate gain")
+            elif case == "rejected":
+                value.update(decision="Reject", supporting_control_ids=[])
+        return value
+
+    controller.backend.responder = respond
+    if case == "isolated":
+        ask = controller.ask
+
+        def interrupt(key, *args, **kwargs):
+            if key == stage + "/isolation/critique":
+                raise KeyboardInterrupt
+            return ask(key, *args, **kwargs)
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(controller, "ask", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                controller.run()
+        assert store.get("live_state")["status"] == "interrupted"
+        assert roles.count("ablation_coder") == 2
+    state = controller.run()
+    assert state["outcome"] == ("development_improvement" if case == "isolated" else "unsupported_contribution"), state
+    assert roles.count("full_set_engineer") == 1 and roles.count("ablation_planner") == 2
+    assert roles.count("ablation_coder") == roles.count("paper_attribution") == (1 if case == "none" else 2)
+    assert verify_paper(store, controller.config)
+    if case == "isolated":
+        record = store.json(store.get("paper/current_attribution"))
+        assert record["judgment"]["supporting_control_ids"] == [extra]
+        store.set("paper/attribution/" + stage + "/isolation", store.put_json(dict(record, diagnostic_controls={})))
+        with pytest.raises(IntegrityError, match="diagnostic controls"):
+            verify_paper(store, controller.config)

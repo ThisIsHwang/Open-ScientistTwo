@@ -487,9 +487,11 @@ class PaperStages:
         if controls:
             if all(c.status != "success" for c in controls):
                 raise EvidenceUnavailable("Ablation execution did not produce a matched comparison")
-            for control in controls:
-                index = control.id.split("/")[-2]
-                ref = self.store.get(f"ablation-design/{key}/{index}")
+            for position, control in enumerate(controls):
+                group, index, _ = control.id.rsplit("/", 2)
+                if group != key and not (key == group + "/isolation" and self.config.workflow.version == 2):
+                    raise IntegrityError("Ablation belongs to another review")
+                ref = self.store.get(f"ablation-design/{group}/{index}")
                 design = self.store.json(ref)
                 if (
                     control.status != "success"
@@ -500,11 +502,16 @@ class PaperStages:
                 ):
                     continue
                 if self.config.workflow.version == 2:
-                    if (design["critic_key"] != key + "/critique"
+                    if (design["critic_key"] != group + "/critique"
                             or design["execution_review_ref"] != approved_screen(self.store, control)
                             or not design["specification_passed"]):
                         raise IntegrityError("Ablation evidence differs from the task specification check")
-                    if confounds := design["plan"]["known_confounds"]:
+                    confounds = design["plan"]["known_confounds"]
+                    if key.endswith("/isolation") and group == key:
+                        from .isolation import duplicate_confounds
+                        confounds = confounds + duplicate_confounds(
+                            self.store, control, [c.model_dump() for c in controls[:position]])
+                    if confounds:
                         diagnostics[control.id] = {"design": design, "confounds": confounds}
                         continue
                 else:
@@ -539,6 +546,10 @@ class PaperStages:
             ):
                 raise AgentOutputError("Attribution requires IDs of supported matched removals")
 
+        extra = {}
+        if key.endswith("/isolation"):
+            from .isolation import review_context
+            extra = review_context(self.store, [c.model_dump() for c in controls])
         critique = self.ask(
             key + "/critique",
             "paper_attribution",
@@ -548,6 +559,7 @@ class PaperStages:
                 "candidate": best,
                 "measured_controls": measured,
                 "eligible_controls": valid,
+                **extra,
                 **({"isolation_policy": "Assess all executed plans and their actual changes together. "
                     "Check initialization, normalization, active capacity, training, compute and "
                     "unresolved confounds. Positive removal loss alone does not prove isolation. "

@@ -384,6 +384,33 @@ and patch together. The agent invokes the execution tool, which supplies the
 incumbent and revised measurements to a separate comparison agent. Keeping
 the revision requires strict improvement and a favorable comparison.
 
+### When all component tests are confounded
+
+The current paper workflow adds one bounded follow-up to
+[§3.4](https://arxiv.org/html/2609.19644v1#S3.SS4). It applies only when
+the critic requested `Refine`, the revision failed promotion, and every
+successful, task-compliant contrast for the retained incumbent was diagnostic.
+At least one such contrast must exist. A clean zero or negative result,
+an explicit rejection, or a failed execution alone cannot trigger this step.
+
+The planner sees the unchanged method, the problem, the earlier designs and
+bounded patch excerpts. It receives no control scores or critic verdict.
+It may decline or specify up to three new contrasts in one batch. Each names
+the diagnostic it addresses and explains how to hold an alternative cause
+fixed. Limitations on generalization are recorded separately from remaining
+confounds. The normal budget, editable paths, coding, execution, seeds and
+task checks apply. The controller never promotes a revised method here.
+
+The critic receives both sets of observations and the executed edits.
+Repeated source bundles and confounded comparisons remain diagnostic.
+Only a fresh, compliant contrast with positive directional removal loss
+can support a new `Good` decision. Otherwise attribution remains unsupported.
+Report this adaptive follow-up and its negative results as development
+evidence. It does not provide independent replication. The audit replays
+the trigger, admissions, plans, measurements and judgment. Semantic
+isolation remains a scientific judgment. Completed historical runs stay
+pinned to their original implementation under ordinary resume.
+
 ### What the audit establishes
 
 The [integrity evaluation in §4.2](https://arxiv.org/pdf/2609.19644v1#page=14)

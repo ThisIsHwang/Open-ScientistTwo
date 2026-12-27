@@ -582,7 +582,7 @@ class ResearchStages(PaperStages, DiagnosticStages):
         self.set_best(chosen)
         return chosen
 
-    def research_ablations(self, key, best):
+    def research_ablations(self, key, best, *, isolation=None):
         # ScientistTwo already measured and screened the selected method on the
         # full protocol. Only the control variants are new observations.
         matched = ablation_reference(self.store, self.config, best) if self.paper_mode else None
@@ -611,17 +611,25 @@ class ResearchStages(PaperStages, DiagnosticStages):
                         "initialization, normalization, active capacity and compute. Explain the decision.",
                     confound_policy="List actual unresolved confounds in known_confounds. Describe precautions in invariants. Confounded comparisons can only be diagnostic.",
                 )
-        plans = self.ask(key + "/plans", "ablation_planner", {
-            "incumbent": best, **scope,
-            **({"problem": self.experiment_problem(),
-                "reproduced_baseline": (self.baselines.get("full") or self.baselines["subset"]).model_dump(),
-                "design_goal": "Isolate each proposed contribution through matched component "
-                    "removal or replacement. Distinguish mechanism gains from extra capacity, "
-                    "training, regularization or tuning. Preserve the full evaluation protocol."}
-               if self.paper_mode else {}),
-            "task": self.adapter.context(),
-            "evidence_package": self.evidence_package([best["result"]], trials=self.trials),
-        }, schema)
+        if isolation is not None:
+            from .isolation import IsolationBatch, repair_inputs, validate_batch
+            inputs = repair_inputs(self.store, best, isolation, self.experiment_problem())
+            plans = self.ask(key + "/plans", "ablation_planner", inputs, IsolationBatch,
+                             validator=lambda batch: validate_batch(batch, inputs["diagnostic_plans"]))
+            if not plans.plans:
+                return []
+        else:
+            plans = self.ask(key + "/plans", "ablation_planner", {
+                "incumbent": best, **scope,
+                **({"problem": self.experiment_problem(),
+                    "reproduced_baseline": (self.baselines.get("full") or self.baselines["subset"]).model_dump(),
+                    "design_goal": "Isolate each proposed contribution through matched component "
+                        "removal or replacement. Distinguish mechanism gains from extra capacity, "
+                        "training, regularization or tuning. Preserve the full evaluation protocol."}
+                   if self.paper_mode else {}),
+                "task": self.adapter.context(),
+                "evidence_package": self.evidence_package([best["result"]], trials=self.trials),
+            }, schema)
         if dynamic:
             # One coder and specification check per selected plan plus the critic.
             count = len(plans.plans)

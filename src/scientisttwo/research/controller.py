@@ -1458,7 +1458,11 @@ class ResearchController(ResearchStages):
                     {"critique": critique.model_dump(), "evidence": [e.model_dump() for e in controls]})
                 if not improved:
                     if not critique.supporting_control_ids:
-                        raise UnsupportedContribution("Unattributed incumbent after failed refinement")
+                        from .isolation import recover
+                        extra = recover(self, f"{prefix}/ablation/{cycle}", best, controls)
+                        if not extra:
+                            raise UnsupportedContribution("Unattributed incumbent after failed refinement")
+                        evidence.extend(extra)
                     break
                 continue
             critique = self.ask(

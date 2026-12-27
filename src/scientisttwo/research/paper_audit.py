@@ -982,7 +982,7 @@ def _check_selected_control(store, key, plan, matched, control, record):
     return passed, diagnostic
 
 
-def _verify_ablation_reference(store, config, stage, incumbent):
+def _verify_ablation_reference(store, config, stage, incumbent, *, prior=None):
     """Check all controls against this cycle's selected execution, even before a revision."""
     from .audit import _agent, _observation
     from .contracts import PaperAblationBatch, paper_ablation_schema
@@ -1004,6 +1004,22 @@ def _verify_ablation_reference(store, config, stage, incumbent):
     aggregate = config.workflow.version == 2 and protocol.get("control_review") == "ablation_critic"
     schema = (PaperAblationBatch if config.workflow.version == 2 and not aggregate
               else paper_ablation_schema(config.workflow))
+    if prior is not None:
+        from .isolation import IsolationBatch, repair_inputs, validate_batch
+        from ..live.output_contracts import AgentOutputError
+        schema = IsolationBatch
+        problem = config.workflow.paper.model_dump(
+            include={"title", "url", "problem", "table", "metric", "direction", "reported_value"})
+        expected = repair_inputs(store, best, prior[1], problem)
+        require(aggregate and canonical(best) == canonical(
+            store.cached("live-trial/" + incumbent, {"key": incumbent}))
+            and all(request["inputs"].get(k) == v for k, v in expected.items())
+            and set(request["inputs"]) <= set(expected) | {"instruction", "reference_contract", "output_correction"},
+            "isolation planning changed")
+        try:
+            validate_batch(schema.model_validate(output), expected["diagnostic_plans"])
+        except (ValueError, AgentOutputError) as error:
+            raise IntegrityError("Invalid isolation batch") from error
     require(request["schema"] == schema.model_json_schema() or config.workflow.version != 2,
             "ablation plan recommendation or schema changed")
     plans = schema.model_validate(output).plans
@@ -1011,7 +1027,7 @@ def _verify_ablation_reference(store, config, stage, incumbent):
         count = len(plans) if aggregate else sum(plan.design_review.decision != "Reject" for plan in plans)
         require(
             "max_plans" not in request["inputs"]
-            and request["inputs"].get("recommended_plans") == config.workflow.max_ablation_plans,
+            and (prior is not None or request["inputs"].get("recommended_plans") == config.workflow.max_ablation_plans),
             "ablation plan recommendation or schema changed",
         )
         per_control = 3 if protocol.get("execution") == "agent_tool" else 2
@@ -1045,6 +1061,12 @@ def _verify_ablation_reference(store, config, stage, incumbent):
         )
         if aggregate:
             include, diagnostic = _check_selected_control(store, key, plan, matched, control, record)
+            if prior is not None and include and control.status == "success":
+                from .isolation import duplicate_confounds
+                repeated = duplicate_confounds(store, control, [*prior[0], *controls])
+                if repeated:
+                    design = store.json(store.get("ablation-design/" + key))
+                    diagnostic = {"design": design, "confounds": plan.known_confounds + repeated}
             if include:
                 controls.append(record["control"])
             if diagnostic:
@@ -1096,6 +1118,43 @@ def _verify_removal_losses(store, config, incumbent, controls, diagnostics, inpu
             "ablation critique differs from measured removal losses")
 
 
+def _verify_critique(store, config, stage, incumbent, controls, diagnostics, protocol, reuse):
+    from .audit import _agent
+
+    ref = store.get("paper/attribution/" + stage)
+    require(ref, "missing ablation critique")
+    request, critique = _agent(store, stage + "/critique")
+    record = store.json(ref)
+    require(
+        request["role"] == "paper_attribution" and record["judgment"] == critique
+        and record["candidate_id"] == request["inputs"]["candidate"]["id"] == incumbent
+        and (not reuse or request["inputs"]["observations"] == controls),
+        "ablation critique used a different incumbent",
+    )
+    if config.workflow.version == 2:
+        inputs = request["inputs"]
+        if protocol.get("control_review") == "ablation_critic":
+            require(reuse and canonical(inputs["candidate"]) == canonical(
+                store.cached("live-trial/" + incumbent, {"key": incumbent})
+            ), "ablation critique used a different incumbent trial")
+            _verify_removal_losses(store, config, incumbent, controls, diagnostics, inputs)
+        require(
+            inputs.get("diagnostic_controls", {}) == record.get("diagnostic_controls", {}) == diagnostics
+            and canonical(inputs["measured_controls"]) == canonical(record["measured_controls"])
+            and canonical(inputs["eligible_controls"]) == canonical(record["eligible_controls"])
+            and not diagnostics.keys() & (inputs["measured_controls"].keys()
+                                          | inputs["eligible_controls"].keys())
+            and set(critique["supporting_control_ids"]) <= inputs["eligible_controls"].keys(),
+            "diagnostic controls changed or were used for attribution",
+        )
+    if stage.endswith("/isolation"):
+        from .isolation import review_context
+        require(all(request["inputs"].get(k) == v for k, v in review_context(store, controls).items()),
+                "isolation review differs from the executed edits")
+    require(record["critic_key"] == stage + "/critique", "wrong attribution critic")
+    return request, critique
+
+
 def _verify_full_set_refinements(store, config, outcome):
     """Replay only the changes authorized by the recorded ablation and meta decisions."""
     from .audit import _agent
@@ -1104,6 +1163,7 @@ def _verify_full_set_refinements(store, config, outcome):
     incumbent = selection["selected_id"]
     previous = None
     changes = set()
+    repairs = set()
     protocol = store.json(store.get("paper/protocol"))
     reuse = protocol.get("ablation_reference") == "selected_full_observation"
     for method in range(config.meta_refinements + 1):
@@ -1121,30 +1181,8 @@ def _verify_full_set_refinements(store, config, outcome):
                             "missing critique of compliant ablation results")
                 supported = False
                 break
-            request, critique = _agent(store, stage + "/critique")
-            record = store.json(ref)
-            require(
-                request["role"] == "paper_attribution" and record["judgment"] == critique
-                and record["candidate_id"] == request["inputs"]["candidate"]["id"] == incumbent
-                and (not reuse or request["inputs"]["observations"] == controls),
-                "ablation critique used a different incumbent",
-            )
-            if config.workflow.version == 2:
-                inputs = request["inputs"]
-                if protocol.get("control_review") == "ablation_critic":
-                    require(reuse and canonical(inputs["candidate"]) == canonical(
-                        store.cached("live-trial/" + incumbent, {"key": incumbent})
-                    ), "ablation critique used a different incumbent trial")
-                    _verify_removal_losses(store, config, incumbent, controls, diagnostics, inputs)
-                require(
-                    inputs.get("diagnostic_controls", {}) == record.get("diagnostic_controls", {}) == diagnostics
-                    and canonical(inputs["measured_controls"]) == canonical(record["measured_controls"])
-                    and canonical(inputs["eligible_controls"]) == canonical(record["eligible_controls"])
-                    and not diagnostics.keys() & (inputs["measured_controls"].keys()
-                                                  | inputs["eligible_controls"].keys())
-                    and set(critique["supporting_control_ids"]) <= inputs["eligible_controls"].keys(),
-                    "diagnostic controls changed or were used for attribution",
-                )
+            request, critique = _verify_critique(
+                store, config, stage, incumbent, controls, diagnostics, protocol, reuse)
             supported = critique["decision"] != "Reject" and bool(critique["supporting_control_ids"])
             if critique["decision"] != "Refine" or cycle == config.ablation_refinements:
                 break
@@ -1154,6 +1192,19 @@ def _verify_full_set_refinements(store, config, outcome):
                 "critique": critique, "evidence": request["inputs"]["observations"],
             })
             if incumbent != key:
+                repair = stage + "/isolation"
+                if (not supported and diagnostics and not request["inputs"]["measured_controls"]
+                        and protocol.get("control_review") == "ablation_critic"
+                        and ("research/isolation.py" in config.implementation or store.get("request/" + repair + "/plans"))):
+                    repairs.add(repair)
+                    extra, findings = _verify_ablation_reference(
+                        store, config, repair, incumbent, prior=(controls, diagnostics))
+                    if extra:
+                        _, reviewed = _verify_critique(store, config, repair, incumbent,
+                            [*controls, *extra], {**diagnostics, **findings}, protocol, reuse)
+                        supported = reviewed["decision"] == "Good" and bool(reviewed["supporting_control_ids"])
+                    else:
+                        require(not store.get("paper/attribution/" + repair), "empty isolation review")
                 break
         if not supported:
             require(outcome == "unsupported_contribution" or (
@@ -1205,6 +1256,10 @@ def _verify_full_set_refinements(store, config, outcome):
         "SELECT key FROM calls WHERE key LIKE 'live-trial/method/%' OR key LIKE 'live-trial/meta/%'"
     )}
     require(actual == changes, "unexpected full-set engineering trial")
+    recorded = {row[0].removeprefix("request/").removesuffix("/plans") for row in store.db.execute(
+        "SELECT key FROM metadata WHERE key GLOB 'request/method/*/isolation/plans'"
+    )}
+    require(recorded == repairs, "unexpected isolation repair")
     if outcome == "development_improvement":
         require((store.get("paper/result") or store.get("live_frozen"))["best"]["id"] == incumbent, "wrong full-set incumbent")
     return len(changes)
