@@ -178,3 +178,42 @@ not reset the original attempt history, and cannot override the global
 call budget or deadline. The same executable, request, schema, model and
 attachments are required. This is transport recovery and does not create
 a research, ablation or review round.
+
+### Empty Codex turns
+
+Direct paper runs with timeout recovery enabled can retry after confirmed
+local process group cancellation. A response-only turn with the fixed
+startup advisory must contain exactly the thread and turn starts, followed
+by zero or more individually recognized transport notices. The completed
+and timed-out paths share the notice validator. A silent start requires
+permission at dispatch. A partial response, extra event, denial, malformed
+record or unconfirmed cancellation blocks this recovery. A cancelled call
+still consumes an attempt and its unknown token count stays unknown.
+Cancellation does not prove that remote computation or billing stopped.
+
+Dedicated direct paper policies may set `call_seconds` up to 3600 before
+freezing the policy. Ordinary and queued policies retain the 1800 second
+ceiling. The campaign deadline always takes precedence.
+
+For a legacy relay that redacted reconnect notices before recording their
+classification, inspect its termination logic and exact failed dispatch.
+Only in a separately verified child campaign, with the original ledger
+archived under the campaign root and the campaign locked, use
+
+```python
+codex_retry.authorize_archived_timeout(
+    store, prior_policy, archive_name, operation,
+    reviewed_relay=inspected_relay_sha256,
+    reviewed_dispatch=inspected_dispatch_sha256,
+)
+```
+
+The operator must supply the inspected digests independently. The old
+relay must have emitted `unsafe_or_unrecognized_stream` only after a
+confirmed local cancellation with no partial file and no tool activity.
+This one-time handoff cannot certify the redacted messages. It requires
+the same response-only writer request and an executor with
+`allow_timeout_retries=True`. It permits a replacement and, if needed,
+one subsequent verified timeout retry beyond the ordinary cap for that
+request. Existing receipts, unknown usage, model, executable, attachments,
+campaign limits, scientific checks and review counts are preserved.

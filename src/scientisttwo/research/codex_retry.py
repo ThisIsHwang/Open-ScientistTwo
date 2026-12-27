@@ -94,7 +94,7 @@ def transport_notice_counts(stdout):
                 or not isinstance(message, str) or not message.strip()):
             counts["unexpected_metadata"] += 1
         else:
-            counts["recognized" if _NOTICE.fullmatch(message) else "unrecognized"] += 1
+            counts["recognized" if _notice(message) else "unrecognized"] += 1
     return counts
 
 
@@ -287,9 +287,13 @@ _NETWORK_NOTICE = re.compile(
 )
 
 
+def _turn_counts(errors):
+    return {"thread.started": 1, "turn.started": 1, **({"error": errors} if errors else {})}
+
+
 def _response_only_notices(raw, diagnostic, counts, *, startup=False):
     """Certify a single empty turn. Any extra data or unrecognized error stops it."""
-    if diagnostic["event_error_codes"] or counts["unknown"] or not sum(counts.values()):
+    if diagnostic["event_error_codes"] or counts["unknown"] or not (startup or sum(counts.values())):
         return None
     events = iter(map(strict_json_loads, jsonl_lines(raw.stdout)))
     start = next(events, None)
@@ -303,7 +307,7 @@ def _response_only_notices(raw, diagnostic, counts, *, startup=False):
         fields = {"type", "message", "item"} if startup else {"type", "message"}
         if (event.keys() - fields or event.get("item") is not None or event["type"] != "error"
                 or not isinstance(message, str)
-                or not (_NOTICE.fullmatch(message) or startup and _NETWORK_NOTICE.fullmatch(message))):
+                or not _notice(message)):
             return None
     if startup:
         if (not known_startup_warning(raw.stderr) or raw.stderr_bytes != len(raw.stderr.encode())
@@ -320,7 +324,8 @@ def _response_only_notices(raw, diagnostic, counts, *, startup=False):
             "output_bytes": 0, "diagnostic_sha256": digest(canonical(diagnostic))}
 
 
-def timeout_evidence(raw, reaped, diagnostic, *, tools, execution=False, response_only=False):
+def timeout_evidence(raw, reaped, diagnostic, *, tools, execution=False, response_only=False,
+                     allow_silent_start=False):
     """Record observed cancellation, never infer remote cost or accept a partial response."""
     diagnostic = strict_json_loads(diagnostic)
     categories = diagnostic["diagnostic_categories"]
@@ -337,9 +342,10 @@ def timeout_evidence(raw, reaped, diagnostic, *, tools, execution=False, respons
               "group_gone": True, "observed_tokens": tokens}
     errors = log["event_counts"].get("error", 0)
     if startup or (errors and categories == ["unknown"]):
-        if (not errors or not response_only or tools or execution or tokens is not None or log["item_counts"]
+        if (not (errors or allow_silent_start) or not response_only or tools or execution
+                or tokens is not None or log["item_counts"]
                 or type(reaped[0]) is not int or reaped[0] <= 0
-                or log["event_counts"] != {"thread.started": 1, "turn.started": 1, "error": errors}):
+                or log["event_counts"] != _turn_counts(errors)):
             return None
         notices = _response_only_notices(raw, diagnostic, relay.timeout_error_counts(raw.stdout), startup=startup)
         if notices is None:
@@ -390,8 +396,9 @@ def _verify_notices(dispatch, process, request, marker, diagnostic):
         and (diagnostic["diagnostic_categories"] == ["unknown"]
              or startup and diagnostic["diagnostic_categories"] == ["network"])
         and not diagnostic["event_error_codes"]
-        and marker["usage"] is None and errors > 0 and log["item_counts"] == {}
-        and log["event_counts"] == {"thread.started": 1, "turn.started": 1, "error": errors}
+        and marker["usage"] is None and log["item_counts"] == {}
+        and (errors > 0 or startup and dispatch["allow_timeout_retries"] is True)
+        and log["event_counts"] == _turn_counts(errors)
         and log["record_count"] == errors + 2 and info["agent_messages"] == relay.structured_message_diagnostic("")
         and raw["stdout_bytes"] == process["stdout_bytes"] > 0
         and raw["stderr_bytes"] == process["stderr_bytes"]
@@ -648,6 +655,7 @@ def physical_attempts(store, key):
 RECONNECT_AUTH = "codex/archived-response-reconnect-v1"
 
 
+TIMEOUT_HANDOFF = "codex/archived-empty-timeout-v1"
 RECONNECT_MODE = "codex/validated-reconnect-v2"
 RECONNECT_EXTENSION = "codex/archived-reconnect-extension-v2"
 
@@ -802,11 +810,78 @@ def _check_reconnect_evidence(proof, dispatch, response):
              "not a settled discarded response with reconnect hints only")
 
 
-def _attempt_limit(store, key):
+def _check_empty_timeout(proof, dispatch, response):
+    """Check a legacy empty turn, without inferring the redacted error messages.
+
+    In the reviewed relay, unsafe_or_unrecognized_stream is reachable only
+    after reaping the process group and excluding partial files and tools.
+    This is a manual handoff boundary, never a live retry classifier.
+    """
+    info, process = dispatch["cli_diagnostics"], response["process"]
+    details = strict_json_loads(process["stderr"])
+    raw, log = info["original_process"], info["jsonl"]
+    errors = log["event_counts"].get("error")
+    _require(info.get("timeout_blocked") == "unsafe_or_unrecognized_stream"
+             and not {"paper_timeout", "paper_transient", "paper_execution", "paper_diagram", "paper_harness",
+                      "tool_capture", "discarded_response", "structured_response_overflow"}.intersection(info)
+             and "concurrent_figures" not in dispatch and info.get("transport_notice_counts") is None
+             and not (proof["timeout"] or proof["retryable"] or proof["cli_success"])
+             and proof["observed_tokens"] is dispatch["observed_tokens"] is None
+             and dispatch["usage_status"] == "unknown" and dispatch["timed_out"] is True
+             and proof["output_sha256"] is response["response"] is None and not process["stdout"]
+             and raw["timed_out"] is process["timed_out"] is True and raw["code"] == -signal.SIGKILL
+             and process["code"] in (124, 125) and process["limit_exceeded"] == relay.UNKNOWN_USAGE
+             and not raw["limit_exceeded"] and raw["stdout_bytes"] == process["stdout_bytes"] > 0
+             and raw["stderr_bytes"] == process["stderr_bytes"]
+             and not any(raw[k] or process[k] for k in ("stderr_truncated", "stdout_truncated"))
+             and details["diagnostic_categories"] in (["unknown"], ["network"]) and not details["event_error_codes"]
+             and any(details["stderr_sha256"] == digest(t.encode()) and len(t.encode()) == raw["stderr_bytes"]
+                     for t in _STARTUP_WARNINGS)
+             and type(errors) is int and errors > 0 and log["event_counts"] == _turn_counts(errors)
+             and info["timeout_error_counts"] == dict(relay.timeout_error_counts(""), reconnect=errors)
+             and log["record_count"] == log["parsed_count"] == errors + 2 and not log["malformed_count"]
+             and log["item_counts"] == {} and log["completed_count"] == 0
+             and log["usage_error"]["code"] == "missing_completed_turn"
+             and info["agent_messages"] == relay.structured_message_diagnostic(""),
+             "not a settled empty response-only timeout")
+
+
+def authorize_archived_timeout(store, policy, archive, operation, *, reviewed_relay, reviewed_dispatch):
+    """Explicitly bind one inspected legacy cancellation to the identical CLI request."""
+    from ..integrations.paperorchestra.mixed import routes
+    key = operation.removeprefix("model/").rsplit("/", 1)[0]
+    rows = _attempt_rows(store, key)
+    request = store.json(store.get("request/" + key))
+    _require(not store.get(TIMEOUT_HANDOFF) and not store.get("live_frozen") and not store.get("live_final")
+             and rows and rows[-1]["key"] == operation and rows[-1]["status"] == "failed"
+             and routes(request["role"], request["inputs"]) and request["model"] == policy.orchestra_model
+             and not store.cached("live-agent/" + key, request) and physical_attempts(store, key) == len(rows)
+             and policy.relay_sha256 == reviewed_relay, "ineligible archived timeout")
+    proof = _check_rows(store, request, rows)
+    parts = _archived_attempt(store, archive, proof)
+    _require(proof == _proof(policy, operation, request, **parts) and proof["dispatch_sha256"] == reviewed_dispatch,
+             "unbound archived timeout")
+    _check_empty_timeout(proof, parts["dispatch"], parts["response"])
+    record = dict(operation=operation, archive=archive, proof=digest(canonical(proof)),
+                  receipt=rows[-1]["result_ref"], request=rows[-1]["request_hash"])
+    store.set(TIMEOUT_HANDOFF, store.put_json(record, "archived-timeout"))
+
+
+def _base_limit(store, key):
     ref = store.get(RECONNECT_EXTENSION)
-    if ref and store.json(ref)["operation"] == f"model/{key}/{MAX_RETRIES}":
-        return MAX_RETRIES + 2
-    return MAX_RETRIES + 1
+    return MAX_RETRIES + 1 + int(bool(ref and store.json(ref)["operation"] == f"model/{key}/{MAX_RETRIES}"))
+
+
+def _attempt_limit(store, key):
+    limit = _base_limit(store, key)
+    handoff = store.get(TIMEOUT_HANDOFF)
+    if handoff:
+        prefix, index = store.json(handoff)["operation"].rsplit("/", 1)
+        if prefix == "model/" + key:
+            _require(index in map(str, range(limit)), "invalid timeout predecessor")
+            # One replacement and at most one additional verified timeout retry.
+            return max(limit, int(index) + 3)
+    return limit
 
 
 def authorize_archived_reconnect(store, policy, archive, operation, *, extend_exhausted=False):
@@ -847,6 +922,10 @@ def _check_rows(store, request, rows, *, output_ref=None):
         _require(previous is None or (previous["wire"] == proof["wire"] and
                  (proof["allow_timeout_retries"] if previous["timeout"] else previous["retryable"])),
                  "unauthorized retry or changed wire request")
+        if int(operation.rsplit("/", 1)[1]) >= MAX_RETRIES + 1:
+            base = operation.removeprefix("model/").rsplit("/", 1)[0]
+            if int(operation.rsplit("/", 1)[1]) >= _base_limit(store, base):
+                _require(previous and previous["timeout"], "extra attempt without timeout")
         result = store.json(row["result_ref"])
         if row["status"] == "success":
             events = store.json(store.get("events/" + operation))
@@ -876,7 +955,7 @@ def _check_rows(store, request, rows, *, output_ref=None):
                      and result.get("timeout") is proof["timeout"]
                      and result.get("retryable") is proof["retryable"], "inconsistent failure accounting")
         previous = proof
-        for name in (RECONNECT_AUTH, RECONNECT_EXTENSION):
+        for name in (RECONNECT_AUTH, RECONNECT_EXTENSION, TIMEOUT_HANDOFF):
             ref = store.get(name)
             if not ref:
                 continue
@@ -886,6 +965,10 @@ def _check_rows(store, request, rows, *, output_ref=None):
                          and grant["request"] == row["request_hash"] and row["status"] == "failed",
                          "archived reconnect authorization changed")
                 archived = _archived_attempt(store, grant["archive"], proof)
+                if name == TIMEOUT_HANDOFF:
+                    _check_empty_timeout(proof, archived["dispatch"], archived["response"])
+                    previous = dict(proof, timeout=True, archived_ledger=grant["archive"])
+                    continue
                 _check_reconnect_evidence(proof, archived["dispatch"], archived["response"])
                 previous = dict(proof, retryable=True, archived_ledger=grant["archive"])
     if output_ref is not None:
@@ -980,7 +1063,16 @@ class LocalPaperAttempts:
             if row["key"] in api:
                 continue
             key = row["key"].removeprefix("model/").rsplit("/", 1)[0]
-            proof = store.cached("paper-dispatch/" + row["key"], store.json(store.get("request/" + key)))
+            request = store.json(store.get("request/" + key))
+            grant = store.get(TIMEOUT_HANDOFF)
+            if grant and store.json(grant)["operation"] == row["key"]:
+                # Kept as unknown in the archived ledger. Never charge it to
+                # the new relay or treat it as a missing current claim.
+                _check_rows(store, request, _attempt_rows(store, key))
+                if not self.allow_timeout_retries:
+                    raise BackendError("Archived timeout requires --allow-timeout-retries")
+                continue
+            proof = store.cached("paper-dispatch/" + row["key"], request)
             _require(proof and proof["timeout"] and proof["observed_tokens"] is None,
                      "unverified unknown model usage")
             self.unknown[proof["request_id"]] = proof
@@ -1073,7 +1165,7 @@ class LocalPaperAttempts:
         used = physical_attempts(store, key)
         limit = _attempt_limit(store, key)
         for ordinal in range(len(rows), limit):
-            if used >= limit:
+            if used >= limit or (ordinal >= _base_limit(store, key) and not (previous and previous["timeout"])):
                 break
             operation = f"model/{key}/{ordinal}"
             if previous:

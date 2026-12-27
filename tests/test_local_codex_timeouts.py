@@ -51,6 +51,15 @@ elif mode in ("disconnect", "mixed", "unclassified"):
     send({"type":"error","message":"stream disconnected"})
     second={"mixed":"safety refusal","unclassified":"unknown problem"}.get(mode,"connection closed")
     send({"type":"error","message":second})
+elif mode in ("waiting", "silent", "legacy"):
+    send({"type":"thread.started"})
+    send({"type":"turn.started"})
+    sys.stderr.write(advisory)
+    sys.stderr.flush()
+    if mode!="silent":
+        for i in range(1,4):
+            msg=f"Reconnecting... {i}/5 (connection reset by peer)" if mode=="waiting" else "Reconnecting... (other)"
+            send({"type":"error","message":msg,"item":None})
 elif mode=="advisory":
     send({"type":"thread.started"})
     send({"type":"turn.started"})
@@ -415,3 +424,79 @@ def test_timeout_advisory_is_never_blanket_retry_permission():
                 {**event, "message": "stream disconnected: HTTP 429"},
                 {**event, "message": "stream disconnected before completion: policy denied"}]:
         assert not check([event, bad])
+
+
+@pytest.mark.parametrize("mode", ["waiting", "silent"])
+def test_reaped_empty_advisory_retry_then_cache(campaign, mode):
+    run = executable(campaign, [mode, "success"])
+    args = dict(role="paperorchestra_model", inputs={"upstream_role": "figure_critic"})
+    assert run(**args).answer == run(**args).answer == "ok"
+    assert len(run.counter.read_text().splitlines()) == 2
+    assert [row["tokens"] for row in campaign.budget.summary()] == [None, 12]
+    live_pilot.paper_dispatches(campaign.store, campaign.config, completed=True)
+    receipts = (campaign.store.root / "model-ledger/claims").glob("*/dispatch.json")
+    info, = [d["cli_diagnostics"] for d in map(lambda p: json.loads(p.read_bytes()), receipts) if d["timed_out"]]
+    assert info["paper_timeout"]["group_gone"]
+    assert info["transport_notice_counts"]["recognized"] == (3 if mode == "waiting" else 0)
+
+
+def test_legacy_empty_timeout_requires_inspected_dispatch_and_preserves_unknown(campaign, monkeypatch):
+    c, store = campaign, campaign.store
+    c.config.workflow.paperorchestra_codex_model = c.config.model
+    run = executable(c, ["legacy", "success"])
+    args = dict(role="paperorchestra_model", inputs={"upstream_role": "figure_critic"})
+    # Old relay had no per-notice classification. Never infer a live retry from the hint count.
+    monkeypatch.setattr(codex_retry, "transport_notice_counts", lambda stdout: None)
+    with pytest.raises(BackendError):
+        run(approved=False, **args)
+    ledger = store.root / "model-ledger"
+    policy = live_pilot.direct_policy_from_mapping(c.config, json.loads((ledger / "policy.json").read_bytes()))
+    op = "model/" + KEY + "/0"
+    req = store.json(store.get("request/" + KEY))
+    proof = store.cached("paper-dispatch/" + op, req)
+    archive = ledger.rename(store.root / "archive")
+    parts = codex_retry._archived_attempt(store, "archive", proof)
+    for changes in ({"timeout_blocked": "unsafe_or_partial_response"},
+                    {"timeout_blocked": "unconfirmed_group_cancellation"},
+                    {"transport_notice_counts": {"unrecognized": 1}}, {"paper_execution": {}}):
+        record = dict(parts["dispatch"])
+        record["cli_diagnostics"] = {**record["cli_diagnostics"], **changes}
+        with pytest.raises(IntegrityError, match="settled empty"):
+            codex_retry._check_empty_timeout(proof, record, parts["response"])
+    grant = dict(reviewed_relay=policy.relay_sha256, reviewed_dispatch=proof["dispatch_sha256"])
+    for field in grant:
+        with pytest.raises(IntegrityError):
+            codex_retry.authorize_archived_timeout(store, policy, "archive", op, **{**grant, field: "0" * 64})
+    codex_retry.authorize_archived_timeout(store, policy, "archive", op, **grant)
+    with pytest.raises(IntegrityError):
+        codex_retry.authorize_archived_timeout(store, policy, "archive", op, **grant)
+    assert not store.cached("live-agent/" + KEY, req)
+    prior = codex_retry._check_rows(store, req, codex_retry._attempt_rows(store, KEY))
+    assert prior["archived_ledger"] == "archive" and prior["timeout"] and not proof["timeout"]
+    assert [r["tokens"] for r in c.budget.summary()] == [None]
+    with pytest.raises(BackendError, match="allow-timeout-retries"):
+        codex_retry.LocalPaperAttempts(store, None)
+    (archive / "claims" / prior["request_id"] / "dispatch.json").write_text("{}")
+    with pytest.raises(IntegrityError, match="changed archived attempt"):
+        codex_retry._check_rows(store, req, codex_retry._attempt_rows(store, KEY))
+
+
+def test_dedicated_direct_policy_has_separate_call_ceiling(campaign):
+    from dataclasses import replace
+    from scientisttwo.studies import media_relay
+
+    c = campaign
+    c.config.workflow.paperorchestra_codex_model = c.config.model
+    c.config.call_seconds = 2700
+    assert c.run().answer == "paid-once"
+    policy = json.loads((c.store.root / "model-ledger/policy.json").read_bytes())
+    direct = live_pilot.direct_policy_from_mapping(c.config, policy)
+    assert isinstance(direct, live_pilot.DedicatedPaperPolicy)
+    assert replace(direct, call_seconds=3600).call_seconds == 3600
+    with pytest.raises(media_relay.RelayError):
+        replace(direct, call_seconds=3601)
+    policy.pop("orchestra_model")
+    policy["allowed_models"] = tuple(policy["allowed_models"])
+    with pytest.raises(media_relay.RelayError):
+        media_relay.RelayPolicy(**policy)
+    assert media_relay.RelayPolicy(**dict(policy, call_seconds=1800))

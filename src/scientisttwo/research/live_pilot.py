@@ -61,6 +61,7 @@ class LocalPaperPolicy(LocalPilotPolicy):
 @dataclass(frozen=True, kw_only=True)
 class DedicatedPaperPolicy(LocalPaperPolicy):
     """Bind a dedicated upstream model to the ledger, including when it equals the base."""
+    MAX_CALL_SECONDS = 3600
     ALLOW_OPEN_TOKENS = True
     orchestra_model: str
 

@@ -214,6 +214,7 @@ def _stage_request_media(paths, directory):
 
 @dataclass(frozen=True)
 class RelayPolicy:
+    MAX_CALL_SECONDS: ClassVar[int] = 1800
     ALLOW_OPEN_TOKENS: ClassVar[bool] = False
     MAX_TOKEN_THRESHOLD: ClassVar[int] = 10_000_000
     run_id: str
@@ -240,7 +241,7 @@ class RelayPolicy:
                 or not ((self.ALLOW_OPEN_TOKENS and self.token_stop_threshold is None)
                         or (type(self.token_stop_threshold) is int
                             and 1 <= self.token_stop_threshold <= self.MAX_TOKEN_THRESHOLD))
-                or not _finite(self.call_seconds) or not 0 < self.call_seconds <= 1800):
+                or not _finite(self.call_seconds) or not 0 < self.call_seconds <= self.MAX_CALL_SECONDS):
             raise RelayError("Invalid explicitly bounded live relay policy")
 
     @property
@@ -773,10 +774,15 @@ class LocalService:
                             not output_path.is_file() or output_path.stat().st_size):
                         cli_diagnostics["timeout_blocked"] = "unsafe_or_partial_response"
                     else:
-                        from ..research.codex_retry import timeout_evidence
+                        from ..research.codex_retry import timeout_evidence, transport_notice_counts
                         response_only = not (use_tools or use_diagram or execution or wave is not None)
-                        marker = timeout_evidence(raw, reaped, result["stderr"], tools=use_tools,
-                                                  execution=execution, response_only=response_only)
+                        marker = timeout_evidence(
+                            raw, reaped, result["stderr"], tools=use_tools, execution=execution,
+                            response_only=response_only,
+                            allow_silent_start=bool(timeouts and timeouts.allow_timeout_retries),
+                        )
+                        if response_only:
+                            cli_diagnostics["transport_notice_counts"] = transport_notice_counts(raw.stdout)
                         if marker:
                             cli_diagnostics["paper_timeout"] = marker
                         else:
