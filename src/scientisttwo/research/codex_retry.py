@@ -709,7 +709,7 @@ def reconcile(store, policy, *, completed):
         from ..integrations.paperorchestra.mixed import verified_operations
         _require(store.json(store.get("mixed_writer_policy"))["model"] ==
                  getattr(policy, "orchestra_model", None), "wrong mixed writer model")
-        api = verified_operations(store)
+        api = verified_operations(store, completed=completed)
         operations -= api
         logical -= {op.removeprefix("model/").rsplit("/", 1)[0] for op in api}
     for key in logical:
@@ -760,7 +760,13 @@ class LocalPaperAttempts:
         self.active = None
         self.allow_timeout_retries = allow_timeout_retries
         self.unknown = {}
+        api = set()
+        if store.get("mixed_writer_policy"):
+            from ..integrations.paperorchestra.mixed import verified_operations
+            api = verified_operations(store)
         for row in store.db.execute("SELECT key FROM live_operations WHERE kind='model' AND tokens IS NULL"):
+            if row["key"] in api:
+                continue
             key = row["key"].removeprefix("model/").rsplit("/", 1)[0]
             proof = store.cached("paper-dispatch/" + row["key"], store.json(store.get("request/" + key)))
             _require(proof and proof["timeout"] and proof["observed_tokens"] is None,

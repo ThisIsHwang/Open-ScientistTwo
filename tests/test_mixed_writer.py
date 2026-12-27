@@ -125,3 +125,92 @@ def test_codex_reconciliation_only_separates_verified_receipts(controller, monke
     controller.store.db.execute("DELETE FROM calls WHERE key LIKE 'paperorchestra-api/%'")
     with pytest.raises(IntegrityError):
         codex_retry.reconcile(controller.store, NS(orchestra_model="m"), completed=True)
+
+
+def recovering(controller, monkeypatch, *, reserve=65536, limit=300000, calls=5, retries=3):
+    monkeypatch.setattr(mixed.time, "sleep", lambda _: None)
+    cfg = mixed.WriterPolicy("m", calls, limit, time.time() + 1000)
+    mixed.MixedWriter(cfg, lambda: "unused").attach(controller)
+    mixed.enable_recovery(controller.store, retries=retries, unknown_reserve=reserve)
+    return controller.store
+
+
+def test_writer_retries_exact_request_and_audits_both_paths(controller, monkeypatch):
+    from scientisttwo.research import codex_retry
+    store = recovering(controller, monkeypatch)
+    bodies = []
+    def send(body, *args):
+        bodies.append(canonical(body))
+        if len(bodies) == 1:
+            raise mixed.responses_stream.StreamFailure("http", status=503)
+        return answer()
+    monkeypatch.setattr(mixed.responses_stream, "send", send)
+    assert ask(controller, "a", req()).output == "complete"
+    assert bodies[0] == bodies[1]
+    assert mixed.verified_operations(store, completed=True) == {"model/a/0", "model/a/1"}
+    assert [tuple(r) for r in store.db.execute("SELECT status,tokens FROM live_operations")] == [
+        ("failed", None), ("success", 17)]
+    assert codex_retry.reconcile(store, NS(orchestra_model="m"), completed=True) == {}
+    codex_retry.LocalPaperAttempts(store, NS())
+    assert ask(controller, "a", req()).output == "complete" and len(bodies) == 2
+
+
+@pytest.mark.parametrize("kind,status,code", [
+    ("http", 401, None), ("http", 429, None), ("response.failed", 200, "insufficient_quota"),
+    ("response.incomplete", 200, "max_output_tokens"), ("malformed_event", 200, None),
+])
+def test_nontransient_blocks_on_resume(controller, monkeypatch, kind, status, code):
+    store = recovering(controller, monkeypatch)
+    def send(*args):
+        raise mixed.responses_stream.StreamFailure(kind, status=status, code=code)
+    monkeypatch.setattr(mixed.responses_stream, "send", send)
+    with pytest.raises(BackendError):
+        ask(controller, "a", req())
+    with pytest.raises(AmbiguousCall):
+        ask(controller, "a", req())
+    assert len(mixed.verified_operations(store)) == 1
+    with pytest.raises(IntegrityError):
+        mixed.verified_operations(store, completed=True)
+
+
+@pytest.mark.parametrize("calls,limit,expected", [(1, 300000, 1), (5, 65536, 1), (6, 300000, 4)])
+def test_physical_attempts_bounded_across_restarts(controller, monkeypatch, calls, limit, expected):
+    store = recovering(controller, monkeypatch, calls=calls, limit=limit)
+    def broken(*args):
+        raise mixed.responses_stream.StreamFailure("stream_eof")
+    monkeypatch.setattr(mixed.responses_stream, "send", broken)
+    for _ in range(2):
+        with pytest.raises((LiveBudgetExhausted, BackendError, AmbiguousCall)):
+            ask(controller, "a", req())
+    assert len(mixed.verified_operations(store)) == expected
+
+
+def test_legacy_recovery_is_explicit_and_bound(controller, monkeypatch):
+    store = controller.store
+    cfg = mixed.WriterPolicy("m", 3, 100000, time.time()+200)
+    mixed.MixedWriter(cfg, lambda: "unused").attach(controller)
+    store.set("request/a", store.put_json(req()))
+    op = "model/a/0"
+    controller.budget.reserve(op, "model", req())
+    controller.budget.finish(op, "failed", {"error":"BackendError", "usage_known":False}, 32, None)
+    with pytest.raises(AmbiguousCall):
+        ask(controller, "a", req())
+    mixed.enable_recovery(store, retries=1, unknown_reserve=65536, legacy_operation=op)
+    monkeypatch.setattr(mixed.responses_stream, "send", lambda *args: answer())
+    monkeypatch.setattr(mixed.time, "sleep", lambda _: None)
+    assert ask(controller, "a", req()).output == "complete"
+    assert len(mixed.verified_operations(store)) == 2
+    store.db.execute("UPDATE live_operations SET request_hash='changed' WHERE key=?", (op,))
+    with pytest.raises(IntegrityError):
+        mixed.verified_operations(store)
+
+
+def test_failure_metadata_excludes_free_text():
+    event = {"type":"response.failed","response":{"error":{"code":"server_error","message":"PRIVATE"},
+             "usage":{"input_tokens":15,"output_tokens":10}}}
+    with pytest.raises(mixed.responses_stream.StreamFailure) as caught:
+        completed_event(io.BytesIO(b"data: "+canonical(event)+b"\n"),time.monotonic()+2)
+    details = caught.value.details
+    assert mixed.responses_stream.transient(details)
+    assert "PRIVATE" not in str(details)
+    assert details["usage"]["output_tokens"] == 10

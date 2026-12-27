@@ -38,7 +38,7 @@ resume. The default execution path remains Codex only.
   Use the operation ledger for combined usage. The token threshold is checked
   before each request and can be exceeded by one response. Make separate
   provision for that final call and verify billing eligibility before starting.
-  A transport failure or missing terminal event halts dispatch without fallback.
+  Recovery is opt-in. Failed requests stay visible and never fall back to Codex.
 
 ## Importing a previously completed outline
 
@@ -59,3 +59,29 @@ source references. The writer checks both declarations and allows only
 changes to execution budgets, implementation and the dedicated writer model.
 Keep prior receipts with their original policy. Expired or failed campaigns
 require a separate authorized continuation and cannot be converted in place.
+
+## Bounded recovery
+
+While holding the campaign lock and after binding the mixed writer policy,
+call `mixed.enable_recovery(store, retries=3, unknown_reserve=token_bound)`.
+Use a conservative per-request bound for the selected model. This policy is
+frozen separately from the writer policy so existing responses keep their
+original identity. A retry is a new physical operation for the same logical
+request. It does not advance a research, ablation or review round.
+
+The default is to stop. With recovery enabled, only selected HTTP 5xx
+responses, explicit server failures and broken connections qualify. A
+refusal, authorization or quota error, malformed event, incomplete output,
+or unresolved live reservation stops dispatch. A broken stream may have
+incurred charges. Each failed attempt consumes a call and its known usage
+or the configured reserve against the writer threshold. Unknowns remain
+null in the accounting ledger. The campaign deadline remains unchanged.
+
+For a pre-upgrade failure with only the exact legacy BackendError marker,
+an operator may additionally supply `legacy_operation` to the same call
+after verifying the process has ended and authorizing possible duplicate
+usage. This binds a single failed operation, original request, result and
+reconstructed streaming body. It does not classify the original failure as
+transient. On subsequent attempts the normal rules apply. A changed input,
+missing receipt or discontinuity fails verification. Use a separately
+verified runtime handoff for source changes and preserve the parent store.

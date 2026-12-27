@@ -112,28 +112,133 @@ def _verify(store, policy, key, request, row):
     return result
 
 
-def verified_operations(store):
-    """Separate only fully reconciled API operations from physical Codex dispatches."""
-    ref = store.get(POLICY)
-    if not ref:
-        return set()
-    policy = WriterPolicy(**store.json(ref))
-    operations, ids, total = set(), set(), 0
-    for name, in store.db.execute("SELECT key FROM calls WHERE key GLOB ? ORDER BY rowid", (PREFIX + "*",)):
-        key = name.removeprefix(PREFIX)
-        op = "model/" + key + "/0"
-        row = store.db.execute("SELECT * FROM live_operations WHERE key=? AND kind='model'", (op,)).fetchone()
+RECOVERY = "mixed_writer_recovery_v1"
+
+
+def _legacy_pin(store, operation, policy):
+    row = store.db.execute("SELECT * FROM live_operations WHERE key=?", (operation,)).fetchone()
+    if (not row or row["kind"] != "model" or row["status"] != "failed" or row["tokens"] is not None
+            or not operation.startswith("model/") or not operation.endswith("/0")
+            or store.json(row["result_ref"]) != {"error": "BackendError", "usage_known": False}):
+        raise IntegrityError("Expected one previously unclassified writer failure")
+    key = operation[6:-2]
+    request = store.json(store.get("request/" + key))
+    if (row["request_hash"] != digest(canonical(request))
+            or store.cached("paper-dispatch/" + operation, request)):
+        raise IntegrityError("Legacy writer request changed or has a CLI receipt")
+    return {"operation": operation, "request_hash": row["request_hash"],
+            "result_ref": row["result_ref"], "wire": digest(canonical(build_body(store, policy, request)))}
+
+
+def enable_recovery(store, *, retries, unknown_reserve, legacy_operation=None):
+    """Opt in while holding the campaign lock. One specific legacy failure may be authorized."""
+    policy = WriterPolicy(**store.json(store.get(POLICY)))
+    if (type(retries) is not int or not 1 <= retries <= 3
+            or type(unknown_reserve) is not int or unknown_reserve < policy.max_output_tokens):
+        raise ValueError("Invalid retry limit or unknown usage reserve")
+    legacy = _legacy_pin(store, legacy_operation, policy) if legacy_operation else None
+    record = {"policy": store.get(POLICY), "retries": retries,
+              "unknown_reserve": unknown_reserve, "legacy": legacy}
+    ref = store.put_json(record, "mixed-writer-recovery")
+    if store.get(RECOVERY) not in (None, ref):
+        raise IntegrityError("Cannot reset writer recovery policy on resume")
+    store.set(RECOVERY, ref)
+
+
+def _recovery(store):
+    if not store.get(RECOVERY):
+        return {"retries": 0, "unknown_reserve": 0, "legacy": None}
+    recovery = store.json(store.get(RECOVERY))
+    if (recovery["policy"] != store.get(POLICY) or not 1 <= recovery["retries"] <= 3
+            or recovery["unknown_reserve"] < store.json(store.get(POLICY))["max_output_tokens"]):
+        raise IntegrityError("Invalid frozen mixed recovery policy")
+    return recovery
+
+
+def _attempts(store, key):
+    prefix = "model/" + key + "/"
+    return [r for r in store.db.execute(
+        "SELECT * FROM live_operations WHERE kind='model' AND substr(key,1,?)=? ORDER BY rowid",
+        (len(prefix), prefix)) if "/" not in r["key"][len(prefix):]]
+
+
+def _retryable(store, row, wire, recovery):
+    legacy = recovery["legacy"]
+    if legacy and legacy["operation"] == row["key"]:
+        if (legacy != _legacy_pin(store, row["key"], WriterPolicy(**store.json(store.get(POLICY))))
+                or legacy["wire"] != wire):
+            raise IntegrityError("Legacy failure identity changed")
+        return True
+    failure = store.json(row["result_ref"])
+    if failure.get("error") != "mixed_stream":
+        raise AmbiguousCall("Unclassified failure requires an explicit, request-bound recovery")
+    detail = failure["diagnostic"]
+    usage = detail["usage"]
+    tokens = None if usage is None else usage["input_tokens"] + usage["output_tokens"]
+    if (failure["wire_sha256"] != wire or failure["operation"] != row["key"]
+            or failure["policy"] != store.get(POLICY) or row["tokens"] != tokens):
+        raise IntegrityError("Writer failure differs from its original operation")
+    return responses_stream.transient(detail)
+
+
+def _history(store, key, request, wire, recovery):
+    rows = _attempts(store, key)
+    if len(rows) > 1 + recovery["retries"]:
+        raise IntegrityError("Writer retry count exceeded")
+    retry = True
+    for index, row in enumerate(rows):
+        op = row["key"]
+        if (not retry or op != f"model/{key}/{index}" or row["request_hash"] != digest(canonical(request))
+                or store.cached("paper-dispatch/" + op, request)):
+            raise IntegrityError("Discontinuous or conflicting writer history")
+        if row["status"] == "success":
+            retry = False
+        elif row["status"] == "failed" and row["result_ref"]:
+            retry = _retryable(store, row, wire, recovery)
+        else:
+            raise AmbiguousCall("Unsettled writer operation cannot be redispatched")
+    return rows, retry
+
+
+def _inventory(store, *, completed=False):
+    policy = WriterPolicy(**store.json(store.get(POLICY)))
+    recovery = _recovery(store)
+    keys = {name[len(PREFIX):] for name, in store.db.execute(
+        "SELECT key FROM calls WHERE key GLOB ?", (PREFIX + "*",))}
+    for row in store.db.execute("SELECT * FROM live_operations WHERE kind='model' AND status='failed'"):
+        if row["result_ref"] and store.json(row["result_ref"]).get("error") == "mixed_stream":
+            keys.add(row["key"][6:].rsplit("/", 1)[0])
+    if recovery["legacy"]:
+        keys.add(recovery["legacy"]["operation"][6:-2])
+    operations, ids = set(), set()
+    for key in keys:
         request = store.json(store.get("request/" + key))
-        if not row or store.cached("paper-dispatch/" + op, request):
-            raise IntegrityError("Missing or duplicated writer dispatch")
-        result = _verify(store, policy, key, request, row)
-        identity = store.cached(name, request)["response"]["id"]
-        if identity in ids or total >= policy.token_stop or len(ids) >= policy.max_calls:
-            raise IntegrityError("Repeated API response or exhausted writer policy")
-        operations.add(op)
-        ids.add(identity)
-        total += _tokens(result)
-    return operations
+        wire = digest(canonical(build_body(store, policy, request)))
+        rows, _ = _history(store, key, request, wire, recovery)
+        if not rows:
+            raise IntegrityError("Missing writer reservation")
+        if rows[-1]["status"] == "success":
+            _verify(store, policy, key, request, rows[-1])
+            identity = store.cached(PREFIX + key, request)["response"]["id"]
+            if identity in ids:
+                raise IntegrityError("Repeated API response")
+            ids.add(identity)
+        elif completed or store.cached(PREFIX + key, request) or store.cached("live-agent/" + key, request):
+            raise IntegrityError("Unresolved or conflicting mixed writer operation")
+        operations.update(row["key"] for row in rows)
+    count = total = 0
+    for op, tokens in store.db.execute("SELECT key,tokens FROM live_operations ORDER BY rowid"):
+        if op in operations:
+            if count >= policy.max_calls or total >= policy.token_stop:
+                raise IntegrityError("Writer budget exceeded")
+            total += recovery["unknown_reserve"] if tokens is None else tokens
+            count += 1
+    return operations, total, ids
+
+
+def verified_operations(store, *, completed=False):
+    """Separate verified API attempts, including failed reservations, from Codex."""
+    return _inventory(store, completed=completed)[0] if store.get(POLICY) else set()
 
 
 class MixedWriter:
@@ -162,42 +267,61 @@ class MixedWriter:
     def invoke(self, controller, key, request, schema):
         store, budget = controller.store, controller.budget
         policy = self.policy
-        operation = "model/" + key + "/0"
-        prior = store.db.execute("SELECT * FROM live_operations WHERE key=?", (operation,)).fetchone()
-        if prior:
-            return schema.model_validate(_verify(store, policy, key, request, prior).payload)
+        recovery = _recovery(store)
         body = build_body(store, policy, request)
         wire = digest(canonical(body))
-        upstream = request["inputs"]["upstream_role"]
-        count, tokens = store.db.execute(
-            "SELECT count(*),coalesce(sum(o.tokens),0) FROM calls c JOIN live_operations o "
-            "ON o.key='model/'||substr(c.key,?)||'/0' WHERE c.key GLOB ?",
-            (len(PREFIX) + 1, PREFIX + "*")).fetchone()
-        imported = self.outline is not None and count == 0
-        if imported and (upstream != "outline" or self.outline["wire_sha256"] != wire):
-            raise IntegrityError("Recovered outline must match the entire first wire request")
-        if count >= policy.max_calls or tokens >= policy.token_stop or time.time() >= policy.expires_at:
-            raise LiveBudgetExhausted("Mixed writer allowance exhausted")
+        rows, retry = _history(store, key, request, wire, recovery)
+        if rows and rows[-1]["status"] == "success":
+            return schema.model_validate(_verify(store, policy, key, request, rows[-1]).payload)
+        if not retry or len(rows) > recovery["retries"]:
+            raise AmbiguousCall("Writer failure ineligible for further retries")
         if store.cached("live-agent/" + key, request) or store.cached(PREFIX + key, request):
-            raise IntegrityError("Mixed writer cache lacks a reservation")
-        credential = None if imported else self.credential()
-        if budget.reserve(operation, "model", request):
-            raise AmbiguousCall("Duplicate mixed writer reservation")
-        started = time.monotonic()
-        try:
-            remaining = min(controller.config.call_seconds, budget.remaining(), policy.expires_at - time.time())
-            raw = self.outline["response"] if imported else responses_stream.send(body, credential, remaining)
-            proof = {"source": "external-outline" if imported else "responses-stream",
-                     "wire_sha256": wire, "policy": digest(canonical(asdict(policy))), "response": raw}
-            result = _result(request, proof, policy, wire)
-            parsed = schema.model_validate(result.payload)
-        except Exception as exc:
-            budget.finish(operation, "failed", {"error": type(exc).__name__, "usage_known": False},
-                          time.monotonic() - started, None)
-            raise BackendError("Mixed writer dispatch failed. Automatic retry disabled") from None
-        if store.cache(PREFIX + key, request, proof) != proof:
-            raise IntegrityError("Conflicting mixed writer receipt")
-        budget.finish(operation, "success", result, time.monotonic() - started, _tokens(result))
-        if store.cache("live-agent/" + key, request, result) != result.model_dump(mode="json"):
-            raise IntegrityError("Conflicting mixed writer response")
-        return parsed
+            raise IntegrityError("Mixed writer cache lacks a successful reservation")
+        operations, tokens, ids = _inventory(store)
+        imported = self.outline is not None and not operations
+        if imported and (request["inputs"]["upstream_role"] != "outline" or self.outline["wire_sha256"] != wire):
+            raise IntegrityError("Recovered outline must match the entire first wire request")
+        for ordinal in range(len(rows), recovery["retries"] + 1):
+            if (len(operations) >= policy.max_calls or tokens >= policy.token_stop
+                    or time.time() >= policy.expires_at):
+                raise LiveBudgetExhausted("Mixed writer allowance exhausted")
+            operation = f"model/{key}/{ordinal}"
+            if ordinal:
+                delay = 2 ** ordinal
+                if min(budget.remaining(), policy.expires_at - time.time()) <= delay:
+                    raise LiveBudgetExhausted("No remaining writer retry window")
+                time.sleep(delay)
+            credential = None if imported else self.credential()
+            if budget.reserve(operation, "model", request):
+                raise AmbiguousCall("Duplicate mixed writer reservation")
+            started = time.monotonic()
+            raw = None
+            try:
+                remaining = min(controller.config.call_seconds, budget.remaining(), policy.expires_at - time.time())
+                raw = self.outline["response"] if imported else responses_stream.send(body, credential, remaining)
+                proof = {"source": "external-outline" if imported else "responses-stream",
+                         "wire_sha256": wire, "policy": digest(canonical(asdict(policy))), "response": raw}
+                result = _result(request, proof, policy, wire)
+                if raw["id"] in ids:
+                    raise IntegrityError("Repeated API response")
+                parsed = schema.model_validate(result.payload)
+            except Exception as exc:
+                detail = (exc.details if isinstance(exc, responses_stream.StreamFailure) else
+                          {"kind": "validation" if raw is not None else "local_error",
+                           "code": None, "status": None, "usage": raw.get("usage") if isinstance(raw, dict) else None})
+                usage = detail["usage"]
+                known = None if usage is None else usage["input_tokens"] + usage["output_tokens"]
+                failure = {"error": "mixed_stream", "operation": operation, "wire_sha256": wire,
+                           "policy": store.get(POLICY), "diagnostic": detail}
+                budget.finish(operation, "failed", failure, time.monotonic() - started, known)
+                if imported or ordinal >= recovery["retries"] or not responses_stream.transient(detail):
+                    raise BackendError("Mixed writer stopped: " + detail["kind"]) from None
+                operations.add(operation)
+                tokens += recovery["unknown_reserve"] if known is None else known
+                continue
+            if store.cache(PREFIX + key, request, proof) != proof:
+                raise IntegrityError("Conflicting mixed writer receipt")
+            budget.finish(operation, "success", result, time.monotonic() - started, _tokens(result))
+            if store.cache("live-agent/" + key, request, result) != result.model_dump(mode="json"):
+                raise IntegrityError("Conflicting mixed writer response")
+            return parsed
